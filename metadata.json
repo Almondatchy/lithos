@@ -1,0 +1,6 @@
+{
+  "name": "Lithos — SDL3 GPU Planetary Sandbox",
+  "description": "Native Linux C++20 / SDL3 GPU / Vulkan SPIR-V 2D planetary tectonic, crust, weather, climate, and deep-time sandbox with shaded topographic relief, live cross-section slice viewer, and custom GPU HUD.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

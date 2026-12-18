@@ -1,0 +1,112 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inAtmosphere;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inClimate;
+
+// Set 1: Read-write storage textures
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
+layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
+layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D outClimate;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;     // brushU, brushV, brushRadius, brushStrength
+    vec4 brush1;     // brushTool(bits), brushActive(bits), brushDeltaU, brushDeltaV
+    vec4 sliceInfo;
+    vec4 extra;      // shiftHeld
+} u;
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec4 crust = imageLoad(inCrust, gid);
+    vec4 tect  = imageLoad(inTectonic, gid);
+    vec4 mant  = imageLoad(inMantle, gid);
+    vec4 atmo  = imageLoad(inAtmosphere, gid);
+    vec4 clim  = imageLoad(inClimate, gid);
+
+    uint brushActive = floatBitsToUint(u.brush1.y);
+    uint tool = floatBitsToUint(u.brush1.x);
+
+    if (brushActive != 0u && tool != 0u) {
+        vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+        float du = uv.x - u.brush0.x;
+        du -= floor(du + 0.5);
+        float dv = uv.y - u.brush0.y;
+        // Aspect-corrected 2:1 circular brush in world space
+        float dist = sqrt((du * 2.0) * (du * 2.0) + dv * dv);
+        float r = max(0.005, u.brush0.z);
+
+        if (dist < r) {
+            float t = 1.0 - dist / r;
+            float falloff = t * t * (3.0 - 2.0 * t);
+            float str = u.brush0.w * falloff;
+            float signDir = (u.extra.x > 0.5) ? -1.0 : 1.0;
+
+            if (tool == 1u) {
+                // Raise continental crust
+                crust.x = clamp(crust.x + str * 2.8 * signDir, 0.0, 72.0);
+                crust.w = clamp(crust.w + str * 0.55 * signDir, -10.5, 9.0);
+                tect.z = clamp(tect.z + str * 0.25 * signDir, -1.0, 1.0);
+            } else if (tool == 2u) {
+                // Carve ocean basin / trench
+                crust.x = max(0.0, crust.x - str * 3.2);
+                crust.y = clamp(crust.y + str * 0.6, 2.0, 10.0);
+                crust.w = clamp(crust.w - str * 0.72, -10.8, 9.0);
+                tect.z = clamp(tect.z - str * 0.4, -1.0, 1.0);
+            } else if (tool == 3u) {
+                // Seed stable continental craton
+                crust.x = mix(crust.x, 42.0, str * 0.35);
+                crust.z = max(crust.z, 0.5 * falloff);
+                crust.w = mix(crust.w, 1.15, str * 0.3);
+                tect.y *= (1.0 - str * 0.4);
+            } else if (tool == 4u) {
+                // Mantle hotspot / volcano
+                mant.x = clamp(mant.x + str * 0.45, 0.0, 1.5);
+                mant.y = clamp(mant.y + str * 0.28, 0.0, 1.2);
+                tect.w = clamp(tect.w + str * 0.55, 0.0, 1.5);
+                mant.w = clamp(mant.w + str * 0.35, 0.0, 1.2);
+                crust.w = clamp(crust.w + str * 0.28, -10.5, 9.2);
+            } else if (tool == 5u) {
+                // Moisture / storm cell
+                atmo.w = clamp(atmo.w + str * 0.55 * signDir, 0.0, 1.5);
+                atmo.z = clamp(atmo.z - str * 0.14 * signDir, 0.1, 0.9);
+                clim.y = clamp(clim.y + str * 0.35 * signDir, 0.0, 1.0);
+            } else if (tool == 6u) {
+                // Thermal anomaly (heat, or cool when Shift held)
+                clim.x = clamp(clim.x + str * 9.0 * signDir, -65.0, 60.0);
+                mant.y = clamp(mant.y + str * 0.12 * signDir, 0.0, 1.2);
+            } else if (tool == 7u) {
+                // Glacial ice / snowpack
+                clim.z = clamp(clim.z + str * 0.45 * signDir, 0.0, 1.0);
+                clim.x = clamp(clim.x - str * 4.5 * signDir, -65.0, 60.0);
+            } else if (tool == 8u) {
+                // Local wind/stress nudge from drag vector
+                atmo.x = clamp(atmo.x + u.brush1.z * str * 14.0, -1.2, 1.2);
+                atmo.y = clamp(atmo.y + u.brush1.w * str * 14.0, -1.2, 1.2);
+                tect.y = clamp(tect.y + str * 0.22, 0.0, 1.2);
+            }
+        }
+    }
+
+    imageStore(outCrust, gid, crust);
+    imageStore(outTectonic, gid, tect);
+    imageStore(outMantle, gid, mant);
+    imageStore(outAtmosphere, gid, atmo);
+    imageStore(outClimate, gid, clim);
+}

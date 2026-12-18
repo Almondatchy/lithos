@@ -1,0 +1,78 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inClimate;
+
+// Set 1: Read-write storage texture (cached normal.xyz + biomeId in .w)
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outNormalBiome;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;   // w=seaLevelOffset
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+ivec2 wrapCoord(ivec2 p, int W, int H) {
+    int x = p.x % W;
+    if (x < 0) x += W;
+    int y = clamp(p.y, 0, H - 1);
+    return ivec2(x, y);
+}
+
+// Biome IDs matching biomeName() in Types.hpp
+float classifyBiome(float elev, float temp, float precip, float ice) {
+    if (elev < -0.25) return 0.0; // Deep ocean
+    if (elev < 0.0) {
+        if (ice > 0.55) return 2.0; // Sea ice / polar shelf
+        return 1.0;                 // Shelf sea
+    }
+    if (ice > 0.52 || temp < -10.0) return 2.0;  // Polar ice / glacier
+    if (elev > 4.2 && temp < 0.0)   return 11.0; // Snow peak
+    if (elev > 3.1)                 return 10.0; // Alpine rock
+    if (temp < 1.5)                 return 3.0;  // Tundra
+    if (temp < 9.0) {
+        return (precip > 0.28) ? 4.0 : 3.0;      // Boreal forest / dry tundra
+    }
+    if (temp < 19.0) {
+        if (precip > 0.42) return 5.0;           // Temperate forest
+        if (precip > 0.20) return 7.0;           // Grassland
+        return 9.0;                              // Cold desert / steppe
+    }
+    // Warm / tropical
+    if (precip > 0.62) return 6.0;               // Rainforest
+    if (precip > 0.34) return 8.0;               // Savanna
+    return 9.0;                                  // Hot desert
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    float seaLevel = u.climate0.w;
+    float eL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)).w - seaLevel;
+    float eR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)).w - seaLevel;
+    float eD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)).w - seaLevel;
+    float eU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H)).w - seaLevel;
+
+    // Emphasize relief slope cleanly for crisp hillshading
+    float dx = (eR - eL) * 1.15;
+    float dy = (eU - eD) * 1.15;
+    vec3 n = normalize(vec3(-dx, -dy, 1.0));
+
+    float elev = imageLoad(inCrust, gid).w - seaLevel;
+    vec4 clim = imageLoad(inClimate, gid);
+    float bId = classifyBiome(elev, clim.x, clim.y, clim.z);
+
+    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, bId));
+}

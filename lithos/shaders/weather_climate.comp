@@ -1,0 +1,189 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inAtmosphere;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 4, rg16f)   uniform readonly image2D inCloud;
+
+// Set 1: Read-write storage textures
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outAtmosphere;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D outClimate;
+layout(set = 1, binding = 2, rg16f)   uniform writeonly image2D outCloud;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;   // x=dtGeo, y=dtWeather, z=timeMa, w=seasonPhase
+    vec4 climate0;   // x=axialTiltRad, y=solarLum, z=greenhouseCO2, w=seaLevelOffset
+    vec4 climate1;   // x=erosionRate, y=tectonicScale, z=simTimeSec
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+const float PI = 3.14159265359;
+
+ivec2 wrapCoord(ivec2 p, int W, int H) {
+    int x = p.x % W;
+    if (x < 0) x += W;
+    int y = clamp(p.y, 0, H - 1);
+    return ivec2(x, y);
+}
+
+vec4 sampleAtmo(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inAtmosphere, wrapCoord(i0, W, H)), imageLoad(inAtmosphere, wrapCoord(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inAtmosphere, wrapCoord(i0 + ivec2(0, 1), W, H)), imageLoad(inAtmosphere, wrapCoord(i0 + ivec2(1, 1), W, H)), f.x),
+        f.y
+    );
+}
+
+vec2 sampleCloud(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inCloud, wrapCoord(i0, W, H)).xy, imageLoad(inCloud, wrapCoord(i0 + ivec2(1, 0), W, H)).xy, f.x),
+        mix(imageLoad(inCloud, wrapCoord(i0 + ivec2(0, 1), W, H)).xy, imageLoad(inCloud, wrapCoord(i0 + ivec2(1, 1), W, H)).xy, f.x),
+        f.y
+    );
+}
+
+float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+float stormNoise(vec2 uv, float t) {
+    vec2 p = vec2(uv.x * 14.0 + t * 0.25, uv.y * 7.0);
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(vec2(mod(i.x, 14.0), i.y));
+    float b = hash21(vec2(mod(i.x + 1.0, 14.0), i.y));
+    float c = hash21(vec2(mod(i.x, 14.0), i.y + 1.0));
+    float d = hash21(vec2(mod(i.x + 1.0, 14.0), i.y + 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float dtW = u.timeInfo.y;
+    float season = u.timeInfo.w;
+    float tilt = u.climate0.x;
+    float solar = u.climate0.y;
+    float co2 = u.climate0.z;
+    float seaLevel = u.climate0.w;
+
+    vec4 crust = imageLoad(inCrust, gid);
+    vec4 tect  = imageLoad(inTectonic, gid);
+    vec4 atmoC = imageLoad(inAtmosphere, gid);
+    vec4 climC = imageLoad(inClimate, gid);
+    vec2 cloudC = imageLoad(inCloud, gid).xy;
+
+    float elev = crust.w - seaLevel;
+    bool isOcean = (elev < 0.0);
+
+    // Semi-Lagrangian advection for wind, moisture, and clouds
+    vec2 wind = atmoC.xy;
+    float advScale = dtW * 0.014;
+    vec2 srcUV = vec2(fract(uv.x - wind.x * advScale + 1.0), clamp(uv.y - wind.y * advScale, 0.001, 0.999));
+    vec4 atmoAdv = sampleAtmo(srcUV, W, H);
+    vec2 cloudAdv = sampleCloud(vec2(fract(uv.x - wind.x * advScale * 1.15 + 1.0), clamp(uv.y - wind.y * advScale * 1.15, 0.001, 0.999)), W, H);
+
+    // Latitude with seasonal subsolar shift (ITCZ migration)
+    float signedLat = (uv.y - 0.5) * PI;
+    float subsolarLat = sin(season) * tilt;
+    float effLat = clamp(signedLat - subsolarLat, -PI * 0.5, PI * 0.5);
+    float absLat = abs(signedLat);
+
+    // Target surface temperature (°C): insolation + CO2 greenhouse + ice albedo + elevation lapse + volcanic heat
+    float insolation = solar * max(0.05, cos(effLat));
+    float co2Boost = 9.5 * log(max(0.15, co2));
+    float iceAlbedo = climC.z * (isOcean ? 7.5 : 10.5);
+    float thermalInertia = isOcean ? 0.55 : 1.0;
+    float targetTemp = (insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2;
+    targetTemp = clamp(targetTemp, -65.0, 58.0);
+
+    float tempBlend = clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6);
+    float surfTemp = mix(climC.x, targetTemp, tempBlend);
+
+    // Pressure gradient force + prevailing Hadley/Ferrel/Polar circulation
+    float pL = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(-2, 0), W, H)).z;
+    float pR = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(2, 0), W, H)).z;
+    float pD = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(0, -2), W, H)).z;
+    float pU = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(0, 2), W, H)).z;
+    vec2 gradP = vec2(pR - pL, pU - pD);
+
+    // Target zonal pressure belt (ITCZ low, subtropical highs at ±30°, subpolar lows at ±60°, polar highs)
+    float shiftedAbsLat = abs(signedLat - subsolarLat * 0.6);
+    float beltPressure = 0.5 - 0.17 * cos(shiftedAbsLat * 6.0);
+    // Thermal low over warm land, high over cold continents
+    float thermalP = -(surfTemp - 10.0) * 0.0028 * (isOcean ? 0.45 : 1.0);
+    float waveP = (stormNoise(uv, u.climate1.z) - 0.5) * 0.14;
+    float targetP = clamp(beltPressure + thermalP + waveP, 0.1, 0.9);
+    float pressure = mix(atmoAdv.z, targetP, clamp(dtW * 0.35, 0.0, 0.5));
+
+    // Prevailing target wind: Trade easterlies (0-30°), Westerlies (30-60°), Polar easterlies (60-90°)
+    float targetWindU = -cos(shiftedAbsLat * 3.0) * 0.58;
+    float targetWindV = -sin((signedLat - subsolarLat * 0.5) * 6.0) * 0.22;
+
+    // Coriolis deflection perpendicular to pressure gradient
+    float coriolisSign = (signedLat >= 0.0) ? -1.0 : 1.0;
+    vec2 geostrophic = vec2(-gradP.y, gradP.x) * coriolisSign * 2.2 - gradP * 0.9;
+    vec2 newWind = mix(atmoAdv.xy, vec2(targetWindU, targetWindV) + geostrophic, clamp(dtW * 0.42, 0.0, 0.6));
+    // Mountain drag slows wind over high peaks
+    float drag = 1.0 - smoothstep(0.5, 6.0, elev) * 0.32;
+    newWind = clamp(newWind * drag, vec2(-1.2), vec2(1.2));
+
+    // Moisture: evaporate over warm oceans, condense via temperature & orographic lift (wind · ∇elev)
+    float eL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)).w;
+    float eR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)).w;
+    float eD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)).w;
+    float eU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H)).w;
+    vec2 gradElev = vec2((eR - eL) * 0.5, (eU - eD) * 0.5);
+    float orographicLift = max(0.0, dot(newWind, gradElev)) * 2.2;
+    float rainShadow = max(0.0, -dot(newWind, gradElev)) * 1.1;
+
+    float evap = 0.0;
+    if (isOcean && climC.z < 0.7) {
+        float warmFactor = smoothstep(-5.0, 32.0, surfTemp);
+        evap = (0.14 + 0.55 * warmFactor) * dtW * 0.35;
+    } else if (!isOcean && climC.w > 0.05) {
+        evap = min(0.15, climC.w * 0.12) * dtW * 0.25;
+    }
+
+    // ITCZ convective uplift and mid-latitude cyclone lift
+    float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22;
+    float moisture = atmoAdv.w + evap;
+    float precipRate = clamp(moisture * (0.28 + convLift + orographicLift - rainShadow * 0.55), 0.0, 1.0);
+    // Dry out air behind mountains & over subtropical highs
+    moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
+
+    float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
+
+    // Dynamic cloud deck (low stratocumulus + high frontal cirrus)
+    float targetLow = clamp(precip * 0.95 + max(0.0, moisture - 0.35) * 0.65 - rainShadow * 0.3, 0.0, 1.0);
+    float targetHigh = clamp(smoothstep(0.42, 0.78, stormNoise(uv + vec2(0.19, 0.43), u.climate1.z * 0.7)) * (0.25 + 0.75 * clamp(moisture, 0.0, 1.0)) + convLift * 0.35, 0.0, 1.0);
+    vec2 newCloud = mix(cloudAdv, vec2(targetLow, targetHigh), clamp(dtW * 0.38, 0.0, 0.5));
+    // Polar clear dry cold air slightly thins high clouds
+    newCloud *= mix(1.0, 0.72, smoothstep(1.1, 1.5, absLat));
+
+    imageStore(outAtmosphere, gid, vec4(newWind.x, newWind.y, pressure, moisture));
+    imageStore(outClimate, gid, vec4(surfTemp, precip, climC.z, climC.w));
+    imageStore(outCloud, gid, vec4(newCloud.x, newCloud.y, 0.0, 0.0));
+}

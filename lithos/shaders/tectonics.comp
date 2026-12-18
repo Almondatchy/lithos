@@ -1,0 +1,203 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct Plate {
+    vec4 seedVel;
+    vec4 phys;
+    vec4 colorType;
+};
+
+// Set 0: Read-only resources (textures first, then buffers)
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
+layout(set = 0, binding = 3, std430) readonly buffer PlateBuffer {
+    Plate plates[];
+} plateBuf;
+
+// Set 1: Read-write storage textures
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;   // x=dtGeo, y=dtWeather, z=timeMa, w=seasonPhase
+    vec4 climate0;
+    vec4 climate1;   // y=tectonicScale, z=simTimeSec
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+ivec2 wrapCoord(ivec2 p, int W, int H) {
+    int x = p.x % W;
+    if (x < 0) x += W;
+    int y = clamp(p.y, 0, H - 1);
+    return ivec2(x, y);
+}
+
+vec4 fetchBilinearCrust(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec4 a = imageLoad(inCrust, wrapCoord(i0, W, H));
+    vec4 b = imageLoad(inCrust, wrapCoord(i0 + ivec2(1, 0), W, H));
+    vec4 c = imageLoad(inCrust, wrapCoord(i0 + ivec2(0, 1), W, H));
+    vec4 d = imageLoad(inCrust, wrapCoord(i0 + ivec2(1, 1), W, H));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+vec4 fetchBilinearMantle(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec4 a = imageLoad(inMantle, wrapCoord(i0, W, H));
+    vec4 b = imageLoad(inMantle, wrapCoord(i0 + ivec2(1, 0), W, H));
+    vec4 c = imageLoad(inMantle, wrapCoord(i0 + ivec2(0, 1), W, H));
+    vec4 d = imageLoad(inMantle, wrapCoord(i0 + ivec2(1, 1), W, H));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float hash21(vec2 p, uint seed) {
+    uint h = uint(p.x * 374761393.0 + p.y * 668265263.0) + seed * 1442695041u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return float((h ^ (h >> 16)) & 0xFFFFu) / 65535.0;
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float dtGeo = u.timeInfo.x * u.climate1.y;
+
+    vec4 tectC = imageLoad(inTectonic, gid);
+    uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
+    Plate myPlate = plateBuf.plates[pid];
+
+    // Semi-Lagrangian backward advection of crust and mantle along plate velocity
+    vec2 vel = myPlate.seedVel.zw;
+    vec2 srcUV = vec2(fract(uv.x - vel.x * dtGeo * 0.25 + 1.0), clamp(uv.y - vel.y * dtGeo * 0.25, 0.001, 0.999));
+
+    vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : imageLoad(inCrust, gid);
+    vec4 mant  = (dtGeo > 1e-6) ? fetchBilinearMantle(srcUV, W, H) : imageLoad(inMantle, gid);
+
+    // Advect plate ID using nearest neighbor (prevents fractional plate blending)
+    ivec2 srcCoord = wrapCoord(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H);
+    float newPidF = imageLoad(inTectonic, srcCoord).x;
+    uint newPid = uint(clamp(round(newPidF), 0.0, float(u.gridInfo.z - 1u)));
+    Plate pA = plateBuf.plates[newPid];
+
+    // Boundary detection against 4-ring neighborhood
+    float maxConv = 0.0;
+    float maxDiv = 0.0;
+    float maxShear = 0.0;
+    bool isBoundary = false;
+    bool subductingHere = false;
+    bool bothContinental = false;
+
+    const ivec2 offs[8] = ivec2[8](
+        ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3),
+        ivec2(2, 2), ivec2(-2, 2), ivec2(2, -2), ivec2(-2, -2)
+    );
+
+    for (int i = 0; i < 8; ++i) {
+        ivec2 nb = wrapCoord(gid + offs[i], W, H);
+        uint nbPid = uint(clamp(round(imageLoad(inTectonic, nb).x), 0.0, float(u.gridInfo.z - 1u)));
+        if (nbPid != newPid) {
+            isBoundary = true;
+            Plate pB = plateBuf.plates[nbPid];
+            vec2 dir = normalize(vec2(float(offs[i].x) * 2.0, float(offs[i].y)));
+            vec2 dv = pA.seedVel.zw - pB.seedVel.zw;
+            float conv = dot(dv, dir) * 42.0;
+            float shear = abs(dv.x * (-dir.y) + dv.y * dir.x) * 42.0;
+            maxConv = max(maxConv, conv);
+            maxDiv = max(maxDiv, -conv);
+            maxShear = max(maxShear, shear);
+
+            if (conv > 0.05) {
+                if (pA.phys.x > pB.phys.x + 0.02 || (pA.colorType.w < 0.5 && pB.colorType.w > 0.5)) {
+                    subductingHere = true;
+                }
+                if (pA.colorType.w > 0.5 && pB.colorType.w > 0.5) {
+                    bothContinental = true;
+                }
+            }
+        }
+    }
+
+    float stress = tectC.y;
+    float uplift = tectC.z;
+    float magma  = tectC.w;
+    float seismic = mant.w * exp(-max(0.02, dtGeo * 4.0 + u.timeInfo.y * 1.4));
+
+    if (dtGeo > 1e-6) {
+        // Seafloor ages steadily away from ridges
+        mant.z = clamp(mant.z + dtGeo * 0.008, 0.0, 1.0);
+        // Diffuse/cool mantle heat slowly
+        mant.x = max(0.0, mant.x - dtGeo * 0.012);
+        mant.y = mix(mant.y, 0.25 + 0.55 * mant.x, clamp(dtGeo * 0.15, 0.0, 1.0));
+
+        if (isBoundary) {
+            float targetStress = clamp((maxConv + maxDiv + maxShear * 0.8) * 0.55, 0.0, 1.3);
+            stress = clamp(stress + (targetStress - stress) * clamp(dtGeo * 2.5, 0.0, 1.0) + maxShear * dtGeo * 0.25, 0.0, 1.4);
+
+            // Convergent collision / subduction
+            if (maxConv > 0.04) {
+                if (bothContinental) {
+                    // Himalayan-style continental thickening & uplift
+                    crust.x = clamp(crust.x + maxConv * dtGeo * 2.2, 0.0, 72.0);
+                    uplift = mix(uplift, clamp(maxConv * 0.6, 0.0, 1.0), 0.35);
+                    magma = clamp(magma + maxConv * dtGeo * 0.25, 0.0, 1.2);
+                } else if (subductingHere) {
+                    // Oceanic plate dives into trench
+                    crust.w -= maxConv * dtGeo * 0.55;
+                    mant.z = max(0.0, mant.z - dtGeo * 0.02);
+                    uplift = mix(uplift, -clamp(maxConv * 0.7, 0.0, 1.0), 0.4);
+                    magma = clamp(magma + maxConv * dtGeo * 0.45, 0.0, 1.2);
+                } else {
+                    // Overriding arc builds volcanic mountains
+                    crust.x = clamp(crust.x + maxConv * dtGeo * 0.9, 0.0, 68.0);
+                    magma = clamp(magma + maxConv * dtGeo * 0.65, 0.0, 1.3);
+                    uplift = mix(uplift, clamp(maxConv * 0.45, 0.0, 1.0), 0.35);
+                }
+            }
+
+            // Divergent spreading ridge / continental rift
+            if (maxDiv > 0.04) {
+                if (crust.x > 4.0) {
+                    // Thinning continental rift valley
+                    crust.x = max(0.0, crust.x - maxDiv * dtGeo * 1.4);
+                } else {
+                    // New young basaltic seafloor
+                    crust.y = clamp(mix(crust.y, 4.5, clamp(dtGeo * 1.2, 0.0, 1.0)), 2.5, 10.0);
+                    mant.z *= exp(-dtGeo * 2.5);
+                }
+                magma = clamp(magma + maxDiv * dtGeo * 0.75, 0.0, 1.3);
+                mant.x = clamp(mant.x + maxDiv * dtGeo * 0.18, 0.0, 1.3);
+                uplift = mix(uplift, clamp(maxDiv * 0.2, 0.0, 1.0), 0.25);
+            }
+
+            // Earthquake stress release pulse
+            uint frameIdx = floatBitsToUint(u.climate1.w);
+            if (stress > 0.88 && hash21(vec2(gid), frameIdx + u.gridInfo.w) > 0.985) {
+                seismic = clamp(seismic + stress * 0.9, 0.0, 1.3);
+                stress *= 0.45;
+            }
+        } else {
+            stress *= exp(-dtGeo * 1.2);
+            uplift *= exp(-dtGeo * 1.5);
+            magma  *= exp(-dtGeo * 1.4);
+        }
+    }
+
+    imageStore(outCrust, gid, crust);
+    imageStore(outTectonic, gid, vec4(newPidF, stress, uplift, magma));
+    imageStore(outMantle, gid, vec4(mant.x, mant.y, mant.z, seismic));
+}

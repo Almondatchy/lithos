@@ -1,0 +1,114 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inClimate;
+
+// Set 1: Read-write storage textures
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D outClimate;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;   // x=dtGeo, y=dtWeather
+    vec4 climate0;   // w=seaLevelOffset
+    vec4 climate1;   // x=erosionRate
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+ivec2 wrapCoord(ivec2 p, int W, int H) {
+    int x = p.x % W;
+    if (x < 0) x += W;
+    int y = clamp(p.y, 0, H - 1);
+    return ivec2(x, y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec4 crust = imageLoad(inCrust, gid);
+    vec4 clim  = imageLoad(inClimate, gid);
+
+    float dtGeo = u.timeInfo.x;
+    float dtW = u.timeInfo.y;
+    float seaLevel = u.climate0.w;
+    float erosionRate = u.climate1.x;
+
+    float elev = crust.w - seaLevel;
+    float eL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)).w;
+    float eR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)).w;
+    float eD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)).w;
+    float eU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H)).w;
+    float avgN = 0.25 * (eL + eR + eD + eU);
+
+    // Uphill runoff inflow for approximate river/valley channels
+    float maxHigher = max(max(eL, eR), max(eD, eU)) - crust.w;
+    float slope = max(0.0, length(vec2(eR - eL, eU - eD)) * 0.5);
+
+    // Compute upstream runoff accumulation
+    float inflow = 0.0;
+    if (elev > 0.0) {
+        if (eL > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(-1, 0), W, H)).w * 0.35;
+        if (eR > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(1, 0), W, H)).w * 0.35;
+        if (eD > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(0, -1), W, H)).w * 0.35;
+        if (eU > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(0, 1), W, H)).w * 0.35;
+    }
+
+    float targetRiver = (elev > 0.0) ? clamp(clim.y * 0.28 + inflow * 0.88, 0.0, 1.5) : 0.0;
+    float river = mix(clim.w, targetRiver, clamp(dtW * 0.22 + dtGeo * 0.8, 0.0, 0.5));
+
+    // Glacial ice & snowpack balance
+    float temp = clim.x;
+    float precip = clim.y;
+    float ice = clim.z;
+    if (temp < 0.0) {
+        float grow = smoothstep(0.0, -12.0, temp) * (0.25 + 0.75 * precip) * (dtW * 0.08 + dtGeo * 0.45);
+        ice = clamp(ice + grow, 0.0, 1.0);
+    } else {
+        float melt = smoothstep(0.0, 12.0, temp) * (dtW * 0.12 + dtGeo * 0.65);
+        ice = clamp(ice - melt, 0.0, 1.0);
+    }
+    // Sea ice forms only below -1.8°C
+    if (elev < 0.0 && temp > -1.8) {
+        ice = max(0.0, ice - (dtW * 0.2 + dtGeo * 0.8));
+    }
+
+    // Hydraulic + thermal + glacial erosion on land and shallow deposition in basins
+    if (dtGeo > 1e-6 && erosionRate > 0.001) {
+        float stepE = min(0.18, dtGeo * erosionRate * 0.35);
+        if (elev > 0.0) {
+            float cut = (slope * (0.35 + precip * 0.85 + river * 0.65) + ice * slope * 0.6) * stepE;
+            // Remove sediment first, then bedrock/continental crust
+            float sedCut = min(crust.z, cut * 0.7);
+            crust.z = max(0.0, crust.z - sedCut);
+            crust.x = max(0.0, crust.x - (cut - sedCut) * 1.4);
+            crust.w = max(-10.5, crust.w - cut * 0.55);
+
+            // Talus deposit inside concave valleys
+            if (crust.w < avgN - 0.02) {
+                float dep = (avgN - crust.w) * stepE * 0.55;
+                crust.z = clamp(crust.z + dep, 0.0, 9.0);
+                crust.w = clamp(crust.w + dep * 0.45, -10.5, 9.2);
+            }
+        } else {
+            // Submarine sediment deposition near continental shelves
+            if (maxHigher > 0.05 && elev > -3.5) {
+                float dep = clamp(maxHigher * 0.25, 0.0, 0.5) * stepE * 0.4;
+                crust.z = clamp(crust.z + dep, 0.0, 9.0);
+                crust.w = min(crust.w + dep * 0.25, seaLevel + 0.05);
+            }
+        }
+    }
+
+    imageStore(outCrust, gid, crust);
+    imageStore(outClimate, gid, vec4(temp, precip, ice, river));
+}

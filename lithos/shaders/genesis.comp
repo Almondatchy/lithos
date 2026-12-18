@@ -1,0 +1,247 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct Plate {
+    vec4 seedVel;   // xy = seedUV, zw = velUV per Myr
+    vec4 phys;      // x = density, y = continentalBias, z = mantleDrag, w = avgStress
+    vec4 colorType; // rgb = display tint, w = isContinental
+};
+
+// Set 0: Read-only resources (buffers)
+layout(set = 0, binding = 0, std430) readonly buffer PlateBuffer {
+    Plate plates[];
+} plateBuf;
+
+// Set 1: Read-write resources (storage textures)
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
+layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
+layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D outClimate;
+layout(set = 1, binding = 5, rg16f)   uniform writeonly image2D outCloud;
+
+// Set 2: Uniform buffer (exact match to SimUniforms in Types.hpp)
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;      // gridW, gridH, numPlates, seed
+    vec4 timeInfo;       // dtGeo, dtWeather, timeMa, seasonPhase
+    vec4 climate0;       // axialTiltRad, solarLuminosity, greenhouseCO2, seaLevelOffset
+    vec4 climate1;       // erosionRate, tectonicScale, simTimeSec, frameIndex(floatbits)
+    vec4 brush0;         // brushU, brushV, brushRadius, brushStrength
+    vec4 brush1;         // brushTool(bits), brushActive(bits), brushDeltaU, brushDeltaV
+    vec4 sliceInfo;      // startU, startV, endU, endV
+    vec4 extra;          // shiftHeld, pad0, pad1, pad2
+} u;
+
+const float PI = 3.14159265359;
+
+uint hashU(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float hash21(vec2 p, uint seed) {
+    uvec2 q = uvec2(ivec2(floor(p)) + 32768);
+    uint h = hashU(q.x * 1973u + q.y * 9277u + seed * 26699u);
+    return float(h & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+// Seamless periodic value noise in X (period px), standard in Y
+float periodicNoise(vec2 p, float periodX, uint seed) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+
+    float x0 = mod(i.x, periodX);
+    float x1 = mod(i.x + 1.0, periodX);
+
+    float a = hash21(vec2(x0, i.y), seed);
+    float b = hash21(vec2(x1, i.y), seed);
+    float c = hash21(vec2(x0, i.y + 1.0), seed);
+    float d = hash21(vec2(x1, i.y + 1.0), seed);
+
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float periodicFbm(vec2 uv, float baseFreqX, uint seed) {
+    float val = 0.0;
+    float amp = 0.5;
+    float fx = baseFreqX;
+    for (int i = 0; i < 6; ++i) {
+        vec2 p = vec2(uv.x * fx, uv.y * (fx * 0.5));
+        val += amp * periodicNoise(p, fx, seed + uint(i) * 1013u);
+        fx *= 2.0;
+        amp *= 0.5;
+    }
+    return val;
+}
+
+float sphereWrapDist(vec2 a, vec2 b) {
+    float du = abs(a.x - b.x);
+    du = min(du, 1.0 - du);
+    // Approximate latitude scaling for equirectangular projection
+    float midLat = (0.5 * (a.y + b.y) - 0.5) * PI;
+    float latScale = max(0.28, cos(midLat));
+    float dx = du * 2.0 * latScale;
+    float dy = (a.y - b.y);
+    return sqrt(dx * dx + dy * dy);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    uint seed = u.gridInfo.w;
+    uint numPlates = u.gridInfo.z;
+
+    // Domain-warp UV for organic curved plate boundaries
+    float warpX = (periodicFbm(uv + vec2(0.17, 0.31), 6.0, seed + 17u) - 0.5) * 0.085;
+    float warpY = (periodicFbm(uv + vec2(0.63, 0.09), 6.0, seed + 53u) - 0.5) * 0.065;
+    vec2 wuv = vec2(fract(uv.x + warpX + 1.0), clamp(uv.y + warpY, 0.001, 0.999));
+
+    // Find closest & second closest tectonic plate
+    uint bestId = 0u;
+    uint secondId = 0u;
+    float bestDist = 1e9;
+    float secondDist = 1e9;
+
+    for (uint i = 0u; i < numPlates; ++i) {
+        vec2 pSeed = plateBuf.plates[i].seedVel.xy;
+        float d = sphereWrapDist(wuv, pSeed);
+        if (d < bestDist) {
+            secondDist = bestDist;
+            secondId = bestId;
+            bestDist = d;
+            bestId = i;
+        } else if (d < secondDist) {
+            secondDist = d;
+            secondId = i;
+        }
+    }
+
+    Plate pA = plateBuf.plates[bestId];
+    Plate pB = plateBuf.plates[secondId];
+    float edgeDist = secondDist - bestDist;
+    float boundaryMask = exp(-edgeDist * 52.0);
+
+    // Relative convergence along normal from A -> B
+    vec2 pAuv = pA.seedVel.xy;
+    vec2 pBuv = pB.seedVel.xy;
+    float du = pBuv.x - pAuv.x;
+    du -= floor(du + 0.5);
+    vec2 nAB = vec2(du * 2.0, pBuv.y - pAuv.y);
+    float nLen = max(length(nAB), 1e-4);
+    nAB /= nLen;
+    vec2 relVel = pA.seedVel.zw - pB.seedVel.zw;
+    float convergence = dot(relVel, nAB) * 40.0; // >0 convergent, <0 divergent
+
+    // Multi-octave continental noise
+    float contNoise = periodicFbm(uv, 6.0, seed + 211u);
+    float detailNoise = periodicFbm(uv, 24.0, seed + 409u);
+    float ridgeNoise = 1.0 - abs(periodicFbm(uv, 16.0, seed + 701u) * 2.0 - 1.0);
+    float lat = abs(uv.y - 0.5) * 2.0; // 0 equator .. 1 pole
+
+    // Combine plate continental bias with fBm so continents sit naturally on plates
+    float contScore = pA.phys.y * 0.56 + contNoise * 0.52 + (detailNoise - 0.5) * 0.16 - 0.12;
+    // Slight polar ocean/land variety
+    contScore += smoothstep(0.75, 1.0, lat) * 0.08 * (detailNoise - 0.35);
+
+    float contMask = smoothstep(0.46, 0.56, contScore);
+    float shelfMask = smoothstep(0.39, 0.50, contScore);
+
+    float contThick = contMask * (26.0 + 18.0 * smoothstep(0.50, 0.85, contScore) + 8.0 * ridgeNoise);
+    float oceanThick = mix(6.5 + 2.5 * detailNoise, 0.0, contMask);
+    float sediment = mix(0.6 * shelfMask, 0.35 + 0.6 * (1.0 - ridgeNoise), contMask);
+
+    // Add initial orogenic mountains on convergent boundaries & rifts on divergent boundaries
+    float uplift = 0.0;
+    float magma = 0.0;
+    float stress = boundaryMask * clamp(abs(convergence) * 0.65, 0.0, 1.0);
+
+    if (convergence > 0.05) {
+        bool bothCont = (pA.colorType.w > 0.5 && pB.colorType.w > 0.5);
+        if (bothCont) {
+            contThick += boundaryMask * clamp(convergence, 0.0, 1.8) * (10.0 + 12.0 * ridgeNoise);
+            uplift = boundaryMask * clamp(convergence, 0.0, 1.5) * 0.85;
+            magma = boundaryMask * 0.25;
+        } else {
+            // Subduction trench + island/volcanic arc
+            uplift = -boundaryMask * clamp(convergence, 0.0, 1.5) * 0.75;
+            magma = boundaryMask * clamp(convergence, 0.0, 1.5) * 0.75;
+            if (pA.colorType.w > 0.5) {
+                contThick += boundaryMask * 9.0 * ridgeNoise;
+            } else {
+                oceanThick = max(2.2, oceanThick - boundaryMask * 2.2);
+            }
+        }
+    } else if (convergence < -0.05) {
+        // Mid-ocean ridge / continental rift
+        float divStr = clamp(-convergence, 0.0, 1.6);
+        oceanThick = max(2.4, oceanThick - boundaryMask * divStr * 2.4);
+        magma = boundaryMask * divStr * 0.85;
+        uplift = boundaryMask * divStr * 0.25;
+    }
+
+    // Mantle plumes / hotspots
+    float plumeField = periodicFbm(uv + vec2(0.41, 0.73), 8.0, seed + 997u);
+    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * 0.85 + magma * 0.45;
+    float lithoTemp = clamp(0.25 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
+
+    // Seafloor age proxy (young at ridges, old in deep abyss)
+    float crustAge = mix(clamp(edgeDist * 5.2 + detailNoise * 0.15, 0.02, 0.98), 0.75, contMask);
+    if (convergence < -0.05) {
+        crustAge *= smoothstep(0.0, 0.09, edgeDist);
+    }
+
+    // Isostatic elevation calculation (km relative to sea level)
+    float rhoM = 3.32;
+    float rhoC = 2.72;
+    float rhoO = 2.98;
+    float cElev = (contThick * (rhoM - rhoC) / rhoM) - 4.4 + sediment * 0.45;
+    float oElev = -4.2 + (1.0 - crustAge) * 1.9 + (oceanThick - 6.5) * 0.35 + sediment * 0.22;
+    float elev = mix(oElev, cElev, contMask);
+    // Crisp trench depression along oceanic subduction zones
+    if (convergence > 0.05 && pA.colorType.w < 0.5) {
+        elev -= boundaryMask * clamp(convergence, 0.0, 1.4) * 3.8;
+    }
+    // Slight ridge uplift on divergent oceanic boundaries
+    if (convergence < -0.05 && contMask < 0.5) {
+        elev += boundaryMask * clamp(-convergence, 0.0, 1.4) * 1.65;
+    }
+    // Detail relief modulation
+    elev += (detailNoise - 0.5) * mix(0.8, 1.4, contMask);
+    elev = clamp(elev, -10.5, 8.8);
+
+    // Initial prevailing atmospheric state (Hadley / Ferrel / Polar cells)
+    float signedLat = (uv.y - 0.5) * PI; // -pi/2 .. pi/2
+    float absLatDeg = abs(signedLat) * (180.0 / PI);
+    float windU = -cos(absLatDeg * 0.05235988 * 3.0) * 0.55; // trade easterlies, mid-lat westerlies, polar easterlies
+    float windV = -sin(signedLat * 6.0) * 0.22;
+    float pressure = 0.5 + 0.16 * cos(absLatDeg * (PI / 30.0)) + (contNoise - 0.5) * 0.08;
+    float moisture = mix(0.72, 0.38, contMask) * (0.45 + 0.55 * cos(signedLat * 1.2));
+
+    // Initial climate
+    float baseTemp = 30.0 * cos(signedLat * 1.08) - 18.0 * pow(abs(sin(signedLat)), 2.2) + 8.0 * (u.climate0.z - 1.0);
+    float elevLapse = max(0.0, elev) * 6.4;
+    float surfTemp = baseTemp - elevLapse;
+    float precip = clamp(moisture * (0.5 + 0.5 * smoothstep(-0.2, 0.8, cos(signedLat * 3.0))), 0.0, 1.0);
+    float ice = smoothstep(0.0, -10.0, surfTemp) * (0.6 + 0.4 * precip);
+    if (elev < -0.1 && surfTemp > -2.5) ice = 0.0;
+
+    float lowCloud = clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0);
+    float highCloud = clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0);
+
+    imageStore(outCrust, gid, vec4(contThick, oceanThick, sediment, elev));
+    imageStore(outTectonic, gid, vec4(float(bestId), stress, uplift, magma));
+    imageStore(outMantle, gid, vec4(mantleHeat, lithoTemp, crustAge, 0.0));
+    imageStore(outAtmosphere, gid, vec4(windU, windV, pressure, moisture));
+    imageStore(outClimate, gid, vec4(surfTemp, precip, ice, 0.0));
+    imageStore(outCloud, gid, vec4(lowCloud, highCloud, 0.0, 0.0));
+}

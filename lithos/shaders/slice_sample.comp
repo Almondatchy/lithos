@@ -1,0 +1,70 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct SliceColumn {
+    vec4 crust;   // contThick, oceanThick, sediment, elevation
+    vec4 tect;    // plateId, stress, upliftSubduct, magmaFlux
+    vec4 mantle;  // mantleHeat, lithoTemp, crustAge, seismic
+    vec4 climate; // surfaceTemp, precip, iceThick, cloudDensity
+};
+
+// Set 0: Read-only storage textures
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 4, rg16f)   uniform readonly image2D inCloud;
+
+// Set 1: Read-write storage buffer
+layout(set = 1, binding = 0, std430) buffer SliceBuffer {
+    SliceColumn cols[];
+} sliceBuf;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;  // startU, startV, endU, endV
+    vec4 extra;
+} u;
+
+ivec2 wrapCoord(ivec2 p, int W, int H) {
+    int x = p.x % W;
+    if (x < 0) x += W;
+    int y = clamp(p.y, 0, H - 1);
+    return ivec2(x, y);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= 256u) return;
+
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+
+    float t = float(idx) / 255.0;
+    // Shortest wraparound longitude path between slice endpoints
+    float du = u.sliceInfo.z - u.sliceInfo.x;
+    du -= floor(du + 0.5);
+    float su = fract(u.sliceInfo.x + du * t + 1.0);
+    float sv = clamp(mix(u.sliceInfo.y, u.sliceInfo.w, t), 0.001, 0.999);
+
+    ivec2 coord = wrapCoord(ivec2(floor(vec2(su * float(W), sv * float(H)))), W, H);
+    vec4 crust = imageLoad(inCrust, coord);
+    vec4 tect  = imageLoad(inTectonic, coord);
+    vec4 mant  = imageLoad(inMantle, coord);
+    vec4 clim  = imageLoad(inClimate, coord);
+    vec2 cld   = imageLoad(inCloud, coord).xy;
+
+    SliceColumn col;
+    col.crust   = crust;
+    col.tect    = tect;
+    col.mantle  = mant;
+    col.climate = vec4(clim.x, clim.y, clim.z, clamp(cld.x * 0.75 + cld.y * 0.55, 0.0, 1.0));
+    sliceBuf.cols[idx] = col;
+}

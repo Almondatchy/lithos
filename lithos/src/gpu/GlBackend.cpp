@@ -524,12 +524,12 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 0, plateSsbo_);
 
     auto runInto = [&](bool writeA) {
-        gl_.BindImageTexture(6,  writeA ? crust_.a    : crust_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(7,  writeA ? tectonic_.a : tectonic_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(8,  writeA ? mantle_.a   : mantle_.b,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(9,  writeA ? atmo_.a     : atmo_.b,     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(10, writeA ? climate_.a  : climate_.b,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(11, writeA ? cloud_.a    : cloud_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
+        gl_.BindImageTexture(0, writeA ? crust_.a    : crust_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+        gl_.BindImageTexture(1, writeA ? tectonic_.a : tectonic_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+        gl_.BindImageTexture(2, writeA ? mantle_.a   : mantle_.b,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindImageTexture(3, writeA ? atmo_.a     : atmo_.b,     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindImageTexture(4, writeA ? climate_.a  : climate_.b,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindImageTexture(5, writeA ? cloud_.a    : cloud_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
         computeBarrier();
     };
@@ -546,16 +546,19 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
 void GlBackend::applyBrushPass(const SimUniforms& uniforms) {
     uploadSimUniforms(uniforms);
     gl_.UseProgram(progBrush_);
-    gl_.BindImageTexture(0,  crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1,  tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(2,  mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(3,  atmo_.curr(),     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(4,  climate_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(6,  crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(7,  tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(8,  mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(9,  atmo_.prev(),     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(10, climate_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    // Inputs bound as sampler2D texture units 0..4 to stay within GL 4.3's 8 image units
+    gl::GLuint inTexes[5]{
+        crust_.curr(), tectonic_.curr(), mantle_.curr(), atmo_.curr(), climate_.curr()
+    };
+    for (uint32_t i = 0; i < 5; ++i) {
+        gl_.ActiveTexture(gl::kTEXTURE0 + i);
+        gl_.BindTexture(gl::kTEXTURE_2D, inTexes[i]);
+    }
+    gl_.BindImageTexture(0, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(1, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(2, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(3, atmo_.prev(),     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(4, climate_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
     crust_.swap(); tectonic_.swap(); mantle_.swap(); atmo_.swap(); climate_.swap();
@@ -570,9 +573,9 @@ void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
     gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(6, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(7, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(8, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(3, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(4, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(5, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
     crust_.swap(); tectonic_.swap(); mantle_.swap();
@@ -582,8 +585,8 @@ void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
     gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(6, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(7, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(3, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(4, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
     crust_.swap(); tectonic_.swap();
@@ -592,8 +595,8 @@ void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
     gl_.UseProgram(progErosion_);
     gl_.BindImageTexture(0, crust_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(1, climate_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(6, crust_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(7, climate_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(2, crust_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(3, climate_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
     crust_.swap(); climate_.swap();
@@ -609,9 +612,9 @@ void GlBackend::stepWeatherPass(const SimUniforms& uniforms) {
     gl_.BindImageTexture(2, atmo_.curr(),     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
     gl_.BindImageTexture(3, climate_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
     gl_.BindImageTexture(4, cloud_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRG16F);
-    gl_.BindImageTexture(6, atmo_.prev(),     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(7, climate_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(8, cloud_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
+    gl_.BindImageTexture(5, atmo_.prev(),     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(6, climate_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(7, cloud_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
     atmo_.swap(); climate_.swap(); cloud_.swap();
@@ -623,8 +626,8 @@ void GlBackend::stepWeatherPass(const SimUniforms& uniforms) {
     gl_.UseProgram(progErosion_);
     gl_.BindImageTexture(0, crust_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(1, climate_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(6, crust_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(7, climate_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(2, crust_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(3, climate_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
     crust_.swap(); climate_.swap();
@@ -635,7 +638,7 @@ void GlBackend::refreshVisualCache(const SimUniforms& uniforms) {
     gl_.UseProgram(progBiome_);
     gl_.BindImageTexture(0, crust_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
     gl_.BindImageTexture(1, climate_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(6, normalBiome_,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(2, normalBiome_,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
 }

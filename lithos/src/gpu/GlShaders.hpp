@@ -5,7 +5,7 @@ namespace lithos::gl::shaders {
 // ==============================================================================
 // 1. genesis.comp (GLSL 430 core)
 //    SSBO binding=0: PlateBuffer (readonly)
-//    Images 6..11: outCrust, outTectonic, outMantle, outAtmosphere, outClimate, outCloud
+//    Images 0..5: outCrust, outTectonic, outMantle, outAtmosphere, outClimate, outCloud
 //    UBO binding=0: SimUniforms (128B)
 // ==============================================================================
 inline constexpr const char* kGenesisComp = R"GLSL(#version 430 core
@@ -21,12 +21,12 @@ layout(std430, binding = 0) readonly buffer PlateBuffer {
     Plate plates[];
 } plateBuf;
 
-layout(binding = 6,  rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 7,  rgba32f) uniform writeonly image2D outTectonic;
-layout(binding = 8,  rgba16f) uniform writeonly image2D outMantle;
-layout(binding = 9,  rgba16f) uniform writeonly image2D outAtmosphere;
-layout(binding = 10, rgba16f) uniform writeonly image2D outClimate;
-layout(binding = 11, rg16f)   uniform writeonly image2D outCloud;
+layout(binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
+layout(binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
+layout(binding = 4, rgba16f) uniform writeonly image2D outClimate;
+layout(binding = 5, rg16f)   uniform writeonly image2D outCloud;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -220,23 +220,24 @@ void main() {
 
 // ==============================================================================
 // 2. brush.comp (GLSL 430 core)
-//    Images 0..4: inCrust, inTectonic, inMantle, inAtmosphere, inClimate
-//    Images 6..10: outCrust, outTectonic, outMantle, outAtmosphere, outClimate
+//    Samplers 0..4: inCrust, inTectonic, inMantle, inAtmosphere, inClimate
+//    Images 0..4:   outCrust, outTectonic, outMantle, outAtmosphere, outClimate
+//    (Uses sampler2D inputs to stay within OpenGL 4.3's 8-image-unit guarantee)
 // ==============================================================================
 inline constexpr const char* kBrushComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
-layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
-layout(binding = 3, rgba16f) uniform readonly image2D inAtmosphere;
-layout(binding = 4, rgba16f) uniform readonly image2D inClimate;
+layout(binding = 0) uniform sampler2D inCrust;
+layout(binding = 1) uniform sampler2D inTectonic;
+layout(binding = 2) uniform sampler2D inMantle;
+layout(binding = 3) uniform sampler2D inAtmosphere;
+layout(binding = 4) uniform sampler2D inClimate;
 
-layout(binding = 6,  rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 7,  rgba32f) uniform writeonly image2D outTectonic;
-layout(binding = 8,  rgba16f) uniform writeonly image2D outMantle;
-layout(binding = 9,  rgba16f) uniform writeonly image2D outAtmosphere;
-layout(binding = 10, rgba16f) uniform writeonly image2D outClimate;
+layout(binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
+layout(binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
+layout(binding = 4, rgba16f) uniform writeonly image2D outClimate;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -255,11 +256,11 @@ void main() {
     int H = int(u.gridInfo.y);
     if (gid.x >= W || gid.y >= H) return;
 
-    vec4 crust = imageLoad(inCrust, gid);
-    vec4 tect  = imageLoad(inTectonic, gid);
-    vec4 mant  = imageLoad(inMantle, gid);
-    vec4 atmo  = imageLoad(inAtmosphere, gid);
-    vec4 clim  = imageLoad(inClimate, gid);
+    vec4 crust = texelFetch(inCrust, gid, 0);
+    vec4 tect  = texelFetch(inTectonic, gid, 0);
+    vec4 mant  = texelFetch(inMantle, gid, 0);
+    vec4 atmo  = texelFetch(inAtmosphere, gid, 0);
+    vec4 clim  = texelFetch(inClimate, gid, 0);
 
     uint brushActive = floatBitsToUint(u.brush1.y);
     uint tool = floatBitsToUint(u.brush1.x);
@@ -344,9 +345,9 @@ layout(std430, binding = 0) readonly buffer PlateBuffer {
     Plate plates[];
 } plateBuf;
 
-layout(binding = 6, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 7, rgba32f) uniform writeonly image2D outTectonic;
-layout(binding = 8, rgba16f) uniform writeonly image2D outMantle;
+layout(binding = 3, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 4, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 5, rgba16f) uniform writeonly image2D outMantle;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -508,8 +509,8 @@ layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
 layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
 
-layout(binding = 6, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 7, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 3, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 4, rgba32f) uniform writeonly image2D outTectonic;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -586,9 +587,9 @@ layout(binding = 2, rgba16f) uniform readonly image2D inAtmosphere;
 layout(binding = 3, rgba16f) uniform readonly image2D inClimate;
 layout(binding = 4, rg16f)   uniform readonly image2D inCloud;
 
-layout(binding = 6, rgba16f) uniform writeonly image2D outAtmosphere;
-layout(binding = 7, rgba16f) uniform writeonly image2D outClimate;
-layout(binding = 8, rg16f)   uniform writeonly image2D outCloud;
+layout(binding = 5, rgba16f) uniform writeonly image2D outAtmosphere;
+layout(binding = 6, rgba16f) uniform writeonly image2D outClimate;
+layout(binding = 7, rg16f)   uniform writeonly image2D outCloud;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -746,8 +747,8 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 1, rgba16f) uniform readonly image2D inClimate;
 
-layout(binding = 6, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 7, rgba16f) uniform writeonly image2D outClimate;
+layout(binding = 2, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 3, rgba16f) uniform writeonly image2D outClimate;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -837,7 +838,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 1, rgba16f) uniform readonly image2D inClimate;
-layout(binding = 6, rgba16f) uniform writeonly image2D outNormalBiome;
+layout(binding = 2, rgba16f) uniform writeonly image2D outNormalBiome;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;

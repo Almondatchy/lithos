@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/Config.hpp"
 #include <SDL3/SDL.h>
 #include <cstdint>
 #include <string>
@@ -37,8 +38,13 @@ public:
     GpuContext(const GpuContext&) = delete;
     GpuContext& operator=(const GpuContext&) = delete;
 
-    bool init(const char* title, int width, int height, bool fullscreen, bool enableValidation);
+    bool init(const char* title, int width, int height, bool fullscreen, PresentModePref presentMode, bool enableValidation);
     void shutdown();
+
+    bool setFullscreen(bool fullscreen) const;
+    PresentModePref setPresentMode(PresentModePref requested) const;
+    bool validationActive() const { return validationActive_; }
+    const char* driverName() const;
 
     SDL_Window* window() const { return window_; }
     SDL_GPUDevice* device() const { return device_; }
@@ -63,6 +69,7 @@ private:
 
     SDL_Window* window_ = nullptr;
     SDL_GPUDevice* device_ = nullptr;
+    bool validationActive_ = false;
     std::string baseShaderDir_;
 };
 

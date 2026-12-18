@@ -78,6 +78,30 @@ bool Simulation::init(const GpuContext& gpu, uint32_t gridW, uint32_t gridH, uin
     return true;
 }
 
+bool Simulation::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) {
+    if (!gpu_ || !gpu_->device()) return false;
+    SDL_GPUDevice* dev = gpu_->device();
+    SDL_WaitForGPUIdle(dev);
+
+    if (cursorFence_) {
+        SDL_ReleaseGPUFence(dev, cursorFence_);
+        cursorFence_ = nullptr;
+    }
+    if (cursorTB_) {
+        SDL_ReleaseGPUTransferBuffer(dev, cursorTB_);
+        cursorTB_ = nullptr;
+    }
+    telemetry_.valid = false;
+
+    releaseResources();
+    gridW_ = gridW;
+    gridH_ = gridH;
+
+    if (!createResources()) return false;
+    regenerate(seed, climate);
+    return true;
+}
+
 void Simulation::shutdown() {
     if (!gpu_ || !gpu_->device()) return;
     SDL_GPUDevice* dev = gpu_->device();

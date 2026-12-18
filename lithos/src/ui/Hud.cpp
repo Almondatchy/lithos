@@ -9,15 +9,18 @@ namespace lithos {
 namespace {
 
 // Lithos observatory theme tokens
-constexpr HudColor kBgPanel     { 0.043f, 0.071f, 0.094f, 0.86f }; // #0B1218
-constexpr HudColor kBgHeader    { 0.031f, 0.051f, 0.071f, 0.92f };
+constexpr HudColor kBgPanel     { 0.043f, 0.071f, 0.094f, 0.88f }; // #0B1218
+constexpr HudColor kBgModal     { 0.043f, 0.068f, 0.092f, 0.96f };
+constexpr HudColor kBgHeader    { 0.031f, 0.051f, 0.071f, 0.94f };
+constexpr HudColor kBgInput     { 0.024f, 0.040f, 0.058f, 0.98f };
+constexpr HudColor kBackdropDim { 0.012f, 0.022f, 0.036f, 0.68f };
 constexpr HudColor kBorder      { 0.165f, 0.224f, 0.278f, 0.95f }; // #2A3947
-constexpr HudColor kBtnIdle     { 0.082f, 0.125f, 0.165f, 0.90f };
-constexpr HudColor kBtnHover    { 0.135f, 0.195f, 0.245f, 0.96f };
+constexpr HudColor kBtnIdle     { 0.082f, 0.125f, 0.165f, 0.92f };
+constexpr HudColor kBtnHover    { 0.135f, 0.195f, 0.245f, 0.98f };
 constexpr HudColor kAmber       { 0.941f, 0.659f, 0.235f, 1.00f }; // #F0A83C
-constexpr HudColor kAmberBg     { 0.340f, 0.220f, 0.075f, 0.95f };
+constexpr HudColor kAmberBg     { 0.340f, 0.220f, 0.075f, 0.96f };
 constexpr HudColor kCyan        { 0.302f, 0.769f, 0.878f, 1.00f }; // #4DC4E0
-constexpr HudColor kCyanBg      { 0.090f, 0.255f, 0.305f, 0.95f };
+constexpr HudColor kCyanBg      { 0.090f, 0.255f, 0.305f, 0.96f };
 constexpr HudColor kText        { 0.902f, 0.929f, 0.953f, 1.00f }; // #E6EDF3
 constexpr HudColor kTextMuted   { 0.560f, 0.640f, 0.715f, 1.00f };
 constexpr HudColor kTrack       { 0.145f, 0.200f, 0.250f, 1.00f };
@@ -101,9 +104,251 @@ void Hud::slider(Renderer& r, HudState& st, int id, float x, float y, float w,
     r.pushRect(kx, trackY - 2.0f, 6.0f, trackH + 4.0f, kText);
 }
 
+void Hud::textField(Renderer& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
+                    std::string& value, const char* placeholder) {
+    bool hovered = hit(st.mouseX, st.mouseY, x, y, w, h);
+    if (hovered) st.wantCaptureMouse = true;
+    if (st.mousePressed) {
+        if (hovered) {
+            st.config.focusedField = fieldId;
+        } else if (st.config.focusedField == fieldId) {
+            st.config.focusedField = TextFieldId::None;
+        }
+    }
+
+    bool focused = (st.config.focusedField == fieldId);
+    r.pushRect(x, y, w, h, kBgInput);
+    r.pushRectOutline(x, y, w, h, 1.0f, focused ? kCyan : (hovered ? kTextMuted : kBorder));
+
+    float scale = 1.20f;
+    float th = float(FontAtlasData::kGlyphH) * scale;
+    float ty = y + (h - th) * 0.5f;
+
+    std::string shown = value.empty() ? std::string(placeholder) : value;
+    HudColor col = value.empty() ? kTextMuted : kText;
+    // Truncate left side if wider than field
+    size_t maxChars = size_t(std::max(4.0f, (w - 18.0f) / (float(FontAtlasData::kGlyphW) * scale)));
+    if (shown.size() > maxChars) {
+        shown = shown.substr(shown.size() - maxChars);
+    }
+    r.pushText(x + 8.0f, ty, scale, col, shown);
+
+    if (focused) {
+        float caretX = x + 9.0f + (value.empty() ? 0.0f : r.measureText(scale, shown));
+        r.pushRect(caretX, ty - 1.0f, 2.0f, th + 2.0f, kCyan);
+    }
+}
+
+void Hud::drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bool isLauncher) {
+    const float cardW = std::min(740.0f, viewW - 48.0f);
+    const float cardH = std::min(436.0f, viewH - 48.0f);
+    const float cx = (viewW - cardW) * 0.5f;
+    const float cy = (viewH - cardH) * 0.5f;
+
+    // Dim backdrop & capture all pointer events underneath modal
+    r.pushRect(0.0f, 0.0f, viewW, viewH, kBackdropDim);
+    st.wantCaptureMouse = true;
+
+    // Modal frame & header bar
+    r.pushRect(cx, cy, cardW, cardH, kBgModal);
+    r.pushRect(cx, cy, cardW, 56.0f, kBgHeader);
+    r.pushRect(cx, cy + 55.0f, cardW, 1.0f, kBorder);
+    r.pushRectOutline(cx, cy, cardW, cardH, 1.0f, kBorder);
+
+    r.pushRect(cx + 18.0f, cy + 16.0f, 6.0f, 24.0f, kAmber);
+    r.pushText(cx + 32.0f, cy + 14.0f, 2.0f, kText,
+               isLauncher ? "LITHOS" : "CONFIGURATION");
+    r.pushText(cx + 32.0f, cy + 35.0f, 1.05f, kTextMuted,
+               isLauncher ? "PLANETARY TECTONICS & CLIMATE SANDBOX  |  SDL3 GPU / VULKAN"
+                          : "CHANGES APPLY LIVE & SAVE AUTOMATICALLY TO LITHOS.CFG");
+
+    char gpuTag[96];
+    std::snprintf(gpuTag, sizeof(gpuTag), "GPU: %s", st.config.gpuDriverName.c_str());
+    float gw = r.measureText(1.05f, gpuTag);
+    r.pushText(cx + cardW - gw - 20.0f, cy + 23.0f, 1.05f, kCyan, gpuTag);
+
+    // Two-column layout
+    float padX = 24.0f;
+    float colGap = 28.0f;
+    float colW = (cardW - padX * 2.0f - colGap) * 0.5f;
+    float lx = cx + padX;
+    float rx = lx + colW + colGap;
+    float y0 = cy + 74.0f;
+
+    // Center divider
+    r.pushRect(lx + colW + colGap * 0.5f, y0, 1.0f, cardH - 150.0f, kBorder);
+
+    // ---------------- LEFT COLUMN: WORLD & SIMULATION ----------------
+    float y = y0;
+    r.pushText(lx, y, 1.2f, kCyan, "WORLD & SIMULATION");
+    y += 22.0f;
+
+    // Grid resolution presets (2x2 grid)
+    uint32_t vramMB = estimateGridVramMB(st.config.draft.gridWidth, st.config.draft.gridHeight);
+    char gridHdr[64];
+    std::snprintf(gridHdr, sizeof(gridHdr), "GRID RESOLUTION  (~%u MB VRAM)", vramMB);
+    r.pushText(lx, y, 1.05f, kTextMuted, gridHdr);
+    y += 16.0f;
+
+    float gBtnW = (colW - 8.0f) * 0.5f;
+    for (uint32_t i = 0; i < uint32_t(kGridPresets.size()); ++i) {
+        const auto& gp = kGridPresets[i];
+        float bx = lx + float(i % 2) * (gBtnW + 8.0f);
+        float by = y + float(i / 2) * 32.0f;
+        bool active = (st.config.draft.gridWidth == gp.width && st.config.draft.gridHeight == gp.height);
+        if (button(r, st, bx, by, gBtnW, 26.0f, gp.label, active, true, 1.15f)) {
+            st.config.draft.gridWidth = gp.width;
+            st.config.draft.gridHeight = gp.height;
+        }
+    }
+    y += 76.0f;
+
+    // World seed field + Random button
+    r.pushText(lx, y, 1.05f, kTextMuted, "WORLD SEED (NUMERIC)");
+    y += 16.0f;
+    float randW = 84.0f;
+    textField(r, st, TextFieldId::Seed, lx, y, colW - randW - 8.0f, 28.0f, st.config.seedText, "1337");
+    if (button(r, st, lx + colW - randW, y, randW, 28.0f, "RANDOM", false, false, 1.1f)) {
+        st.config.randomizeSeedRequested = true;
+    }
+    y += 44.0f;
+
+    // Snapshot file slots + editable filename
+    r.pushText(lx, y, 1.05f, kTextMuted, "SNAPSHOT FILE (SAVE / LOAD)");
+    y += 16.0f;
+    float slotW = (colW - 12.0f) / 3.0f;
+    const char* slotNames[3] = { "SLOT 1", "SLOT 2", "SLOT 3" };
+    const char* slotFiles[3] = { "world_1.bin", "world_2.bin", "world_3.bin" };
+    for (int i = 0; i < 3; ++i) {
+        bool active = (st.config.snapshotText == slotFiles[i]);
+        if (button(r, st, lx + float(i) * (slotW + 6.0f), y, slotW, 24.0f, slotNames[i], active, true, 1.05f)) {
+            st.config.snapshotText = slotFiles[i];
+            st.config.draft.snapshotPath = slotFiles[i];
+        }
+    }
+    y += 30.0f;
+    textField(r, st, TextFieldId::SnapshotPath, lx, y, colW, 28.0f, st.config.snapshotText, "lithos_world.bin");
+    y += 40.0f;
+    r.pushText(lx, y, 1.0f, kTextMuted, "DEFAULT PROFILE: 2048x1024 (RTX 3070 TI)");
+
+    // ---------------- RIGHT COLUMN: DISPLAY & GPU ----------------
+    y = y0;
+    r.pushText(rx, y, 1.2f, kCyan, "DISPLAY & GPU");
+    y += 22.0f;
+
+    // Window Mode
+    r.pushText(rx, y, 1.05f, kTextMuted, "WINDOW MODE");
+    y += 16.0f;
+    float halfW = (colW - 8.0f) * 0.5f;
+    if (button(r, st, rx, y, halfW, 28.0f, "WINDOWED", !st.config.draft.fullscreen, true, 1.1f)) {
+        st.config.draft.fullscreen = false;
+    }
+    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f, "FULLSCREEN", st.config.draft.fullscreen, true, 1.1f)) {
+        st.config.draft.fullscreen = true;
+    }
+    y += 44.0f;
+
+    // Present Mode (VSync / Mailbox / Immediate)
+    r.pushText(rx, y, 1.05f, kTextMuted, "SWAPCHAIN PRESENT MODE");
+    y += 16.0f;
+    float pmW = (colW - 12.0f) / 3.0f;
+    for (uint32_t i = 0; i < kPresentModeCount; ++i) {
+        PresentModePref pm = PresentModePref(i);
+        if (button(r, st, rx + float(i) * (pmW + 6.0f), y, pmW, 28.0f,
+                   presentModeName(pm).data(), st.config.draft.presentMode == pm, true, 1.02f)) {
+            st.config.draft.presentMode = pm;
+        }
+    }
+    y += 44.0f;
+
+    // Vulkan Validation Layers toggle
+    r.pushText(rx, y, 1.05f, kTextMuted, "VULKAN VALIDATION LAYERS");
+    y += 16.0f;
+    if (button(r, st, rx, y, halfW, 28.0f, "OFF", !st.config.draft.enableValidation, true, 1.1f)) {
+        st.config.draft.enableValidation = false;
+    }
+    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f, "ON (DEBUG)", st.config.draft.enableValidation, false, 1.1f)) {
+        st.config.draft.enableValidation = true;
+    }
+    y += 34.0f;
+    if (st.config.draft.enableValidation != st.config.validationActiveNow) {
+        r.pushText(rx, y, 1.0f, kAmber, "RESTART REQUIRED FOR VALIDATION CHANGE");
+    } else {
+        r.pushText(rx, y, 1.0f, kTextMuted,
+                   st.config.validationActiveNow ? "ACTIVE FOR THIS SESSION" : "DISABLED FOR MAX PERFORMANCE");
+    }
+    y += 22.0f;
+
+    // Show Launcher on Startup toggle
+    r.pushText(rx, y, 1.05f, kTextMuted, "SHOW LAUNCHER ON STARTUP");
+    y += 16.0f;
+    if (button(r, st, rx, y, halfW, 28.0f, "SHOW", st.config.draft.showLauncherOnStartup, true, 1.1f)) {
+        st.config.draft.showLauncherOnStartup = true;
+    }
+    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f, "SKIP", !st.config.draft.showLauncherOnStartup, true, 1.1f)) {
+        st.config.draft.showLauncherOnStartup = false;
+    }
+    y += 42.0f;
+
+    std::string cfgLabel = st.config.configPathHint;
+    if (cfgLabel.size() > 44) cfgLabel = "..." + cfgLabel.substr(cfgLabel.size() - 41);
+    r.pushText(rx, y, 0.95f, kTextMuted, "CONFIG FILE:");
+    r.pushText(rx, y + 13.0f, 0.95f, kText, cfgLabel);
+
+    // ---------------- FOOTER ACTIONS ----------------
+    float footY = cy + cardH - 54.0f;
+    r.pushRect(cx, footY - 12.0f, cardW, 1.0f, kBorder);
+
+    if (button(r, st, lx, footY, 126.0f, 34.0f, "RESET DEFAULTS", false, true, 1.05f)) {
+        st.config.defaultsRequested = true;
+    }
+
+    if (isLauncher) {
+        if (button(r, st, cx + cardW - 294.0f, footY, 92.0f, 34.0f, "QUIT", false, true, 1.15f)) {
+            st.config.quitRequested = true;
+        }
+        if (button(r, st, cx + cardW - 190.0f, footY, 166.0f, 34.0f, "LAUNCH WORLD", true, false, 1.25f)) {
+            st.config.launchRequested = true;
+        }
+    } else {
+        if (button(r, st, cx + cardW - 294.0f, footY, 96.0f, 34.0f, "CANCEL", false, true, 1.15f)) {
+            st.config.cancelRequested = true;
+        }
+        if (button(r, st, cx + cardW - 186.0f, footY, 162.0f, 34.0f, "APPLY & SAVE", true, false, 1.2f)) {
+            st.config.applyRequested = true;
+        }
+    }
+}
+
+void Hud::buildLauncher(Renderer& r, float viewW, float viewH, HudState& st) {
+    st.wantCaptureMouse = true;
+    r.beginHudFrame();
+
+    // Subtle observatory grid backdrop behind launcher card
+    HudColor gridCol{ 0.10f, 0.16f, 0.22f, 0.32f };
+    for (float x = 0.0f; x < viewW; x += 48.0f) r.pushRect(x, 0.0f, 1.0f, viewH, gridCol);
+    for (float y = 0.0f; y < viewH; y += 48.0f) r.pushRect(0.0f, y, viewW, 1.0f, gridCol);
+
+    drawConfigCard(r, viewW, viewH, st, true);
+
+    st.mousePressed = false;
+    st.mouseReleased = false;
+}
+
 void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel) {
     st.wantCaptureMouse = false;
     r.beginHudFrame();
+
+    // When the F10 Settings Modal is open, pause underlying hover/click interaction cleanly
+    bool modalOpen = st.config.open;
+    float origMX = st.mouseX;
+    float origMY = st.mouseY;
+    bool origPressed = st.mousePressed;
+    if (modalOpen) {
+        st.mouseX = -9999.0f;
+        st.mouseY = -9999.0f;
+        st.mousePressed = false;
+    }
 
     // ------------------------------------------------------------------
     // 1. TOP BAR — Observatory Clock, Time Controls, View Lenses, Actions
@@ -111,7 +356,7 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
     const float topH = 44.0f;
     r.pushRect(0.0f, 0.0f, viewW, topH, kBgHeader);
     r.pushRect(0.0f, topH - 1.0f, viewW, 1.0f, kBorder);
-    if (hit(st.mouseX, st.mouseY, 0.0f, 0.0f, viewW, topH)) {
+    if (hit(origMX, origMY, 0.0f, 0.0f, viewW, topH)) {
         st.wantCaptureMouse = true;
     }
 
@@ -148,9 +393,9 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
     for (uint32_t i = 0; i < kLensCount; ++i) {
         ViewLens l = ViewLens(i);
         const char* nm = lensName(l).data();
-        float bw = 54.0f;
-        if (cx + bw > viewW - 295.0f) break; // keep room for right actions on small windows
-        if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 1.05f)) {
+        float bw = 52.0f;
+        if (cx + bw > viewW - 356.0f) break; // keep clear room for right action buttons
+        if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 1.0f)) {
             st.activeLens = l;
         }
         cx += bw + 4.0f;
@@ -158,24 +403,28 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
 
     // Right Action Buttons
     float rx = viewW - 10.0f;
+    rx -= 58.0f;
+    if (button(r, st, rx, 8.0f, 58.0f, 28.0f, "CONFIG", modalOpen, false, 1.05f)) {
+        st.openConfigRequested = true;
+    }
     rx -= 50.0f;
-    if (button(r, st, rx, 8.0f, 50.0f, 28.0f, "LOAD", false, true, 1.05f)) {
+    if (button(r, st, rx, 8.0f, 46.0f, 28.0f, "LOAD", false, true, 1.02f)) {
         st.loadRequested = true;
     }
-    rx -= 54.0f;
-    if (button(r, st, rx, 8.0f, 50.0f, 28.0f, "SAVE", false, true, 1.05f)) {
+    rx -= 50.0f;
+    if (button(r, st, rx, 8.0f, 46.0f, 28.0f, "SAVE", false, true, 1.02f)) {
         st.saveRequested = true;
     }
-    rx -= 64.0f;
-    if (button(r, st, rx, 8.0f, 60.0f, 28.0f, "NEW MAP", false, false, 1.05f)) {
+    rx -= 62.0f;
+    if (button(r, st, rx, 8.0f, 58.0f, 28.0f, "NEW MAP", false, false, 1.02f)) {
         st.regenerateRequested = true;
     }
-    rx -= 56.0f;
-    if (button(r, st, rx, 8.0f, 52.0f, 28.0f, "SLICE", st.toggles.sliceOpen, true, 1.05f)) {
+    rx -= 54.0f;
+    if (button(r, st, rx, 8.0f, 50.0f, 28.0f, "SLICE", st.toggles.sliceOpen, true, 1.02f)) {
         st.toggles.sliceOpen = !st.toggles.sliceOpen;
     }
-    rx -= 66.0f;
-    if (button(r, st, rx, 8.0f, 62.0f, 28.0f, "CLIMATE", st.toggles.climatePanelOpen, true, 1.05f)) {
+    rx -= 64.0f;
+    if (button(r, st, rx, 8.0f, 60.0f, 28.0f, "CLIMATE", st.toggles.climatePanelOpen, true, 1.02f)) {
         st.toggles.climatePanelOpen = !st.toggles.climatePanelOpen;
     }
 
@@ -189,7 +438,7 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
 
     r.pushRect(railX, railY, railW, railH, kBgPanel);
     r.pushRectOutline(railX, railY, railW, railH, 1.0f, kBorder);
-    if (hit(st.mouseX, st.mouseY, railX, railY, railW, railH)) {
+    if (hit(origMX, origMY, railX, railY, railW, railH)) {
         st.wantCaptureMouse = true;
     }
 
@@ -243,7 +492,7 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
 
         r.pushRect(cxp, cyp, cw, ch, kBgPanel);
         r.pushRectOutline(cxp, cyp, cw, ch, 1.0f, kBorder);
-        if (hit(st.mouseX, st.mouseY, cxp, cyp, cw, ch)) {
+        if (hit(origMX, origMY, cxp, cyp, cw, ch)) {
             st.wantCaptureMouse = true;
         }
 
@@ -263,7 +512,7 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
     // ------------------------------------------------------------------
     if (st.toggles.sliceOpen) {
         SliceDrawerRect sr = computeSliceRect(viewW, viewH, st.toggles);
-        if (hit(st.mouseX, st.mouseY, sr.x, sr.y - 22.0f, sr.w, sr.h + 22.0f)) {
+        if (hit(origMX, origMY, sr.x, sr.y - 22.0f, sr.w, sr.h + 22.0f)) {
             st.wantCaptureMouse = true;
         }
         r.pushRect(sr.x, sr.y - 22.0f, sr.w, 22.0f, kBgHeader);
@@ -303,7 +552,7 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
     }
 
     // ------------------------------------------------------------------
-    // 5. CURSOR TELEMETRY CHIP (top-right under top bar or next to climate)
+    // 5. CURSOR TELEMETRY CHIP
     // ------------------------------------------------------------------
     if (tel.valid) {
         float cw = 216.0f;
@@ -341,6 +590,14 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
         r.pushRect(tx, ty3, tw, 28.0f, { 0.043f, 0.071f, 0.094f, 0.90f * alpha });
         r.pushRectOutline(tx, ty3, tw, 28.0f, 1.0f, { 0.941f, 0.659f, 0.235f, alpha });
         r.pushText(tx + 14.0f, ty3 + 9.0f, 1.25f, { 0.941f, 0.659f, 0.235f, alpha }, st.toastMsg);
+    }
+
+    // Restore pointer state for F10 modal overlay on top
+    if (modalOpen) {
+        st.mouseX = origMX;
+        st.mouseY = origMY;
+        st.mousePressed = origPressed;
+        drawConfigCard(r, viewW, viewH, st, false);
     }
 
     // Reset edge-trigger flags after UI evaluation

@@ -1,4 +1,5 @@
 #include "core/Camera.hpp"
+#include "core/Config.hpp"
 #include "core/Snapshot.hpp"
 #include "core/Types.hpp"
 #include "gpu/GpuContext.hpp"
@@ -8,62 +9,16 @@
 
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <random>
 #include <string>
 
 using namespace lithos;
 
 namespace {
-
-AppConfig parseArgs(int argc, char** argv) {
-    AppConfig cfg{};
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--validation") {
-            cfg.enableValidation = true;
-        } else if (arg == "--fullscreen") {
-            cfg.fullscreen = true;
-        } else if (arg == "--grid" && i + 1 < argc) {
-            uint32_t w = 0, h = 0;
-            if (std::sscanf(argv[++i], "%ux%u", &w, &h) == 2 && w >= 128 && h >= 64) {
-                cfg.gridWidth = w;
-                cfg.gridHeight = h;
-            }
-        } else if (arg == "--seed" && i + 1 < argc) {
-            cfg.seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (arg == "--snapshot" && i + 1 < argc) {
-            cfg.snapshotPath = argv[++i];
-        } else if (arg == "--help" || arg == "-h") {
-            std::printf(
-                "Lithos — GPU-Accelerated Planetary Tectonics & Climate Sandbox\n"
-                "Usage: lithos [options]\n"
-                "  --grid WxH       Simulation grid resolution (default: 2048x1024)\n"
-                "  --seed N         Initial world generation seed (default: 1337)\n"
-                "  --snapshot PATH  Binary snapshot path for Save/Load (default: lithos_world.bin)\n"
-                "  --validation     Enable Vulkan validation layers (requires vulkan-validationlayers)\n"
-                "  --fullscreen     Start in fullscreen mode\n"
-                "\nControls:\n"
-                "  WASD / Right-Drag / Mid-Drag  Pan map (east-west wraparound)\n"
-                "  Scroll / + / -                Zoom\n"
-                "  Left-Drag on Map              Sculpt with active brush (or drag slice A/B endpoints)\n"
-                "  Shift + Left-Drag             Invert brush (lower crust / cool / clear)\n"
-                "  1..8                          Switch diagnostic view lens\n"
-                "  Space                         Pause / Resume\n"
-                "  Tab                           Toggle cross-section slice drawer\n"
-                "  C                             Toggle climate forcing panel\n"
-                "  R                             Regenerate new random planet\n"
-                "  F5 / F9                       Quick Save / Quick Load snapshot\n"
-            );
-            std::exit(0);
-        }
-    }
-    return cfg;
-}
 
 float computeSliceLengthKm(const SliceState& s) {
     float du = Camera::signedDeltaU(s.endU, s.startU);
@@ -99,20 +54,46 @@ void regimeRates(TimeRegime r, float warp, float& outGeoRate, float& outWeatherR
     }
 }
 
+void handleConfigTextInput(ConfigUiState& cfg, const char* text) {
+    if (!text) return;
+    if (cfg.focusedField == TextFieldId::Seed) {
+        for (const char* p = text; *p; ++p) {
+            if (std::isdigit(static_cast<unsigned char>(*p)) && cfg.seedText.size() < 10) {
+                cfg.seedText.push_back(*p);
+            }
+        }
+    } else if (cfg.focusedField == TextFieldId::SnapshotPath) {
+        for (const char* p = text; *p; ++p) {
+            unsigned char c = static_cast<unsigned char>(*p);
+            if (c >= 32 && c < 127 && cfg.snapshotText.size() < 64) {
+                cfg.snapshotText.push_back(*p);
+            }
+        }
+    }
+}
+
+void handleConfigBackspace(ConfigUiState& cfg) {
+    if (cfg.focusedField == TextFieldId::Seed && !cfg.seedText.empty()) {
+        cfg.seedText.pop_back();
+    } else if (cfg.focusedField == TextFieldId::SnapshotPath && !cfg.snapshotText.empty()) {
+        cfg.snapshotText.pop_back();
+    }
+}
+
 } // namespace
 
-int main(int argc, char** argv) {
-    AppConfig cfg = parseArgs(argc, argv);
+int main(int /*argc*/, char** /*argv*/) {
+    // Load persisted user preferences from XDG config file (no CLI flags needed)
+    AppSettings settings{};
+    loadAppSettings(settings);
 
     GpuContext gpu;
     if (!gpu.init("Lithos — Planetary Tectonics & Climate Sandbox",
-                  cfg.windowWidth, cfg.windowHeight, cfg.fullscreen, cfg.enableValidation)) {
-        return 1;
-    }
-
-    Simulation sim;
-    if (!sim.init(gpu, cfg.gridWidth, cfg.gridHeight, cfg.seed)) {
-        std::fprintf(stderr, "[Lithos] Failed to initialize GPU compute simulation.\n");
+                  settings.windowWidth,
+                  settings.windowHeight,
+                  settings.fullscreen,
+                  settings.presentMode,
+                  settings.enableValidation)) {
         return 1;
     }
 
@@ -122,14 +103,147 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    Camera cam{};
-    SliceState slice{};
     Hud hud;
     HudState hudState{};
-    hudState.seed = cfg.seed;
-    hudState.gridW = cfg.gridWidth;
-    hudState.gridH = cfg.gridHeight;
-    hudState.showToast("Lithos Ready  |  " + std::to_string(cfg.gridWidth) + "x" + std::to_string(cfg.gridHeight) + " GPU Grid", 3.5f);
+    hudState.config.gpuDriverName = gpu.driverName();
+    hudState.config.configPathHint = resolveConfigPath();
+    hudState.config.validationActiveNow = gpu.validationActive();
+    hudState.config.syncFromSettings(settings);
+
+    std::random_device rd;
+    std::mt19937 seedRng(rd() ^ settings.seed);
+
+    bool running = true;
+    bool textInputActive = false;
+
+    auto syncTextInput = [&](bool needText) {
+        if (needText && !textInputActive) {
+            SDL_StartTextInput(gpu.window());
+            textInputActive = true;
+        } else if (!needText && textInputActive) {
+            SDL_StopTextInput(gpu.window());
+            textInputActive = false;
+        }
+    };
+
+    // ----------------------------------------------------------------------
+    // Phase 1: Optional Startup Launcher Screen (before allocating sim grid)
+    // ----------------------------------------------------------------------
+    if (settings.showLauncherOnStartup) {
+        hudState.config.open = true;
+        hudState.config.isLauncher = true;
+
+        bool launched = false;
+        while (running && !launched) {
+            int viewWi = 1, viewHi = 1;
+            gpu.drawableSize(viewWi, viewHi);
+            float viewW = float(viewWi);
+            float viewH = float(viewHi);
+            int winW = 1, winH = 1;
+            SDL_GetWindowSize(gpu.window(), &winW, &winH);
+            float dpiScaleX = (winW > 0) ? (viewW / float(winW)) : 1.0f;
+            float dpiScaleY = (winH > 0) ? (viewH / float(winH)) : 1.0f;
+
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                switch (ev.type) {
+                    case SDL_EVENT_QUIT:
+                        running = false;
+                        break;
+                    case SDL_EVENT_MOUSE_MOTION:
+                        hudState.mouseX = ev.motion.x * dpiScaleX;
+                        hudState.mouseY = ev.motion.y * dpiScaleY;
+                        break;
+                    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                        hudState.mouseX = ev.button.x * dpiScaleX;
+                        hudState.mouseY = ev.button.y * dpiScaleY;
+                        if (ev.button.button == SDL_BUTTON_LEFT) {
+                            hudState.mouseDown = true;
+                            hudState.mousePressed = true;
+                        }
+                        break;
+                    case SDL_EVENT_MOUSE_BUTTON_UP:
+                        if (ev.button.button == SDL_BUTTON_LEFT) {
+                            hudState.mouseDown = false;
+                            hudState.mouseReleased = true;
+                        }
+                        break;
+                    case SDL_EVENT_TEXT_INPUT:
+                        handleConfigTextInput(hudState.config, ev.text.text);
+                        break;
+                    case SDL_EVENT_KEY_DOWN:
+                        if (ev.key.key == SDLK_ESCAPE) {
+                            running = false;
+                        } else if (ev.key.key == SDLK_BACKSPACE) {
+                            handleConfigBackspace(hudState.config);
+                        } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
+                            hudState.config.launchRequested = true;
+                        }
+                        break;
+                    default: break;
+                }
+            }
+
+            hud.buildLauncher(renderer, viewW, viewH, hudState);
+            syncTextInput(hudState.config.focusedField != TextFieldId::None);
+
+            if (hudState.config.randomizeSeedRequested) {
+                hudState.config.randomizeSeedRequested = false;
+                uint32_t s = seedRng();
+                hudState.config.draft.seed = s;
+                hudState.config.seedText = std::to_string(s);
+            }
+            if (hudState.config.defaultsRequested) {
+                hudState.config.defaultsRequested = false;
+                hudState.config.syncFromSettings(AppSettings::defaults());
+            }
+            if (hudState.config.quitRequested) {
+                running = false;
+            }
+            if (hudState.config.launchRequested) {
+                hudState.config.launchRequested = false;
+                hudState.config.commitTextFields();
+                settings = hudState.config.draft;
+                settings.presentMode = gpu.setPresentMode(settings.presentMode);
+                gpu.setFullscreen(settings.fullscreen);
+                saveAppSettings(settings);
+                launched = true;
+            }
+
+            renderer.renderHudOnly();
+        }
+        syncTextInput(false);
+    }
+
+    if (!running) {
+        renderer.shutdown();
+        gpu.shutdown();
+        return 0;
+    }
+
+    // ----------------------------------------------------------------------
+    // Phase 2: Initialize GPU Simulation Grid & Enter Live Sandbox
+    // ----------------------------------------------------------------------
+    Simulation sim;
+    if (!sim.init(gpu, settings.gridWidth, settings.gridHeight, settings.seed)) {
+        std::fprintf(stderr, "[Lithos] Failed to initialize GPU compute simulation.\n");
+        renderer.shutdown();
+        gpu.shutdown();
+        return 1;
+    }
+
+    hudState.config.open = false;
+    hudState.config.isLauncher = false;
+    hudState.config.focusedField = TextFieldId::None;
+    hudState.config.syncFromSettings(settings);
+    hudState.seed = settings.seed;
+    hudState.gridW = settings.gridWidth;
+    hudState.gridH = settings.gridHeight;
+    hudState.showToast("Lithos Ready  |  " + std::to_string(settings.gridWidth) + "x" +
+                       std::to_string(settings.gridHeight) + " GPU Grid  |  F10 Config", 3.5f);
+
+    Camera cam{};
+    SliceState slice{};
 
     // Smoothly cross-faded diagnostic lens weights
     float lensWeights[kLensCount]{ 1, 0, 0, 0, 0, 0, 0, 0 };
@@ -137,7 +251,7 @@ int main(int argc, char** argv) {
     // Dual-timescale accumulators + interpolation alphas
     double geoAccum = 0.0;
     double weatherAccum = 0.0;
-    const double geoStepInterval = 1.0 / 12.0;      // 12 Hz tectonic compute ticks (interpolated to display FPS)
+    const double geoStepInterval = 1.0 / 12.0;      // 12 Hz tectonic compute ticks
     const double weatherStepInterval = 1.0 / 30.0;  // 30 Hz atmospheric compute ticks
 
     float simTimeSec = 0.0f;
@@ -145,7 +259,6 @@ int main(int argc, char** argv) {
     float seasonPhase = 0.3f;
     uint32_t frameIndex = 0;
 
-    bool running = true;
     bool panning = false;
     bool leftDown = false;
     float prevMouseU = 0.5f;
@@ -157,7 +270,20 @@ int main(int argc, char** argv) {
     uint64_t perfFreq = SDL_GetPerformanceFrequency();
     uint64_t prevCounter = SDL_GetPerformanceCounter();
 
-    std::mt19937 seedRng(cfg.seed + 777u);
+    auto toggleConfigModal = [&]() {
+        if (!hudState.config.open) {
+            hudState.config.open = true;
+            hudState.config.isLauncher = false;
+            hudState.config.focusedField = TextFieldId::None;
+            hudState.config.syncFromSettings(settings);
+            panning = false;
+            leftDown = false;
+        } else {
+            hudState.config.open = false;
+            hudState.config.focusedField = TextFieldId::None;
+            syncTextInput(false);
+        }
+    };
 
     while (running) {
         uint64_t nowCounter = SDL_GetPerformanceCounter();
@@ -176,7 +302,6 @@ int main(int argc, char** argv) {
         float viewW = float(viewWi);
         float viewH = float(viewHi);
 
-        // Compute DPI scale factor so mouse coords match pixel-density swapchain
         int winW = 1, winH = 1;
         SDL_GetWindowSize(gpu.window(), &winW, &winH);
         float dpiScaleX = (winW > 0) ? (viewW / float(winW)) : 1.0f;
@@ -197,7 +322,7 @@ int main(int argc, char** argv) {
                     hudState.mouseX = mx;
                     hudState.mouseY = my;
 
-                    if (panning) {
+                    if (panning && !hudState.config.open) {
                         float dx = mx - lastMouseX;
                         float dy = my - lastMouseY;
                         float aspect = viewW / viewH;
@@ -220,7 +345,8 @@ int main(int argc, char** argv) {
                         leftDown = true;
                         hudState.mouseDown = true;
                         hudState.mousePressed = true;
-                    } else if (ev.button.button == SDL_BUTTON_RIGHT || ev.button.button == SDL_BUTTON_MIDDLE) {
+                    } else if ((ev.button.button == SDL_BUTTON_RIGHT || ev.button.button == SDL_BUTTON_MIDDLE) &&
+                               !hudState.config.open) {
                         panning = true;
                     }
                     break;
@@ -237,7 +363,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case SDL_EVENT_MOUSE_WHEEL: {
-                    if (!hudState.wantCaptureMouse) {
+                    if (!hudState.wantCaptureMouse && !hudState.config.open) {
                         float anchorU = 0.5f, anchorV = 0.5f;
                         cam.screenToUV(hudState.mouseX, hudState.mouseY, viewW, viewH, anchorU, anchorV);
                         float factor = (ev.wheel.y > 0) ? 1.18f : (1.0f / 1.18f);
@@ -245,19 +371,36 @@ int main(int argc, char** argv) {
                     }
                     break;
                 }
+                case SDL_EVENT_TEXT_INPUT:
+                    if (hudState.config.open) {
+                        handleConfigTextInput(hudState.config, ev.text.text);
+                    }
+                    break;
                 case SDL_EVENT_KEY_DOWN: {
                     SDL_Keycode k = ev.key.key;
-                    if (k == SDLK_ESCAPE) running = false;
-                    else if (k == SDLK_SPACE) hudState.paused = !hudState.paused;
-                    else if (k == SDLK_TAB) hudState.toggles.sliceOpen = !hudState.toggles.sliceOpen;
-                    else if (k == SDLK_C) hudState.toggles.climatePanelOpen = !hudState.toggles.climatePanelOpen;
-                    else if (k == SDLK_R) hudState.regenerateRequested = true;
-                    else if (k == SDLK_F5) hudState.saveRequested = true;
-                    else if (k == SDLK_F9) hudState.loadRequested = true;
-                    else if (k == SDLK_EQUALS || k == SDLK_PLUS) cam.zoomBy(1.22f, cam.centerU, cam.centerV);
-                    else if (k == SDLK_MINUS) cam.zoomBy(1.0f / 1.22f, cam.centerU, cam.centerV);
-                    else if (k >= SDLK_1 && k <= SDLK_8) {
-                        hudState.activeLens = ViewLens(uint32_t(k - SDLK_1));
+                    if (k == SDLK_F10) {
+                        toggleConfigModal();
+                    } else if (hudState.config.open) {
+                        if (k == SDLK_ESCAPE) {
+                            hudState.config.cancelRequested = true;
+                        } else if (k == SDLK_BACKSPACE) {
+                            handleConfigBackspace(hudState.config);
+                        } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+                            hudState.config.applyRequested = true;
+                        }
+                    } else {
+                        if (k == SDLK_ESCAPE) running = false;
+                        else if (k == SDLK_SPACE) hudState.paused = !hudState.paused;
+                        else if (k == SDLK_TAB) hudState.toggles.sliceOpen = !hudState.toggles.sliceOpen;
+                        else if (k == SDLK_C) hudState.toggles.climatePanelOpen = !hudState.toggles.climatePanelOpen;
+                        else if (k == SDLK_R) hudState.regenerateRequested = true;
+                        else if (k == SDLK_F5) hudState.saveRequested = true;
+                        else if (k == SDLK_F9) hudState.loadRequested = true;
+                        else if (k == SDLK_EQUALS || k == SDLK_PLUS) cam.zoomBy(1.22f, cam.centerU, cam.centerV);
+                        else if (k == SDLK_MINUS) cam.zoomBy(1.0f / 1.22f, cam.centerU, cam.centerV);
+                        else if (k >= SDLK_1 && k <= SDLK_8) {
+                            hudState.activeLens = ViewLens(uint32_t(k - SDLK_1));
+                        }
                     }
                     break;
                 }
@@ -265,19 +408,21 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Smooth keyboard panning (WASD / Arrow keys)
+        // Smooth keyboard panning (disabled while F10 settings modal is open)
         const bool* keys = SDL_GetKeyboardState(nullptr);
-        float panSpeed = (0.45f / cam.zoom) * frameDt;
-        if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  cam.pan(-panSpeed, 0.0f);
-        if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) cam.pan(panSpeed, 0.0f);
-        if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP])    cam.pan(0.0f, -panSpeed);
-        if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  cam.pan(0.0f, panSpeed);
         bool shiftHeld = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+        if (!hudState.config.open) {
+            float panSpeed = (0.45f / cam.zoom) * frameDt;
+            if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  cam.pan(-panSpeed, 0.0f);
+            if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) cam.pan(panSpeed, 0.0f);
+            if (keys[SDL_SCANCODE_W] || keys[SDL_SCANCODE_UP])    cam.pan(0.0f, -panSpeed);
+            if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  cam.pan(0.0f, panSpeed);
+        }
 
         // Map cursor position -> world UV
         float mouseU = 0.5f, mouseV = 0.5f;
         cam.screenToUV(hudState.mouseX, hudState.mouseY, viewW, viewH, mouseU, mouseV);
-        bool pointerOnMap = !hudState.wantCaptureMouse && mouseV >= 0.0f && mouseV <= 1.0f;
+        bool pointerOnMap = !hudState.config.open && !hudState.wantCaptureMouse && mouseV >= 0.0f && mouseV <= 1.0f;
 
         // ------------------------------------------------------------------
         // HUD Build & Control Handling
@@ -287,15 +432,88 @@ int main(int argc, char** argv) {
         hudState.fps = fpsSmooth;
         hudState.sliceLengthKm = computeSliceLengthKm(slice);
 
-        // Save snapshot for edge comparison
         bool wasMousePressed = hudState.mousePressed;
         sim.pollCursorTelemetry();
         hud.buildAndHandle(renderer, viewW, viewH, hudState, sim.telemetry());
+        syncTextInput(hudState.config.open && hudState.config.focusedField != TextFieldId::None);
+
+        // Handle Config Modal Actions
+        if (hudState.openConfigRequested) {
+            hudState.openConfigRequested = false;
+            toggleConfigModal();
+        }
+        if (hudState.config.randomizeSeedRequested) {
+            hudState.config.randomizeSeedRequested = false;
+            uint32_t s = seedRng();
+            hudState.config.draft.seed = s;
+            hudState.config.seedText = std::to_string(s);
+        }
+        if (hudState.config.defaultsRequested) {
+            hudState.config.defaultsRequested = false;
+            hudState.config.syncFromSettings(AppSettings::defaults());
+        }
+        if (hudState.config.cancelRequested) {
+            hudState.config.cancelRequested = false;
+            hudState.config.open = false;
+            hudState.config.focusedField = TextFieldId::None;
+            syncTextInput(false);
+        }
+        if (hudState.config.applyRequested) {
+            hudState.config.applyRequested = false;
+            hudState.config.commitTextFields();
+
+            AppSettings prev = settings;
+            settings = hudState.config.draft;
+            settings.presentMode = gpu.setPresentMode(settings.presentMode);
+            if (settings.fullscreen != prev.fullscreen) {
+                gpu.setFullscreen(settings.fullscreen);
+            }
+            if (!settings.fullscreen) {
+                int cw = 0, ch = 0;
+                SDL_GetWindowSize(gpu.window(), &cw, &ch);
+                if (cw >= 800 && ch >= 500) {
+                    settings.windowWidth = cw;
+                    settings.windowHeight = ch;
+                }
+            }
+
+            bool gridChanged = (settings.gridWidth != prev.gridWidth || settings.gridHeight != prev.gridHeight);
+            bool seedChanged = (settings.seed != prev.seed);
+
+            if (gridChanged) {
+                if (sim.resize(settings.gridWidth, settings.gridHeight, settings.seed, hudState.climate)) {
+                    timeMa = 0.0f;
+                    hudState.gridW = settings.gridWidth;
+                    hudState.gridH = settings.gridHeight;
+                    hudState.seed = settings.seed;
+                    hudState.showToast("Resized GPU Grid to " + std::to_string(settings.gridWidth) + "x" +
+                                       std::to_string(settings.gridHeight));
+                } else {
+                    hudState.showToast("Grid Resize Failed");
+                }
+            } else if (seedChanged) {
+                timeMa = 0.0f;
+                hudState.seed = settings.seed;
+                sim.regenerate(settings.seed, hudState.climate);
+                hudState.showToast("Regenerated Seed #" + std::to_string(settings.seed));
+            } else if (settings.enableValidation != gpu.validationActive()) {
+                hudState.showToast("Saved — Restart to Apply Vulkan Validation", 3.4f);
+            } else {
+                hudState.showToast("Settings Saved to lithos.cfg");
+            }
+
+            saveAppSettings(settings);
+            hudState.config.open = false;
+            hudState.config.focusedField = TextFieldId::None;
+            syncTextInput(false);
+        }
 
         // Handle HUD action buttons
         if (hudState.regenerateRequested) {
             hudState.regenerateRequested = false;
             hudState.seed = seedRng();
+            settings.seed = hudState.seed;
+            saveAppSettings(settings);
             timeMa = 0.0f;
             sim.regenerate(hudState.seed, hudState.climate);
             hudState.showToast("Generated Planet Seed #" + std::to_string(hudState.seed));
@@ -304,8 +522,8 @@ int main(int argc, char** argv) {
             hudState.saveRequested = false;
             WorldSnapshot snap;
             if (sim.exportSnapshot(snap, hudState.seed, timeMa, seasonPhase, hudState.climate, slice) &&
-                saveWorldSnapshot(cfg.snapshotPath, snap)) {
-                hudState.showToast(std::string("Saved: ") + cfg.snapshotPath);
+                saveWorldSnapshot(settings.snapshotPath, snap)) {
+                hudState.showToast("Saved: " + settings.snapshotPath);
             } else {
                 hudState.showToast("Save Failed");
             }
@@ -313,24 +531,39 @@ int main(int argc, char** argv) {
         if (hudState.loadRequested) {
             hudState.loadRequested = false;
             WorldSnapshot snap;
-            if (loadWorldSnapshot(cfg.snapshotPath, snap) && sim.importSnapshot(snap, hudState.climate)) {
-                hudState.seed = snap.seed;
-                timeMa = snap.timeMa;
-                seasonPhase = snap.seasonPhase;
-                hudState.climate = snap.climate;
-                slice = snap.slice;
-                hudState.showToast(std::string("Loaded: ") + cfg.snapshotPath);
+            if (loadWorldSnapshot(settings.snapshotPath, snap)) {
+                bool ok = true;
+                if (snap.gridW != sim.gridW() || snap.gridH != sim.gridH()) {
+                    ok = sim.resize(snap.gridW, snap.gridH, snap.seed, snap.climate);
+                    if (ok) {
+                        settings.gridWidth = snap.gridW;
+                        settings.gridHeight = snap.gridH;
+                        hudState.gridW = snap.gridW;
+                        hudState.gridH = snap.gridH;
+                    }
+                }
+                if (ok && sim.importSnapshot(snap, hudState.climate)) {
+                    hudState.seed = snap.seed;
+                    settings.seed = snap.seed;
+                    timeMa = snap.timeMa;
+                    seasonPhase = snap.seasonPhase;
+                    hudState.climate = snap.climate;
+                    slice = snap.slice;
+                    hudState.showToast("Loaded: " + settings.snapshotPath);
+                } else {
+                    hudState.showToast("Load Failed");
+                }
             } else {
-                hudState.showToast("Load Failed (no matching snapshot)");
+                hudState.showToast("Snapshot Not Found: " + settings.snapshotPath);
             }
         }
 
         // ------------------------------------------------------------------
-        // Slice Endpoint Dragging (in Inspect mode or near endpoint handles)
+        // Slice Endpoint Dragging
         // ------------------------------------------------------------------
         bool sliceChanged = false;
         slice.active = hudState.toggles.sliceOpen;
-        if (slice.active && !hudState.wantCaptureMouse && hudState.activeSliderId < 0) {
+        if (slice.active && !hudState.config.open && !hudState.wantCaptureMouse && hudState.activeSliderId < 0) {
             float dA = std::hypot(Camera::signedDeltaU(mouseU, slice.startU) * 2.0f, mouseV - slice.startV);
             float dB = std::hypot(Camera::signedDeltaU(mouseU, slice.endU) * 2.0f, mouseV - slice.endV);
             float pickR = std::max(0.015f, 0.025f / cam.zoom);
@@ -398,7 +631,7 @@ int main(int argc, char** argv) {
         regimeRates(hudState.regime, hudState.timeWarp, geoRate, weatherRate, seasonRate);
 
         bool didAnyStep = false;
-        if (!hudState.paused || hudState.stepOnceRequested) {
+        if ((!hudState.paused && !hudState.config.open) || hudState.stepOnceRequested) {
             float dtEff = hudState.stepOnceRequested ? float(geoStepInterval) : frameDt;
             geoAccum += double(dtEff);
             weatherAccum += double(dtEff);
@@ -444,9 +677,8 @@ int main(int argc, char** argv) {
             lensWeights[i] += (target - lensWeights[i]) * blendRate;
         }
 
-        // Compute smooth temporal interpolation alphas between prev & curr GPU textures
-        float geoAlpha = hudState.paused ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
-        float weatherAlpha = hudState.paused ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
+        float geoAlpha = (hudState.paused || hudState.config.open) ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
+        float weatherAlpha = (hudState.paused || hudState.config.open) ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
 
         WorldRenderUniforms worldU{};
         worldU.camCenterU = cam.centerU;
@@ -500,6 +732,7 @@ int main(int argc, char** argv) {
         ++frameIndex;
     }
 
+    syncTextInput(false);
     renderer.shutdown();
     sim.shutdown();
     gpu.shutdown();

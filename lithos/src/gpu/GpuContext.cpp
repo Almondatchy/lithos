@@ -11,13 +11,14 @@ GpuContext::~GpuContext() {
     shutdown();
 }
 
-bool GpuContext::init(const char* title, int width, int height, bool fullscreen, bool enableValidation) {
+bool GpuContext::init(const char* title, int width, int height, bool fullscreen, PresentModePref presentMode, bool enableValidation) {
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "[Lithos] SDL_Init failed: %s\n", SDL_GetError());
         return false;
     }
 
     // Request Vulkan GPU device with SPIR-V shader support
+    validationActive_ = enableValidation;
     device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, enableValidation, "vulkan");
     if (!device_) {
         std::fprintf(stderr,
@@ -41,13 +42,7 @@ bool GpuContext::init(const char* title, int width, int height, bool fullscreen,
         return false;
     }
 
-    // Prefer mailbox or vsync swapchain composition
-    SDL_SetGPUSwapchainParameters(
-        device_,
-        window_,
-        SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-        SDL_GPU_PRESENTMODE_VSYNC
-    );
+    setPresentMode(presentMode);
 
     const char* exeBase = SDL_GetBasePath();
     if (exeBase) {
@@ -65,11 +60,41 @@ bool GpuContext::init(const char* title, int width, int height, bool fullscreen,
         }
     }
 
-    const char* driverName = SDL_GetGPUDeviceDriver(device_);
-    std::printf("[Lithos] GPU Device initialized (driver: %s, shaders: %s)\n",
-                driverName ? driverName : "unknown",
+    std::printf("[Lithos] GPU Device initialized (driver: %s, validation: %s, shaders: %s)\n",
+                driverName(),
+                validationActive_ ? "ON" : "OFF",
                 baseShaderDir_.c_str());
     return true;
+}
+
+bool GpuContext::setFullscreen(bool fullscreen) const {
+    if (!window_) return false;
+    return SDL_SetWindowFullscreen(window_, fullscreen);
+}
+
+PresentModePref GpuContext::setPresentMode(PresentModePref requested) const {
+    if (!device_ || !window_) return PresentModePref::VSync;
+
+    SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
+    PresentModePref actual = PresentModePref::VSync;
+    if (requested == PresentModePref::Mailbox &&
+        SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_MAILBOX)) {
+        mode = SDL_GPU_PRESENTMODE_MAILBOX;
+        actual = PresentModePref::Mailbox;
+    } else if (requested == PresentModePref::Immediate &&
+               SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
+        mode = SDL_GPU_PRESENTMODE_IMMEDIATE;
+        actual = PresentModePref::Immediate;
+    }
+
+    SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
+    return actual;
+}
+
+const char* GpuContext::driverName() const {
+    if (!device_) return "unknown";
+    const char* name = SDL_GetGPUDeviceDriver(device_);
+    return name ? name : "unknown";
 }
 
 void GpuContext::shutdown() {

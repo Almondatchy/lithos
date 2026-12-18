@@ -355,4 +355,42 @@ void Renderer::renderFrame(
     SDL_SubmitGPUCommandBuffer(cmd);
 }
 
+void Renderer::renderHudOnly() {
+    SDL_GPUDevice* dev = gpu_->device();
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
+    if (!cmd) return;
+
+    SDL_GPUTexture* swapTex = nullptr;
+    uint32_t swapW = 0, swapH = 0;
+    if (!SDL_WaitAndAcquireGPUSwapchainTexture(cmd, gpu_->window(), &swapTex, &swapW, &swapH) || !swapTex) {
+        SDL_SubmitGPUCommandBuffer(cmd);
+        return;
+    }
+
+    uploadHudVertices(cmd);
+
+    SDL_GPUColorTargetInfo colorTarget{};
+    colorTarget.texture = swapTex;
+    colorTarget.clear_color = { 0.024f, 0.043f, 0.067f, 1.0f };
+    colorTarget.load_op = SDL_GPU_LOADOP_CLEAR;
+    colorTarget.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* rpass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nullptr);
+
+    if (!hudVerts_.empty()) {
+        HudUniforms hudU{ float(swapW), float(swapH), 0.0f, 0.0f };
+        SDL_GPUBufferBinding vboBind{ hudVbo_, 0 };
+        SDL_GPUTextureSamplerBinding fontBind{ fontTex_, samplerClamp_ };
+
+        SDL_BindGPUGraphicsPipeline(rpass, pipeHud_);
+        SDL_BindGPUVertexBuffers(rpass, 0, &vboBind, 1);
+        SDL_BindGPUFragmentSamplers(rpass, 0, &fontBind, 1);
+        SDL_PushGPUVertexUniformData(cmd, 0, &hudU, sizeof(hudU));
+        SDL_DrawGPUPrimitives(rpass, uint32_t(hudVerts_.size()), 1, 0, 0);
+    }
+
+    SDL_EndGPURenderPass(rpass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+}
+
 } // namespace lithos

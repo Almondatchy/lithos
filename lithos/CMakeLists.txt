@@ -120,6 +120,7 @@ add_custom_target(lithos_shaders ALL DEPENDS ${COMPILED_SHADERS})
 # ------------------------------------------------------------------------------
 add_executable(lithos
     src/main.cpp
+    src/core/Config.cpp
     src/core/Snapshot.cpp
     src/gpu/GpuContext.cpp
     src/gpu/Simulation.cpp

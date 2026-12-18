@@ -29,6 +29,7 @@ public:
     Simulation& operator=(const Simulation&) = delete;
 
     bool init(const GpuContext& gpu, uint32_t gridW, uint32_t gridH, uint32_t seed);
+    bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate);
     void shutdown();
 
     void regenerate(uint32_t seed, const ClimateParams& climate);

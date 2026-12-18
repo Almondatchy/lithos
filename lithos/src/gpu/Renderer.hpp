@@ -49,6 +49,8 @@ public:
         const SliceRenderUniforms& sliceU
     );
 
+    void renderHudOnly();
+
 private:
     bool createWorldPipeline();
     bool createSlicePipeline();

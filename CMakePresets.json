@@ -1,0 +1,56 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (System SDL3)",
+      "description": "Optimized Linux release build using system-installed SDL3 and glslc/glslangValidator",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITHOS_FETCH_SDL3": "OFF"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug (System SDL3)",
+      "description": "Debug build with symbols",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LITHOS_FETCH_SDL3": "OFF"
+      }
+    },
+    {
+      "name": "asan",
+      "displayName": "Debug + ASan/UBSan",
+      "description": "Debug build with AddressSanitizer and UndefinedBehaviorSanitizer enabled",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LITHOS_ENABLE_ASAN": "ON",
+        "LITHOS_FETCH_SDL3": "OFF"
+      }
+    },
+    {
+      "name": "fetch-sdl3",
+      "displayName": "Release (Fetch SDL3)",
+      "description": "Release build that downloads and statically builds SDL3 if not installed on your distro",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/fetch-sdl3",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITHOS_FETCH_SDL3": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "fetch-sdl3", "configurePreset": "fetch-sdl3" }
+  ]
+}

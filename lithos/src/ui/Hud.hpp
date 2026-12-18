@@ -1,12 +1,57 @@
 #pragma once
 
+#include "core/Config.hpp"
 #include "core/Types.hpp"
 #include "gpu/Renderer.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace lithos {
+
+enum class TextFieldId : int {
+    None = -1,
+    Seed = 1,
+    SnapshotPath = 2
+};
+
+struct ConfigUiState {
+    bool open = false;
+    bool isLauncher = false;
+
+    AppSettings draft{};
+    std::string seedText = "1337";
+    std::string snapshotText = "lithos_world.bin";
+    TextFieldId focusedField = TextFieldId::None;
+
+    bool applyRequested = false;
+    bool cancelRequested = false;
+    bool launchRequested = false;
+    bool quitRequested = false;
+    bool randomizeSeedRequested = false;
+    bool defaultsRequested = false;
+
+    std::string gpuDriverName = "vulkan";
+    std::string configPathHint = "~/.config/lithos/lithos.cfg";
+    bool validationActiveNow = false;
+
+    void syncFromSettings(const AppSettings& s) {
+        draft = s;
+        seedText = std::to_string(s.seed);
+        snapshotText = s.snapshotPath;
+    }
+
+    void commitTextFields() {
+        if (!seedText.empty()) {
+            uint64_t parsed = std::strtoull(seedText.c_str(), nullptr, 10);
+            draft.seed = uint32_t(parsed & 0xFFFFFFFFu);
+        }
+        if (!snapshotText.empty()) {
+            draft.snapshotPath = snapshotText;
+        }
+    }
+};
 
 struct HudState {
     // Interactive simulation controls bound directly to HUD widgets
@@ -15,6 +60,7 @@ struct HudState {
     bool regenerateRequested = false;
     bool saveRequested = false;
     bool loadRequested = false;
+    bool openConfigRequested = false;
 
     TimeRegime regime = TimeRegime::Seasons;
     float timeWarp = 0.50f;     // 0.05..2.0 multiplier within active regime
@@ -45,6 +91,9 @@ struct HudState {
     bool wantCaptureMouse = false;
     int activeSliderId = -1;
 
+    // Configuration UI state (Startup Launcher + F10 Settings modal)
+    ConfigUiState config{};
+
     // Toast feedback
     std::string toastMsg;
     float toastTimer = 0.0f;
@@ -59,6 +108,7 @@ class Hud {
 public:
     SliceDrawerRect computeSliceRect(float viewW, float viewH, const LayerToggles& toggles) const;
     void buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel);
+    void buildLauncher(Renderer& r, float viewW, float viewH, HudState& st);
 
 private:
     bool hit(float mx, float my, float x, float y, float w, float h) const;
@@ -66,6 +116,9 @@ private:
                 const char* label, bool active, bool accentCyan = false, float textScale = 1.25f);
     void slider(Renderer& r, HudState& st, int id, float x, float y, float w,
                 const char* label, float& value, float minV, float maxV, const char* fmtStr);
+    void textField(Renderer& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
+                   std::string& value, const char* placeholder);
+    void drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bool isLauncher);
 };
 
 } // namespace lithos

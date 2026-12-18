@@ -76,25 +76,27 @@ cmake --build build-dbg -j$(nproc)
 
 ### 3. Run
 
+From the repository root, use `make run` or `./build/release/lithos/lithos`. From inside `lithos/`:
+
 ```bash
 ./build/lithos
 ```
 
-With Vulkan validation layers and custom options:
-```bash
-./build/lithos --validation --grid 2048x1024 --seed 42
-```
+### Configuration (No Command-Line Options)
 
-#### CLI Options
-| Flag | Default | Description |
+All settings are configured through the built-in **Startup Launcher** and the in-game **Settings Modal** (`CONFIG` button or `F10`), and automatically persisted to `$XDG_CONFIG_HOME/lithos/lithos.cfg` (or `~/.config/lithos/lithos.cfg`):
+
+| Setting | Options | Notes |
 | :--- | :--- | :--- |
-| `--grid WxH` | `2048x1024` | Simulation grid resolution (e.g. `1024x512`, `2048x1024`, `4096x2048`) |
-| `--seed N` | `1337` | Procedural planet seed |
-| `--snapshot PATH` | `lithos_world.bin` | File path for quick save/load |
-| `--validation` | off | Enable Vulkan validation layers |
-| `--fullscreen` | off | Launch fullscreen |
+| Grid Resolution | `512×256`, `1024×512`, `2048×1024`, `4096×2048` | Live GPU reallocation in-game |
+| World Seed | Numeric input + `RANDOM` button | Generates a fresh planet on apply |
+| Snapshot File | Quick slots (`world_1..3.bin`) or custom filename | Used by `SAVE`/`LOAD` (`F5`/`F9`) |
+| Window Mode | Windowed / Fullscreen | Live toggle |
+| Present Mode | `VSync` / `Mailbox` / `Immediate` | Live swapchain switch (with driver support check) |
+| Vulkan Validation | Off / On | Saved immediately; restart to apply |
+| Show Launcher | On / Off | Skip or show launcher screen on next boot |
 
-> **RTX 3070 Ti Notes:** The default `2048×1024` grid uses ~250–300 MB of VRAM for all ping-pong `RGBA32F`/`RGBA16F`/`RG16F` textures and leaves massive headroom. Try `--grid 4096x2048` if you want ultra-fine mountain ridges and coastlines (~1.1 GB VRAM).
+> **RTX 3070 Ti Notes:** The default `2048×1024` grid uses ~290 MB of VRAM for all ping-pong `RGBA32F`/`RGBA16F`/`RG16F` textures. You can switch up to `4096×2048` (~1.1 GB VRAM) directly inside the Configuration UI.
 
 ---
 
@@ -110,15 +112,17 @@ With Vulkan validation layers and custom options:
 | `Space` | Pause / Resume simulation |
 | `Tab` | Toggle live Crust Cross-Section drawer |
 | `C` | Toggle Climate Forcing sliders drawer |
+| `F10` | Open / Close Configuration Settings modal |
 | `R` | Regenerate a new random planet seed |
 | `F5` / `F9` | Save / Load world snapshot |
-| `Esc` | Quit |
+| `Esc` | Close modal or quit |
 
 ---
 
 ## Verification Checklist on Linux
 
-1. Confirm shaders compile cleanly to `build/shaders/*.spv` with zero warnings from `glslc` or `glslangValidator`.
-2. Run `./build/lithos --validation` once to verify zero Vulkan validation errors across all compute/graphics passes and barriers.
+1. Confirm shaders compile cleanly to `shaders/*.spv` with zero warnings from `glslc` or `glslangValidator`.
+2. Toggle **Vulkan Validation Layers → ON** in the Startup Launcher, restart once, and check terminal output for zero Vulkan validation errors across all compute/graphics passes.
 3. Verify wraparound panning across the prime meridian seam, dragging slice endpoints `A`/`B`, and cross-fading lenses `1`–`8`.
-4. Test `F5` save followed by `R` regenerate and `F9` reload to confirm exact binary snapshot round-tripping.
+4. Switch grid resolution inside `F10` Settings and confirm live reallocation completes cleanly.
+5. Test `F5` save followed by `R` regenerate and `F9` reload to confirm exact binary snapshot round-tripping.

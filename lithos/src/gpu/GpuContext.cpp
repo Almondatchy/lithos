@@ -1,6 +1,7 @@
 #include "gpu/GpuContext.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -12,36 +13,97 @@ GpuContext::~GpuContext() {
 }
 
 bool GpuContext::init(const char* title, int width, int height, bool fullscreen, PresentModePref presentMode, bool enableValidation) {
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
-        std::fprintf(stderr, "[Lithos] SDL_Init failed: %s\n", SDL_GetError());
-        return false;
-    }
-
-    // Request Vulkan GPU device with SPIR-V shader support
     validationActive_ = enableValidation;
-    device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, enableValidation, "vulkan");
-    if (!device_) {
+
+    auto tryInitWithBackend = [&](const char* forcedVideoDriver, bool allowHighDpi) -> bool {
+        if (forcedVideoDriver) {
+            SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, forcedVideoDriver, SDL_HINT_OVERRIDE);
+        }
+
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+            std::fprintf(stderr, "[Lithos] SDL_Init failed: %s\n", SDL_GetError());
+            return false;
+        }
+
+        const char* activeVideo = SDL_GetCurrentVideoDriver();
+
+        // Create window first and sync with compositor so Wayland/X11 surface is valid before Vulkan queries present modes.
+        SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_VULKAN;
+        if (allowHighDpi) {
+            flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        }
+
+        window_ = SDL_CreateWindow(title, width, height, flags);
+        if (!window_) {
+            std::fprintf(stderr, "[Lithos] SDL_CreateWindow failed (%s): %s\n",
+                         activeVideo ? activeVideo : "unknown", SDL_GetError());
+            SDL_Quit();
+            return false;
+        }
+        SDL_SyncWindow(window_);
+
+        device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, enableValidation, "vulkan");
+        if (!device_) {
+            std::fprintf(stderr, "[Lithos] SDL_CreateGPUDevice(vulkan, SPIR-V) failed (%s): %s\n",
+                         activeVideo ? activeVideo : "unknown", SDL_GetError());
+            SDL_DestroyWindow(window_);
+            window_ = nullptr;
+            SDL_Quit();
+            return false;
+        }
+
+        if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
+            std::fprintf(stderr,
+                "[Lithos] SDL_ClaimWindowForGPUDevice failed (video=%s, highDpi=%s): %s\n",
+                activeVideo ? activeVideo : "unknown",
+                allowHighDpi ? "on" : "off",
+                SDL_GetError());
+            SDL_DestroyGPUDevice(device_);
+            device_ = nullptr;
+            SDL_DestroyWindow(window_);
+            window_ = nullptr;
+            SDL_Quit();
+            return false;
+        }
+
+        windowClaimed_ = true;
+        return true;
+    };
+
+    // Attempt 1: default video driver (Wayland or X11) with High-DPI
+    bool ok = tryInitWithBackend(nullptr, true);
+
+    // Attempt 2: retry without High-DPI flag on same driver
+    if (!ok) {
+        std::fprintf(stderr, "[Lithos] Retrying window claim without High-DPI flag...\n");
+        ok = tryInitWithBackend(nullptr, false);
+    }
+
+    // Attempt 3: automatic fallback to X11 (XWayland) when Wayland+NVIDIA surface queries fail
+    if (!ok) {
+        const char* envWayland = std::getenv("WAYLAND_DISPLAY");
+        const char* envDisplay = std::getenv("DISPLAY");
+        if (envWayland && envWayland[0] != '\0' && envDisplay && envDisplay[0] != '\0') {
+            std::fprintf(stderr, "[Lithos] Retrying with SDL_VIDEO_DRIVER=x11 (XWayland fallback)...\n");
+            ok = tryInitWithBackend("x11", false);
+        }
+    }
+
+    if (!ok) {
         std::fprintf(stderr,
-            "[Lithos] SDL_CreateGPUDevice(vulkan, SPIR-V) failed: %s\n"
-            "  Check that a Vulkan driver is installed on Linux (e.g., nvidia-utils, mesa-vulkan-drivers).\n",
-            SDL_GetError());
+            "\n[Lithos] Could not initialize Vulkan presentation surface.\n"
+            "  Linux/NVIDIA troubleshooting:\n"
+            "    1. Try running under X11:        SDL_VIDEO_DRIVER=x11 ./build/release/lithos/lithos\n"
+            "    2. Check NVIDIA DRM modeset:   cat /sys/module/nvidia_drm/parameters/modeset  (should be Y)\n"
+            "    3. Verify Vulkan surface:      vulkaninfo --summary\n"
+            "    4. If on a hybrid GPU laptop, force NVIDIA: __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only\n");
         return false;
     }
 
-    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;
-
-    window_ = SDL_CreateWindow(title, width, height, flags);
-    if (!window_) {
-        std::fprintf(stderr, "[Lithos] SDL_CreateWindow failed: %s\n", SDL_GetError());
-        return false;
+    // Apply fullscreen only after swapchain is safely claimed
+    if (fullscreen) {
+        SDL_SetWindowFullscreen(window_, true);
     }
-
-    if (!SDL_ClaimWindowForGPUDevice(device_, window_)) {
-        std::fprintf(stderr, "[Lithos] SDL_ClaimWindowForGPUDevice failed: %s\n", SDL_GetError());
-        return false;
-    }
-
     setPresentMode(presentMode);
 
     const char* exeBase = SDL_GetBasePath();
@@ -60,8 +122,10 @@ bool GpuContext::init(const char* title, int width, int height, bool fullscreen,
         }
     }
 
-    std::printf("[Lithos] GPU Device initialized (driver: %s, validation: %s, shaders: %s)\n",
+    const char* videoName = SDL_GetCurrentVideoDriver();
+    std::printf("[Lithos] GPU Device initialized (gpu: %s, video: %s, validation: %s, shaders: %s)\n",
                 driverName(),
+                videoName ? videoName : "unknown",
                 validationActive_ ? "ON" : "OFF",
                 baseShaderDir_.c_str());
     return true;
@@ -98,9 +162,10 @@ const char* GpuContext::driverName() const {
 }
 
 void GpuContext::shutdown() {
-    if (device_ && window_) {
+    if (device_ && window_ && windowClaimed_) {
         SDL_WaitForGPUIdle(device_);
         SDL_ReleaseWindowFromGPUDevice(device_, window_);
+        windowClaimed_ = false;
     }
     if (window_) {
         SDL_DestroyWindow(window_);

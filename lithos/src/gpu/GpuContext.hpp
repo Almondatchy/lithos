@@ -69,6 +69,7 @@ private:
 
     SDL_Window* window_ = nullptr;
     SDL_GPUDevice* device_ = nullptr;
+    bool windowClaimed_ = false;
     bool validationActive_ = false;
     std::string baseShaderDir_;
 };

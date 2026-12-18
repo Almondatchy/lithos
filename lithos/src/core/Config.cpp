@@ -78,7 +78,12 @@ bool loadAppSettings(AppSettings& outSettings) {
         std::string key = trim(line.substr(0, eq));
         std::string val = trim(line.substr(eq + 1));
 
-        if (key == "grid_width") {
+        if (key == "backend") {
+            if (val == "vulkan") s.backend = BackendPref::Vulkan;
+            else if (val == "gl" || val == "opengl" || val == "gl43") s.backend = BackendPref::OpenGL;
+            else if (val == "cpu" || val == "software") s.backend = BackendPref::CPU;
+            else s.backend = BackendPref::Auto;
+        } else if (key == "grid_width") {
             uint32_t v = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
             if (v >= 256 && v <= 8192) s.gridWidth = v;
         } else if (key == "grid_height") {
@@ -124,6 +129,7 @@ bool saveAppSettings(const AppSettings& s) {
                         (s.presentMode == PresentModePref::Immediate) ? "immediate" : "vsync";
 
     f << "# Lithos configuration (managed automatically by the in-game Configuration UI)\n"
+      << "backend=" << backendPrefKey(s.backend) << "\n"
       << "grid_width=" << s.gridWidth << "\n"
       << "grid_height=" << s.gridHeight << "\n"
       << "seed=" << s.seed << "\n"

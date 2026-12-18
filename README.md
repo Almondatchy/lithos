@@ -1,8 +1,8 @@
 # Lithos — GPU-Accelerated Planetary Tectonics & Climate Sandbox
 
-A native Linux **C++20** planetary sandbox built on the **SDL3 GPU API (Vulkan + SPIR-V compute shaders)** with zero browser, React, or external UI-toolkit dependencies.
+A native Linux **C++20** planetary sandbox with a resilient **3-tier simulation & rendering engine**: **Vulkan (SDL3 GPU)**, **OpenGL 4.3 Core Compute** (zero extra deps via `SDL_GL_GetProcAddress`), and a **multithreaded CPU fallback** (`std::thread` + `SDL_Renderer`). No browser, React, or external UI-toolkit dependencies.
 
-Default configuration is tuned for GPUs like the **NVIDIA RTX 3070 Ti** (`2048 × 1024` wraparound grid, ~290 MB VRAM) with presets from `512 × 256` up to `4096 × 2048` available directly in the in-game Configuration UI.
+Default configuration is tuned for GPUs like the **NVIDIA RTX 3070 Ti** (`2048 × 1024` wraparound grid on Vulkan / OpenGL 4.3, ~290 MB VRAM) and automatically drops to `512 × 256` on CPU fallback without overwriting your saved GPU grid resolution.
 
 ---
 
@@ -66,9 +66,10 @@ Available presets: `release`, `debug`, `asan`, `fetch-sdl3`.
 
 All configuration is handled inside the graphical interface and saved automatically to `$XDG_CONFIG_HOME/lithos/lithos.cfg` (or `~/.config/lithos/lithos.cfg`, falling back to `./lithos.cfg`):
 
-- **Startup Launcher** — Appears on launch with GPU info, grid resolution preset + live VRAM estimate, editable world seed + `RANDOM` button, snapshot slot/filename selector, fullscreen toggle, present mode (`VSync` / `Mailbox` / `Immediate`), Vulkan validation toggle, and a *Show Launcher on Startup* option so repeat runs can jump straight into the world.
-- **In-Game Settings Modal (`CONFIG` button or `F10`)** — Change display mode, swapchain present mode, snapshot slot/name, seed, or **resize the GPU simulation grid live** without restarting. Toggling Vulkan Validation saves immediately and flags a restart notice (since Vulkan binds validation layers at device initialization).
-- **Reset Defaults** — Restores the RTX 3070 Ti baseline (`2048×1024`, Windowed, VSync, `lithos_world.bin`, validation off).
+- **3-Tier Compute Backend (`AUTO`, `VULKAN`, `GL 4.3`, `CPU`)** — `AUTO` tries Vulkan first, falls back cleanly to **OpenGL 4.3 Compute** (`2048×1024` GPU-accelerated even if Vulkan WSI fails), and finally to **Multithreaded CPU** (`512×256` without overwriting your saved GPU grid). Changing backend saves immediately and shows a *Restart to switch backend* notice.
+- **Startup Launcher** — Appears on launch with active backend/GPU info, grid resolution preset + live VRAM estimate, editable world seed + `RANDOM` button, snapshot slot/filename selector, backend selector, fullscreen toggle, present mode (`VSync` / `Mailbox` / `Immediate`), Vulkan validation toggle, and a *Show Launcher on Startup* option.
+- **In-Game Settings Modal (`CFG [...]` button or `F10`)** — Change display mode, present mode, snapshot slot/name, seed, or **resize the simulation grid live** without restarting. World snapshots (`F5` / `F9`) are **100% cross-backend compatible** across Vulkan, OpenGL 4.3, and CPU.
+- **Reset Defaults** — Restores the default profile (`AUTO` backend, `2048×1024` GPU grid, Windowed, VSync, `lithos_world.bin`, validation off).
 
 ---
 

@@ -1,0 +1,1429 @@
+#include "cpu/CpuBackend.hpp"
+#include "core/HalfFloat.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <thread>
+
+namespace lithos {
+
+namespace {
+
+constexpr float kPi = 3.14159265359f;
+
+inline float clampf(float x, float lo, float hi) { return std::clamp(x, lo, hi); }
+inline float mixf(float a, float b, float t) { return a + (b - a) * t; }
+inline float fractf(float x) { return x - std::floor(x); }
+inline float smoothstepf(float e0, float e1, float x) {
+    float t = clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+inline Vec4f mix4(const Vec4f& a, const Vec4f& b, float t) {
+    return { mixf(a.x, b.x, t), mixf(a.y, b.y, t), mixf(a.z, b.z, t), mixf(a.w, b.w, t) };
+}
+
+struct Vec3f { float x = 0, y = 0, z = 0; };
+inline Vec3f v3(float x, float y, float z) { return { x, y, z }; }
+inline Vec3f add3(Vec3f a, Vec3f b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+inline Vec3f mul3(Vec3f a, float s) { return { a.x * s, a.y * s, a.z * s }; }
+inline Vec3f mix3(Vec3f a, Vec3f b, float t) {
+    return { mixf(a.x, b.x, t), mixf(a.y, b.y, t), mixf(a.z, b.z, t) };
+}
+inline float dot3(Vec3f a, Vec3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline Vec3f norm3(Vec3f a) {
+    float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    return (l > 1e-6f) ? Vec3f{ a.x / l, a.y / l, a.z / l } : Vec3f{ 0, 0, 1 };
+}
+
+inline int wrapX(int x, int W) {
+    int r = x % W;
+    return (r < 0) ? (r + W) : r;
+}
+inline int clampY(int y, int H) { return std::clamp(y, 0, H - 1); }
+
+inline const Vec4f& fetch(const std::vector<Vec4f>& buf, int x, int y, int W, int H) {
+    return buf[size_t(clampY(y, H)) * size_t(W) + size_t(wrapX(x, W))];
+}
+
+inline Vec4f sampleBilinear(const std::vector<Vec4f>& buf, float u, float v, int W, int H) {
+    float px = u * float(W) - 0.5f;
+    float py = v * float(H) - 0.5f;
+    int ix = int(std::floor(px));
+    int iy = int(std::floor(py));
+    float fx = px - float(ix);
+    float fy = py - float(iy);
+    Vec4f a = fetch(buf, ix, iy, W, H);
+    Vec4f b = fetch(buf, ix + 1, iy, W, H);
+    Vec4f c = fetch(buf, ix, iy + 1, W, H);
+    Vec4f d = fetch(buf, ix + 1, iy + 1, W, H);
+    return mix4(mix4(a, b, fx), mix4(c, d, fx), fy);
+}
+
+inline const Vec4f& sampleNearest(const std::vector<Vec4f>& buf, float u, float v, int W, int H) {
+    int ix = int(std::floor(u * float(W)));
+    int iy = int(std::floor(v * float(H)));
+    return fetch(buf, ix, iy, W, H);
+}
+
+inline uint32_t hashU(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+inline float hash21(float px, float py, uint32_t seed) {
+    uint32_t qx = uint32_t(int32_t(std::floor(px)) + 32768);
+    uint32_t qy = uint32_t(int32_t(std::floor(py)) + 32768);
+    uint32_t h = hashU(qx * 1973u + qy * 9277u + seed * 26699u);
+    return float(h & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+inline float periodicNoise(float px, float py, float periodX, uint32_t seed) {
+    float ix = std::floor(px), iy = std::floor(py);
+    float fx = px - ix, fy = py - iy;
+    fx = fx * fx * (3.0f - 2.0f * fx);
+    fy = fy * fy * (3.0f - 2.0f * fy);
+    float x0 = std::fmod(ix, periodX); if (x0 < 0.0f) x0 += periodX;
+    float x1 = std::fmod(ix + 1.0f, periodX); if (x1 < 0.0f) x1 += periodX;
+    float a = hash21(x0, iy, seed);
+    float b = hash21(x1, iy, seed);
+    float c = hash21(x0, iy + 1.0f, seed);
+    float d = hash21(x1, iy + 1.0f, seed);
+    return mixf(mixf(a, b, fx), mixf(c, d, fx), fy);
+}
+
+inline float periodicFbm(float u, float v, float baseFreqX, uint32_t seed) {
+    float val = 0.0f, amp = 0.5f, fx = baseFreqX;
+    for (int i = 0; i < 5; ++i) {
+        val += amp * periodicNoise(u * fx, v * (fx * 0.5f), fx, seed + uint32_t(i) * 1013u);
+        fx *= 2.0f;
+        amp *= 0.5f;
+    }
+    return val;
+}
+
+inline float sphereWrapDist(float ax, float ay, float bx, float by) {
+    float du = std::abs(ax - bx);
+    du = std::min(du, 1.0f - du);
+    float midLat = (0.5f * (ay + by) - 0.5f) * kPi;
+    float latScale = std::max(0.28f, std::cos(midLat));
+    float dx = du * 2.0f * latScale;
+    float dy = ay - by;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+inline float hashStorm(float px, float py) {
+    float x = fractf(px * 123.34f);
+    float y = fractf(py * 456.21f);
+    float d = x * (x + 45.32f) + y * (y + 45.32f);
+    x += d; y += d;
+    return fractf(x * y);
+}
+
+inline float stormNoise(float u, float v, float t) {
+    float px = u * 14.0f + t * 0.25f;
+    float py = v * 7.0f;
+    float ix = std::floor(px), iy = std::floor(py);
+    float fx = px - ix, fy = py - iy;
+    fx = fx * fx * (3.0f - 2.0f * fx);
+    fy = fy * fy * (3.0f - 2.0f * fy);
+    float x0 = std::fmod(ix, 14.0f); if (x0 < 0.0f) x0 += 14.0f;
+    float x1 = std::fmod(ix + 1.0f, 14.0f); if (x1 < 0.0f) x1 += 14.0f;
+    float a = hashStorm(x0, iy), b = hashStorm(x1, iy);
+    float c = hashStorm(x0, iy + 1.0f), d = hashStorm(x1, iy + 1.0f);
+    return mixf(mixf(a, b, fx), mixf(c, d, fx), fy);
+}
+
+inline float classifyBiomeCpu(float elev, float temp, float precip, float ice) {
+    if (elev < -0.25f) return 0.0f;
+    if (elev < 0.0f) return (ice > 0.55f) ? 2.0f : 1.0f;
+    if (ice > 0.52f || temp < -10.0f) return 2.0f;
+    if (elev > 4.2f && temp < 0.0f) return 11.0f;
+    if (elev > 3.1f) return 10.0f;
+    if (temp < 1.5f) return 3.0f;
+    if (temp < 9.0f) return (precip > 0.28f) ? 4.0f : 3.0f;
+    if (temp < 19.0f) {
+        if (precip > 0.42f) return 5.0f;
+        if (precip > 0.20f) return 7.0f;
+        return 9.0f;
+    }
+    if (precip > 0.62f) return 6.0f;
+    if (precip > 0.34f) return 8.0f;
+    return 9.0f;
+}
+
+inline Vec3f biomeColorCpu(float elev, float temp, float precip, float ice, float river, float seedVar) {
+    if (elev < 0.0f) {
+        float depth = clampf(-elev / 8.0f, 0.0f, 1.0f);
+        Vec3f shallow = v3(0.235f, 0.561f, 0.639f);
+        Vec3f shelf   = v3(0.122f, 0.357f, 0.471f);
+        Vec3f abyss   = v3(0.035f, 0.102f, 0.180f);
+        Vec3f c = (depth < 0.22f) ? mix3(shallow, shelf, depth / 0.22f)
+                                  : mix3(shelf, abyss, std::pow((depth - 0.22f) / 0.78f, 0.72f));
+        c = mix3(v3(0.42f, 0.74f, 0.79f), c, smoothstepf(0.0f, 0.14f, -elev));
+        if (ice > 0.35f) c = mix3(c, v3(0.84f, 0.91f, 0.95f), smoothstepf(0.35f, 0.78f, ice));
+        return c;
+    }
+    Vec3f coastalOlive = v3(0.365f, 0.478f, 0.278f);
+    Vec3f tempForest   = v3(0.208f, 0.369f, 0.231f);
+    Vec3f rainforest   = v3(0.118f, 0.302f, 0.212f);
+    Vec3f boreal       = v3(0.195f, 0.295f, 0.245f);
+    Vec3f grassland    = v3(0.470f, 0.560f, 0.300f);
+    Vec3f savanna      = v3(0.585f, 0.545f, 0.290f);
+    Vec3f desert       = v3(0.769f, 0.643f, 0.420f);
+    Vec3f tundra       = v3(0.435f, 0.455f, 0.385f);
+    Vec3f alpine       = v3(0.431f, 0.424f, 0.408f);
+    Vec3f snow         = v3(0.918f, 0.949f, 0.969f);
+
+    float moist = clampf(precip + river * 0.25f, 0.0f, 1.0f);
+    Vec3f warm = mix3(desert, mix3(savanna, rainforest, smoothstepf(0.32f, 0.72f, moist)), smoothstepf(0.14f, 0.42f, moist));
+    Vec3f mid  = mix3(mul3(desert, 0.92f), mix3(grassland, tempForest, smoothstepf(0.32f, 0.68f, moist)), smoothstepf(0.12f, 0.34f, moist));
+    Vec3f cold = mix3(tundra, boreal, smoothstepf(0.22f, 0.52f, moist));
+    Vec3f col = mix3(cold, mid, smoothstepf(3.0f, 12.0f, temp));
+    col = mix3(col, warm, smoothstepf(16.0f, 26.0f, temp));
+    col = mix3(add3(mul3(coastalOlive, 0.9f), mul3(col, 0.1f)), col, smoothstepf(0.0f, 0.35f, elev));
+    col = mul3(col, 0.94f + 0.12f * seedVar);
+    col = mix3(col, alpine, smoothstepf(2.4f, 4.1f, elev));
+    float snowMask = std::max(smoothstepf(0.25f, 0.75f, ice), smoothstepf(3.6f, 5.4f, elev) * smoothstepf(6.0f, -4.0f, temp));
+    col = mix3(col, snow, snowMask);
+    if (river > 0.22f) col = mix3(col, v3(0.18f, 0.47f, 0.64f), smoothstepf(0.22f, 0.65f, river) * (1.0f - snowMask * 0.75f));
+    return col;
+}
+
+inline Vec3f heatmapTempCpu(float tC) {
+    float n = clampf((tC + 40.0f) / 85.0f, 0.0f, 1.0f);
+    Vec3f c0 = v3(0.12f, 0.18f, 0.55f), c1 = v3(0.15f, 0.62f, 0.85f),
+          c2 = v3(0.28f, 0.78f, 0.42f), c3 = v3(0.95f, 0.78f, 0.22f),
+          c4 = v3(0.88f, 0.20f, 0.16f);
+    if (n < 0.25f) return mix3(c0, c1, n / 0.25f);
+    if (n < 0.50f) return mix3(c1, c2, (n - 0.25f) / 0.25f);
+    if (n < 0.75f) return mix3(c2, c3, (n - 0.50f) / 0.25f);
+    return mix3(c3, c4, (n - 0.75f) / 0.25f);
+}
+
+inline Vec3f heatmapRainCpu(float p) {
+    float n = clampf(p, 0.0f, 1.0f);
+    Vec3f dry = v3(0.76f, 0.63f, 0.39f), mid = v3(0.25f, 0.66f, 0.58f), wet = v3(0.08f, 0.28f, 0.72f);
+    return (n < 0.45f) ? mix3(dry, mid, n / 0.45f) : mix3(mid, wet, (n - 0.45f) / 0.55f);
+}
+
+inline Vec3f heatmapElevCpu(float elev) {
+    if (elev < 0.0f) return mix3(v3(0.32f, 0.72f, 0.82f), v3(0.04f, 0.09f, 0.22f), std::pow(clampf(-elev / 8.5f, 0.0f, 1.0f), 0.75f));
+    float h = clampf(elev / 7.5f, 0.0f, 1.0f);
+    if (h < 0.25f) return mix3(v3(0.22f, 0.56f, 0.29f), v3(0.74f, 0.72f, 0.36f), h / 0.25f);
+    if (h < 0.60f) return mix3(v3(0.74f, 0.72f, 0.36f), v3(0.55f, 0.34f, 0.22f), (h - 0.25f) / 0.35f);
+    return mix3(v3(0.55f, 0.34f, 0.22f), v3(0.95f, 0.96f, 0.98f), (h - 0.60f) / 0.40f);
+}
+
+inline float signedDeltaUCpu(float a, float b) {
+    float d = a - b;
+    d -= std::floor(d + 0.5f);
+    return d;
+}
+
+inline float distToSegmentWrapCpu(float px, float py, float ax, float ay, float bx, float by) {
+    float abx = signedDeltaUCpu(bx, ax) * 2.0f, aby = by - ay;
+    float apx = signedDeltaUCpu(px, ax) * 2.0f, apy = py - ay;
+    float denom = std::max(abx * abx + aby * aby, 1e-6f);
+    float t = clampf((apx * abx + apy * aby) / denom, 0.0f, 1.0f);
+    float dx = apx - abx * t, dy = apy - aby * t;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+inline uint32_t packRGBA(float r, float g, float b, float a = 1.0f) {
+    uint32_t ri = uint32_t(clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint32_t gi = uint32_t(clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint32_t bi = uint32_t(clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint32_t ai = uint32_t(clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+    return ri | (gi << 8) | (bi << 16) | (ai << 24);
+}
+
+inline uint32_t blendRGBA(uint32_t dst, float sr, float sg, float sb, float sa) {
+    if (sa <= 0.001f) return dst;
+    if (sa >= 0.999f) return packRGBA(sr, sg, sb, 1.0f);
+    float dr = float(dst & 0xFFu) * (1.0f / 255.0f);
+    float dg = float((dst >> 8) & 0xFFu) * (1.0f / 255.0f);
+    float db = float((dst >> 16) & 0xFFu) * (1.0f / 255.0f);
+    float inv = 1.0f - sa;
+    return packRGBA(sr * sa + dr * inv, sg * sa + dg * inv, sb * sa + db * inv, 1.0f);
+}
+
+void hsvToRgbCpu(float h, float s, float v, float& r, float& g, float& b) {
+    float c = v * s;
+    float x = c * (1.0f - std::abs(std::fmod(h * 6.0f, 2.0f) - 1.0f));
+    float m = v - c;
+    int sector = int(std::floor(h * 6.0f)) % 6;
+    switch (sector) {
+        case 0: r = c; g = x; b = 0; break;
+        case 1: r = x; g = c; b = 0; break;
+        case 2: r = 0; g = c; b = x; break;
+        case 3: r = 0; g = x; b = c; break;
+        case 4: r = x; g = 0; b = c; break;
+        default: r = c; g = 0; b = x; break;
+    }
+    r += m; g += m; b += m;
+}
+
+} // namespace
+
+CpuBackend::~CpuBackend() {
+    shutdown();
+}
+
+template <typename Fn>
+void CpuBackend::parallelRows(int height, Fn&& fn) const {
+    uint32_t threads = std::min<uint32_t>(numThreads_, uint32_t(std::max(1, height)));
+    if (threads <= 1 || height < 32) {
+        fn(0, height);
+        return;
+    }
+    std::vector<std::thread> pool;
+    pool.reserve(threads - 1);
+    int chunk = (height + int(threads) - 1) / int(threads);
+    for (uint32_t t = 0; t + 1 < threads; ++t) {
+        int y0 = int(t) * chunk;
+        int y1 = std::min(height, y0 + chunk);
+        if (y0 >= y1) break;
+        pool.emplace_back([y0, y1, &fn]() { fn(y0, y1); });
+    }
+    int lastY0 = int(threads - 1) * chunk;
+    if (lastY0 < height) fn(lastY0, height);
+    for (auto& th : pool) th.join();
+}
+
+bool CpuBackend::initDevice(const char* title, int width, int height, bool fullscreen,
+                            PresentModePref presentMode, bool /*enableValidation*/) {
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "[Lithos][CPU] SDL_Init(VIDEO) failed: %s\n", SDL_GetError());
+        return false;
+    }
+
+    window_ = SDL_CreateWindow(title, width, height, SDL_WINDOW_RESIZABLE);
+    if (!window_) {
+        std::fprintf(stderr, "[Lithos][CPU] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return false;
+    }
+
+    // Try default SDL renderer first, then force pure software renderer
+    sdlRenderer_ = SDL_CreateRenderer(window_, nullptr);
+    if (!sdlRenderer_) {
+        std::fprintf(stderr, "[Lithos][CPU] Default SDL_Renderer failed (%s); retrying software...\n", SDL_GetError());
+        sdlRenderer_ = SDL_CreateRenderer(window_, "software");
+    }
+    if (!sdlRenderer_) {
+        std::fprintf(stderr, "[Lithos][CPU] Software SDL_Renderer failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(window_);
+        window_ = nullptr;
+        SDL_Quit();
+        return false;
+    }
+
+    const char* rName = SDL_GetRendererName(sdlRenderer_);
+    numThreads_ = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    driverName_ = std::string("CPU (") + std::to_string(numThreads_) + "T, " + (rName ? rName : "sw") + ")";
+    std::printf("[Lithos][CPU] Initialized %s | video=%s\n",
+                driverName_.c_str(),
+                SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "unknown");
+
+    fontAtlas_ = FontAtlasData::build();
+    hudCmds_.reserve(4096);
+    setPresentMode(presentMode);
+    if (fullscreen) setFullscreen(true);
+    return true;
+}
+
+void CpuBackend::shutdown() {
+    if (fbTex_) { SDL_DestroyTexture(fbTex_); fbTex_ = nullptr; }
+    if (sdlRenderer_) { SDL_DestroyRenderer(sdlRenderer_); sdlRenderer_ = nullptr; }
+    if (window_) { SDL_DestroyWindow(window_); window_ = nullptr; SDL_Quit(); }
+    framebuffer_.clear();
+    fbW_ = fbH_ = 0;
+    simInitialized_ = false;
+}
+
+void CpuBackend::drawableSize(int& outW, int& outH) const {
+    if (!window_) { outW = outH = 1; return; }
+    SDL_GetWindowSize(window_, &outW, &outH);
+    outW = std::max(1, outW);
+    outH = std::max(1, outH);
+}
+
+bool CpuBackend::setFullscreen(bool fullscreen) {
+    if (!window_) return false;
+    return SDL_SetWindowFullscreen(window_, fullscreen);
+}
+
+PresentModePref CpuBackend::setPresentMode(PresentModePref requested) {
+    if (!sdlRenderer_) return PresentModePref::VSync;
+    int vsync = (requested == PresentModePref::Immediate) ? 0 : 1;
+    SDL_SetRenderVSync(sdlRenderer_, vsync);
+    return (vsync == 0) ? PresentModePref::Immediate : PresentModePref::VSync;
+}
+
+void CpuBackend::allocateSim() {
+    size_t n = size_t(gridW_) * size_t(gridH_);
+    crust_.resize(n);
+    tectonic_.resize(n);
+    mantle_.resize(n);
+    atmo_.resize(n);
+    climate_.resize(n);
+    cloud_.resize(n);
+    normalBiome_.assign(n, Vec4f{});
+    sliceCols_.assign(kSliceSamples, GpuSliceColumn{});
+}
+
+void CpuBackend::generatePlates(uint32_t seed) {
+    std::mt19937 rng(seed ^ 0xA5A53C3Cu);
+    std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
+    std::uniform_real_distribution<float> distV(-0.024f, 0.024f);
+    std::uniform_int_distribution<uint32_t> distCount(12, 16);
+    numPlates_ = distCount(rng);
+    plates_.assign(kMaxPlates, GpuPlate{});
+    for (uint32_t i = 0; i < numPlates_; ++i) {
+        GpuPlate& p = plates_[i];
+        float u = (float(i) + 0.15f + 0.7f * dist01(rng)) / float(numPlates_);
+        u = std::fmod(u + 0.13f * dist01(rng), 1.0f);
+        float v = 0.10f + 0.80f * dist01(rng);
+        bool cont = (dist01(rng) < 0.44f);
+        p.seedU = u; p.seedV = v;
+        p.velU = distV(rng); p.velV = distV(rng) * 0.7f;
+        p.density = cont ? (2.68f + 0.12f * dist01(rng)) : (3.12f + 0.18f * dist01(rng));
+        p.continentalBias = cont ? (0.58f + 0.34f * dist01(rng)) : (0.12f + 0.25f * dist01(rng));
+        p.mantleDrag = 0.85f + 0.30f * dist01(rng);
+        p.isContinental = cont ? 1.0f : 0.0f;
+        float hue = std::fmod(float(i) * 0.6180339f + dist01(rng) * 0.06f, 1.0f);
+        hsvToRgbCpu(hue, cont ? 0.46f : 0.52f, cont ? 0.72f : 0.52f, p.colorR, p.colorG, p.colorB);
+    }
+}
+
+bool CpuBackend::initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) {
+    gridW_ = gridW;
+    gridH_ = gridH;
+    allocateSim();
+    regenerate(seed, ClimateParams{});
+    simInitialized_ = true;
+    return true;
+}
+
+bool CpuBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) {
+    telemetry_.valid = false;
+    gridW_ = gridW;
+    gridH_ = gridH;
+    allocateSim();
+    regenerate(seed, climate);
+    simInitialized_ = true;
+    return true;
+}
+
+void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
+    generatePlates(seed);
+    const int W = int(gridW_), H = int(gridH_);
+    const float co2 = climate.greenhouseCO2;
+
+    parallelRows(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            float v = (float(y) + 0.5f) / float(H);
+            for (int x = 0; x < W; ++x) {
+                float u = (float(x) + 0.5f) / float(W);
+                size_t idx = size_t(y) * size_t(W) + size_t(x);
+
+                float warpX = (periodicFbm(u + 0.17f, v + 0.31f, 6.0f, seed + 17u) - 0.5f) * 0.085f;
+                float warpY = (periodicFbm(u + 0.63f, v + 0.09f, 6.0f, seed + 53u) - 0.5f) * 0.065f;
+                float wux = fractf(u + warpX + 1.0f);
+                float wvy = clampf(v + warpY, 0.001f, 0.999f);
+
+                uint32_t bestId = 0, secondId = 0;
+                float bestDist = 1e9f, secondDist = 1e9f;
+                for (uint32_t i = 0; i < numPlates_; ++i) {
+                    float d = sphereWrapDist(wux, wvy, plates_[i].seedU, plates_[i].seedV);
+                    if (d < bestDist) {
+                        secondDist = bestDist; secondId = bestId;
+                        bestDist = d; bestId = i;
+                    } else if (d < secondDist) {
+                        secondDist = d; secondId = i;
+                    }
+                }
+
+                const GpuPlate& pA = plates_[bestId];
+                const GpuPlate& pB = plates_[secondId];
+                float edgeDist = secondDist - bestDist;
+                float bMask = std::exp(-edgeDist * 52.0f);
+                float du = pB.seedU - pA.seedU; du -= std::floor(du + 0.5f);
+                float nx = du * 2.0f, ny = pB.seedV - pA.seedV;
+                float nl = std::max(std::hypot(nx, ny), 1e-4f);
+                nx /= nl; ny /= nl;
+                float conv = ((pA.velU - pB.velU) * nx + (pA.velV - pB.velV) * ny) * 40.0f;
+
+                float contNoise = periodicFbm(u, v, 6.0f, seed + 211u);
+                float detailNoise = periodicFbm(u, v, 24.0f, seed + 409u);
+                float ridgeNoise = 1.0f - std::abs(periodicFbm(u, v, 16.0f, seed + 701u) * 2.0f - 1.0f);
+                float lat = std::abs(v - 0.5f) * 2.0f;
+
+                float contScore = pA.continentalBias * 0.56f + contNoise * 0.52f + (detailNoise - 0.5f) * 0.16f - 0.12f;
+                contScore += smoothstepf(0.75f, 1.0f, lat) * 0.08f * (detailNoise - 0.35f);
+
+                float contMask = smoothstepf(0.46f, 0.56f, contScore);
+                float shelfMask = smoothstepf(0.39f, 0.50f, contScore);
+                float contThick = contMask * (26.0f + 18.0f * smoothstepf(0.50f, 0.85f, contScore) + 8.0f * ridgeNoise);
+                float oceanThick = mixf(6.5f + 2.5f * detailNoise, 0.0f, contMask);
+                float sediment = mixf(0.6f * shelfMask, 0.35f + 0.6f * (1.0f - ridgeNoise), contMask);
+                float uplift = 0.0f, magma = 0.0f;
+                float stress = bMask * clampf(std::abs(conv) * 0.65f, 0.0f, 1.0f);
+
+                if (conv > 0.05f) {
+                    if (pA.isContinental > 0.5f && pB.isContinental > 0.5f) {
+                        contThick += bMask * clampf(conv, 0.0f, 1.8f) * (10.0f + 12.0f * ridgeNoise);
+                        uplift = bMask * clampf(conv, 0.0f, 1.5f) * 0.85f;
+                        magma = bMask * 0.25f;
+                    } else {
+                        uplift = -bMask * clampf(conv, 0.0f, 1.5f) * 0.75f;
+                        magma = bMask * clampf(conv, 0.0f, 1.5f) * 0.75f;
+                        if (pA.isContinental > 0.5f) contThick += bMask * 9.0f * ridgeNoise;
+                        else oceanThick = std::max(2.2f, oceanThick - bMask * 2.2f);
+                    }
+                } else if (conv < -0.05f) {
+                    float d = clampf(-conv, 0.0f, 1.6f);
+                    oceanThick = std::max(2.4f, oceanThick - bMask * d * 2.4f);
+                    magma = bMask * d * 0.85f;
+                    uplift = bMask * d * 0.25f;
+                }
+
+                float plume = periodicFbm(u + 0.41f, v + 0.73f, 8.0f, seed + 997u);
+                float mHeat = smoothstepf(0.68f, 0.88f, plume) * 0.85f + magma * 0.45f;
+                float lithoT = clampf(0.25f + 0.55f * mHeat + (1.0f - contMask) * 0.12f, 0.0f, 1.0f);
+                float age = mixf(clampf(edgeDist * 5.2f + detailNoise * 0.15f, 0.02f, 0.98f), 0.75f, contMask);
+                if (conv < -0.05f) age *= smoothstepf(0.0f, 0.09f, edgeDist);
+
+                float cElev = (contThick * (3.32f - 2.72f) / 3.32f) - 4.4f + sediment * 0.45f;
+                float oElev = -4.2f + (1.0f - age) * 1.9f + (oceanThick - 6.5f) * 0.35f + sediment * 0.22f;
+                float elev = mixf(oElev, cElev, contMask);
+                if (conv > 0.05f && pA.isContinental < 0.5f) elev -= bMask * clampf(conv, 0.0f, 1.4f) * 3.8f;
+                if (conv < -0.05f && contMask < 0.5f) elev += bMask * clampf(-conv, 0.0f, 1.4f) * 1.65f;
+                elev = clampf(elev + (detailNoise - 0.5f) * mixf(0.8f, 1.4f, contMask), -10.5f, 8.8f);
+
+                float sLat = (v - 0.5f) * kPi;
+                float absLatDeg = std::abs(sLat) * (180.0f / kPi);
+                float windU = -std::cos(absLatDeg * 0.05235988f * 3.0f) * 0.55f;
+                float windV = -std::sin(sLat * 6.0f) * 0.22f;
+                float pressure = 0.5f + 0.16f * std::cos(absLatDeg * (kPi / 30.0f)) + (contNoise - 0.5f) * 0.08f;
+                float moisture = mixf(0.72f, 0.38f, contMask) * (0.45f + 0.55f * std::cos(sLat * 1.2f));
+                float baseTemp = 30.0f * std::cos(sLat * 1.08f) - 18.0f * std::pow(std::abs(std::sin(sLat)), 2.2f) + 8.0f * (co2 - 1.0f);
+                float surfTemp = baseTemp - std::max(0.0f, elev) * 6.4f;
+                float precip = clampf(moisture * (0.5f + 0.5f * smoothstepf(-0.2f, 0.8f, std::cos(sLat * 3.0f))), 0.0f, 1.0f);
+                float ice = smoothstepf(0.0f, -10.0f, surfTemp) * (0.6f + 0.4f * precip);
+                if (elev < -0.1f && surfTemp > -2.5f) ice = 0.0f;
+                float lowC = clampf(precip * 0.85f + smoothstepf(0.55f, 0.9f, detailNoise) * 0.25f, 0.0f, 1.0f);
+                float highC = clampf(smoothstepf(0.45f, 0.85f, periodicFbm(u + 0.25f, v + 0.5f, 10.0f, seed + 1423u)) * (0.3f + 0.7f * moisture), 0.0f, 1.0f);
+
+                crust_.a[idx] = crust_.b[idx] = { contThick, oceanThick, sediment, elev };
+                tectonic_.a[idx] = tectonic_.b[idx] = { float(bestId), stress, uplift, magma };
+                mantle_.a[idx] = mantle_.b[idx] = { mHeat, lithoT, age, 0.0f };
+                atmo_.a[idx] = atmo_.b[idx] = { windU, windV, pressure, moisture };
+                climate_.a[idx] = climate_.b[idx] = { surfTemp, precip, ice, 0.0f };
+                cloud_.a[idx] = cloud_.b[idx] = { lowC, highC, 0.0f, 0.0f };
+            }
+        }
+    });
+
+    crust_.curIsA = tectonic_.curIsA = mantle_.curIsA = true;
+    atmo_.curIsA = climate_.curIsA = cloud_.curIsA = true;
+
+    SimUniforms u{};
+    u.gridW = gridW_; u.gridH = gridH_; u.numPlates = numPlates_; u.seed = seed;
+    u.seaLevelOffset = climate.seaLevelOffset;
+    refreshVisualCache(u);
+    updateSliceSample(u);
+}
+
+void CpuBackend::applyBrushPass(const SimUniforms& u) {
+    if (!u.brushActive || u.brushTool == 0u) return;
+    const int W = int(gridW_), H = int(gridH_);
+    const float r = std::max(0.005f, u.brushRadius);
+    const float signDir = (u.shiftHeld > 0.5f) ? -1.0f : 1.0f;
+
+    auto& cc = crust_.curr(); auto& tc = tectonic_.curr(); auto& mc = mantle_.curr();
+    auto& ac = atmo_.curr();  auto& lc = climate_.curr();
+
+    parallelRows(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            float v = (float(y) + 0.5f) / float(H);
+            float dv = v - u.brushV;
+            if (std::abs(dv) > r) continue;
+            for (int x = 0; x < W; ++x) {
+                float uPos = (float(x) + 0.5f) / float(W);
+                float du = uPos - u.brushU; du -= std::floor(du + 0.5f);
+                float dist = std::sqrt((du * 2.0f) * (du * 2.0f) + dv * dv);
+                if (dist >= r) continue;
+
+                float t = 1.0f - dist / r;
+                float falloff = t * t * (3.0f - 2.0f * t);
+                float str = u.brushStrength * falloff;
+                size_t i = size_t(y) * size_t(W) + size_t(x);
+
+                switch (u.brushTool) {
+                    case 1u:
+                        cc[i].x = clampf(cc[i].x + str * 2.8f * signDir, 0.0f, 72.0f);
+                        cc[i].w = clampf(cc[i].w + str * 0.55f * signDir, -10.5f, 9.0f);
+                        tc[i].z = clampf(tc[i].z + str * 0.25f * signDir, -1.0f, 1.0f);
+                        break;
+                    case 2u:
+                        cc[i].x = std::max(0.0f, cc[i].x - str * 3.2f);
+                        cc[i].y = clampf(cc[i].y + str * 0.6f, 2.0f, 10.0f);
+                        cc[i].w = clampf(cc[i].w - str * 0.72f, -10.8f, 9.0f);
+                        tc[i].z = clampf(tc[i].z - str * 0.4f, -1.0f, 1.0f);
+                        break;
+                    case 3u:
+                        cc[i].x = mixf(cc[i].x, 42.0f, str * 0.35f);
+                        cc[i].z = std::max(cc[i].z, 0.5f * falloff);
+                        cc[i].w = mixf(cc[i].w, 1.15f, str * 0.3f);
+                        tc[i].y *= (1.0f - str * 0.4f);
+                        break;
+                    case 4u:
+                        mc[i].x = clampf(mc[i].x + str * 0.45f, 0.0f, 1.5f);
+                        mc[i].y = clampf(mc[i].y + str * 0.28f, 0.0f, 1.2f);
+                        tc[i].w = clampf(tc[i].w + str * 0.55f, 0.0f, 1.5f);
+                        mc[i].w = clampf(mc[i].w + str * 0.35f, 0.0f, 1.2f);
+                        cc[i].w = clampf(cc[i].w + str * 0.28f, -10.5f, 9.2f);
+                        break;
+                    case 5u:
+                        ac[i].w = clampf(ac[i].w + str * 0.55f * signDir, 0.0f, 1.5f);
+                        ac[i].z = clampf(ac[i].z - str * 0.14f * signDir, 0.1f, 0.9f);
+                        lc[i].y = clampf(lc[i].y + str * 0.35f * signDir, 0.0f, 1.0f);
+                        break;
+                    case 6u:
+                        lc[i].x = clampf(lc[i].x + str * 9.0f * signDir, -65.0f, 60.0f);
+                        mc[i].y = clampf(mc[i].y + str * 0.12f * signDir, 0.0f, 1.2f);
+                        break;
+                    case 7u:
+                        lc[i].z = clampf(lc[i].z + str * 0.45f * signDir, 0.0f, 1.0f);
+                        lc[i].x = clampf(lc[i].x - str * 4.5f * signDir, -65.0f, 60.0f);
+                        break;
+                    case 8u:
+                        ac[i].x = clampf(ac[i].x + u.brushDeltaU * str * 14.0f, -1.2f, 1.2f);
+                        ac[i].y = clampf(ac[i].y + u.brushDeltaV * str * 14.0f, -1.2f, 1.2f);
+                        tc[i].y = clampf(tc[i].y + str * 0.22f, 0.0f, 1.2f);
+                        break;
+                    default: break;
+                }
+            }
+        }
+    });
+}
+
+void CpuBackend::stepGeoPass(const SimUniforms& u) {
+    const int W = int(gridW_), H = int(gridH_);
+    const float dtGeo = u.dtGeo * u.tectonicScale;
+    if (dtGeo <= 1e-6f) return;
+
+    // Stage 1: Tectonics advection & boundaries
+    {
+        const auto& inC = crust_.curr(); const auto& inT = tectonic_.curr(); const auto& inM = mantle_.curr();
+        auto& outC = crust_.prev(); auto& outT = tectonic_.prev(); auto& outM = mantle_.prev();
+        static constexpr int ox[8] = { 2, -2, 0, 0, 2, -2, 2, -2 };
+        static constexpr int oy[8] = { 0, 0, 2, -2, 2, 2, -2, -2 };
+
+        parallelRows(H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                float v = (float(y) + 0.5f) / float(H);
+                for (int x = 0; x < W; ++x) {
+                    float uPos = (float(x) + 0.5f) / float(W);
+                    size_t i = size_t(y) * size_t(W) + size_t(x);
+                    const Vec4f& tC = inT[i];
+                    uint32_t pid = uint32_t(std::clamp(std::lround(tC.x), 0l, long(numPlates_ - 1)));
+                    const GpuPlate& mp = plates_[pid];
+                    float su = fractf(uPos - mp.velU * dtGeo * 0.25f + 1.0f);
+                    float sv = clampf(v - mp.velV * dtGeo * 0.25f, 0.001f, 0.999f);
+
+                    Vec4f crust = sampleBilinear(inC, su, sv, W, H);
+                    Vec4f mant  = sampleBilinear(inM, su, sv, W, H);
+                    float newPidF = sampleNearest(inT, su, sv, W, H).x;
+                    uint32_t newPid = uint32_t(std::clamp(std::lround(newPidF), 0l, long(numPlates_ - 1)));
+                    const GpuPlate& pA = plates_[newPid];
+
+                    float maxConv = 0, maxDiv = 0, maxShear = 0;
+                    bool isB = false, subduct = false, bothCont = false;
+                    for (int k = 0; k < 8; ++k) {
+                        uint32_t nbPid = uint32_t(std::clamp(std::lround(fetch(inT, x + ox[k], y + oy[k], W, H).x), 0l, long(numPlates_ - 1)));
+                        if (nbPid != newPid) {
+                            isB = true;
+                            const GpuPlate& pB = plates_[nbPid];
+                            float dx = float(ox[k]) * 2.0f, dy = float(oy[k]);
+                            float dl = std::hypot(dx, dy); dx /= dl; dy /= dl;
+                            float dvx = pA.velU - pB.velU, dvy = pA.velV - pB.velV;
+                            float conv = (dvx * dx + dvy * dy) * 42.0f;
+                            float shear = std::abs(dvx * (-dy) + dvy * dx) * 42.0f;
+                            maxConv = std::max(maxConv, conv);
+                            maxDiv = std::max(maxDiv, -conv);
+                            maxShear = std::max(maxShear, shear);
+                            if (conv > 0.05f) {
+                                if (pA.density > pB.density + 0.02f || (pA.isContinental < 0.5f && pB.isContinental > 0.5f)) subduct = true;
+                                if (pA.isContinental > 0.5f && pB.isContinental > 0.5f) bothCont = true;
+                            }
+                        }
+                    }
+
+                    float stress = tC.y, uplift = tC.z, magma = tC.w;
+                    float seismic = mant.w * std::exp(-std::max(0.02f, dtGeo * 4.0f));
+                    mant.z = clampf(mant.z + dtGeo * 0.008f, 0.0f, 1.0f);
+                    mant.x = std::max(0.0f, mant.x - dtGeo * 0.012f);
+                    mant.y = mixf(mant.y, 0.25f + 0.55f * mant.x, clampf(dtGeo * 0.15f, 0.0f, 1.0f));
+
+                    if (isB) {
+                        float ts = clampf((maxConv + maxDiv + maxShear * 0.8f) * 0.55f, 0.0f, 1.3f);
+                        stress = clampf(stress + (ts - stress) * clampf(dtGeo * 2.5f, 0.0f, 1.0f) + maxShear * dtGeo * 0.25f, 0.0f, 1.4f);
+                        if (maxConv > 0.04f) {
+                            if (bothCont) {
+                                crust.x = clampf(crust.x + maxConv * dtGeo * 2.2f, 0.0f, 72.0f);
+                                uplift = mixf(uplift, clampf(maxConv * 0.6f, 0.0f, 1.0f), 0.35f);
+                                magma = clampf(magma + maxConv * dtGeo * 0.25f, 0.0f, 1.2f);
+                            } else if (subduct) {
+                                crust.w -= maxConv * dtGeo * 0.55f;
+                                mant.z = std::max(0.0f, mant.z - dtGeo * 0.02f);
+                                uplift = mixf(uplift, -clampf(maxConv * 0.7f, 0.0f, 1.0f), 0.4f);
+                                magma = clampf(magma + maxConv * dtGeo * 0.45f, 0.0f, 1.2f);
+                            } else {
+                                crust.x = clampf(crust.x + maxConv * dtGeo * 0.9f, 0.0f, 68.0f);
+                                magma = clampf(magma + maxConv * dtGeo * 0.65f, 0.0f, 1.3f);
+                                uplift = mixf(uplift, clampf(maxConv * 0.45f, 0.0f, 1.0f), 0.35f);
+                            }
+                        }
+                        if (maxDiv > 0.04f) {
+                            if (crust.x > 4.0f) crust.x = std::max(0.0f, crust.x - maxDiv * dtGeo * 1.4f);
+                            else {
+                                crust.y = clampf(mixf(crust.y, 4.5f, clampf(dtGeo * 1.2f, 0.0f, 1.0f)), 2.5f, 10.0f);
+                                mant.z *= std::exp(-dtGeo * 2.5f);
+                            }
+                            magma = clampf(magma + maxDiv * dtGeo * 0.75f, 0.0f, 1.3f);
+                            mant.x = clampf(mant.x + maxDiv * dtGeo * 0.18f, 0.0f, 1.3f);
+                            uplift = mixf(uplift, clampf(maxDiv * 0.2f, 0.0f, 1.0f), 0.25f);
+                        }
+                        if (stress > 0.88f && hash21(float(x), float(y), u.frameIndex + u.seed) > 0.985f) {
+                            seismic = clampf(seismic + stress * 0.9f, 0.0f, 1.3f);
+                            stress *= 0.45f;
+                        }
+                    } else {
+                        stress *= std::exp(-dtGeo * 1.2f);
+                        uplift *= std::exp(-dtGeo * 1.5f);
+                        magma  *= std::exp(-dtGeo * 1.4f);
+                    }
+                    outC[i] = crust;
+                    outT[i] = { newPidF, stress, uplift, magma };
+                    outM[i] = { mant.x, mant.y, mant.z, seismic };
+                }
+            }
+        });
+        crust_.swap(); tectonic_.swap(); mantle_.swap();
+    }
+
+    // Stage 2: Isostasy & Volcanism
+    {
+        const auto& inC = crust_.curr(); const auto& inT = tectonic_.curr(); const auto& inM = mantle_.curr();
+        auto& outC = crust_.prev(); auto& outT = tectonic_.prev();
+        parallelRows(H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    size_t i = size_t(y) * size_t(W) + size_t(x);
+                    Vec4f c = inC[i], t = inT[i];
+                    const Vec4f& m = inM[i];
+                    const Vec4f& cL = fetch(inC, x - 1, y, W, H);
+                    const Vec4f& cR = fetch(inC, x + 1, y, W, H);
+                    const Vec4f& cD = fetch(inC, x, y - 1, W, H);
+                    const Vec4f& cU = fetch(inC, x, y + 1, W, H);
+                    float relax = clampf(u.dtGeo * 0.14f, 0.0f, 0.15f);
+                    c.x = mixf(c.x, 0.25f * (cL.x + cR.x + cD.x + cU.x), relax);
+                    c.y = mixf(c.y, 0.25f * (cL.y + cR.y + cD.y + cU.y), relax);
+                    if (m.x > 0.65f) {
+                        float p = (m.x - 0.65f) * u.dtGeo * 0.55f;
+                        t.w = clampf(t.w + p, 0.0f, 1.4f);
+                        c.x = clampf(c.x + p * 1.4f, 0.0f, 72.0f);
+                    }
+                    float cm = smoothstepf(2.0f, 14.0f, c.x);
+                    float cE = (c.x * (3.32f - 2.72f) / 3.32f) - 4.4f + c.z * 0.45f;
+                    float oE = -4.2f + (1.0f - m.z) * 2.0f + (c.y - 6.5f) * 0.35f + c.z * 0.22f;
+                    float tE = mixf(oE, cE, cm) + (m.x - 0.35f) * 0.75f + t.w * 0.85f;
+                    if (t.z < -0.15f && cm < 0.4f) tE += t.z * 3.2f;
+                    c.w = mixf(c.w, clampf(tE, -10.8f, 9.2f), clampf(u.dtGeo * 0.32f, 0.0f, 0.35f));
+                    t.w *= std::exp(-u.dtGeo * 0.25f);
+                    outC[i] = c; outT[i] = t;
+                }
+            }
+        });
+        crust_.swap(); tectonic_.swap();
+    }
+
+    // Stage 3: Erosion & Glacial balance
+    {
+        const auto& inC = crust_.curr(); const auto& inL = climate_.curr();
+        auto& outC = crust_.prev(); auto& outL = climate_.prev();
+        parallelRows(H, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    size_t i = size_t(y) * size_t(W) + size_t(x);
+                    Vec4f c = inC[i], cl = inL[i];
+                    float elev = c.w - u.seaLevelOffset;
+                    float eL = fetch(inC, x - 1, y, W, H).w;
+                    float eR = fetch(inC, x + 1, y, W, H).w;
+                    float eD = fetch(inC, x, y - 1, W, H).w;
+                    float eU = fetch(inC, x, y + 1, W, H).w;
+                    float avgN = 0.25f * (eL + eR + eD + eU);
+                    float maxH = std::max({ eL, eR, eD, eU }) - c.w;
+                    float slope = std::hypot(eR - eL, eU - eD) * 0.5f;
+                    if (u.erosionRate > 0.001f) {
+                        float sE = std::min(0.18f, u.dtGeo * u.erosionRate * 0.35f);
+                        if (elev > 0.0f) {
+                            float cut = (slope * (0.35f + cl.y * 0.85f + cl.w * 0.65f) + cl.z * slope * 0.6f) * sE;
+                            float sc = std::min(c.z, cut * 0.7f);
+                            c.z = std::max(0.0f, c.z - sc);
+                            c.x = std::max(0.0f, c.x - (cut - sc) * 1.4f);
+                            c.w = std::max(-10.5f, c.w - cut * 0.55f);
+                            if (c.w < avgN - 0.02f) {
+                                float dep = (avgN - c.w) * sE * 0.55f;
+                                c.z = clampf(c.z + dep, 0.0f, 9.0f);
+                                c.w = clampf(c.w + dep * 0.45f, -10.5f, 9.2f);
+                            }
+                        } else if (maxH > 0.05f && elev > -3.5f) {
+                            float dep = clampf(maxH * 0.25f, 0.0f, 0.5f) * sE * 0.4f;
+                            c.z = clampf(c.z + dep, 0.0f, 9.0f);
+                            c.w = std::min(c.w + dep * 0.25f, u.seaLevelOffset + 0.05f);
+                        }
+                    }
+                    outC[i] = c; outL[i] = cl;
+                }
+            }
+        });
+        crust_.swap(); climate_.swap();
+    }
+}
+
+void CpuBackend::stepWeatherPass(const SimUniforms& u) {
+    const int W = int(gridW_), H = int(gridH_);
+    const float dtW = u.dtWeather;
+    const auto& inC = crust_.curr(); const auto& inT = tectonic_.curr();
+    const auto& inA = atmo_.curr();  const auto& inL = climate_.curr(); const auto& inCL = cloud_.curr();
+    auto& outA = atmo_.prev(); auto& outL = climate_.prev(); auto& outCL = cloud_.prev();
+
+    parallelRows(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            float v = (float(y) + 0.5f) / float(H);
+            float sLat = (v - 0.5f) * kPi;
+            float subLat = std::sin(u.seasonPhase) * u.axialTiltRad;
+            float effLat = clampf(sLat - subLat, -kPi * 0.5f, kPi * 0.5f);
+            float absLat = std::abs(sLat);
+            float shiftedAbs = std::abs(sLat - subLat * 0.6f);
+            float corSign = (sLat >= 0.0f) ? -1.0f : 1.0f;
+            float insol = u.solarLuminosity * std::max(0.05f, std::cos(effLat));
+            float co2Boost = 9.5f * std::log(std::max(0.15f, u.greenhouseCO2));
+            float beltP = 0.5f - 0.17f * std::cos(shiftedAbs * 6.0f);
+            float tWU = -std::cos(shiftedAbs * 3.0f) * 0.58f;
+            float tWV = -std::sin((sLat - subLat * 0.5f) * 6.0f) * 0.22f;
+            float itcz = std::exp(-std::pow((sLat - subLat * 0.7f) * 5.0f, 2.0f)) * 0.22f;
+            float polarThin = mixf(1.0f, 0.72f, smoothstepf(1.1f, 1.5f, absLat));
+
+            for (int x = 0; x < W; ++x) {
+                float uPos = (float(x) + 0.5f) / float(W);
+                size_t i = size_t(y) * size_t(W) + size_t(x);
+                const Vec4f& c = inC[i]; const Vec4f& t = inT[i];
+                const Vec4f& aC = inA[i]; const Vec4f& lC = inL[i];
+                float elev = c.w - u.seaLevelOffset;
+                bool isOcean = (elev < 0.0f);
+
+                float adv = dtW * 0.014f;
+                Vec4f aAdv = sampleBilinear(inA, fractf(uPos - aC.x * adv + 1.0f), clampf(v - aC.y * adv, 0.001f, 0.999f), W, H);
+                Vec4f cAdv = sampleBilinear(inCL, fractf(uPos - aC.x * adv * 1.15f + 1.0f), clampf(v - aC.y * adv * 1.15f, 0.001f, 0.999f), W, H);
+
+                float targetT = clampf((insol * 54.0f - 20.0f) + co2Boost - lC.z * (isOcean ? 7.5f : 10.5f) - std::max(0.0f, elev) * 6.4f + t.w * 4.2f, -65.0f, 58.0f);
+                float surfT = mixf(lC.x, targetT, clampf(dtW * 0.55f * (isOcean ? 0.55f : 1.0f), 0.0f, 0.6f));
+
+                float gPx = fetch(inA, x + 2, y, W, H).z - fetch(inA, x - 2, y, W, H).z;
+                float gPy = fetch(inA, x, y + 2, W, H).z - fetch(inA, x, y - 2, W, H).z;
+                float tP = beltP - (surfT - 10.0f) * 0.0028f * (isOcean ? 0.45f : 1.0f) + (stormNoise(uPos, v, u.simTimeSec) - 0.5f) * 0.14f;
+                float pres = mixf(aAdv.z, clampf(tP, 0.1f, 0.9f), clampf(dtW * 0.35f, 0.0f, 0.5f));
+
+                float geoX = -gPy * corSign * 2.2f - gPx * 0.9f;
+                float geoY =  gPx * corSign * 2.2f - gPy * 0.9f;
+                float wBlend = clampf(dtW * 0.42f, 0.0f, 0.6f);
+                float drag = 1.0f - smoothstepf(0.5f, 6.0f, elev) * 0.32f;
+                float nWx = clampf(mixf(aAdv.x, tWU + geoX, wBlend) * drag, -1.2f, 1.2f);
+                float nWy = clampf(mixf(aAdv.y, tWV + geoY, wBlend) * drag, -1.2f, 1.2f);
+
+                float eL = fetch(inC, x - 1, y, W, H).w, eR = fetch(inC, x + 1, y, W, H).w;
+                float eD = fetch(inC, x, y - 1, W, H).w, eU = fetch(inC, x, y + 1, W, H).w;
+                float wg = (nWx * (eR - eL) + nWy * (eU - eD)) * 0.5f;
+                float oro = std::max(0.0f, wg) * 2.2f;
+                float rShadow = std::max(0.0f, -wg) * 1.1f;
+
+                float evap = 0.0f;
+                if (isOcean && lC.z < 0.7f) evap = (0.14f + 0.55f * smoothstepf(-5.0f, 32.0f, surfT)) * dtW * 0.35f;
+                else if (!isOcean && lC.w > 0.05f) evap = std::min(0.15f, lC.w * 0.12f) * dtW * 0.25f;
+
+                float convLift = std::max(0.0f, 0.52f - pres) * 1.8f + itcz;
+                float moist = aAdv.w + evap;
+                float pRate = clampf(moist * (0.28f + convLift + oro - rShadow * 0.55f), 0.0f, 1.0f);
+                moist = clampf(moist - pRate * dtW * 0.28f, 0.02f, 1.4f);
+                float precip = mixf(lC.y, pRate, clampf(dtW * 0.45f, 0.0f, 0.6f));
+
+                float ice = lC.z;
+                if (surfT < 0.0f) ice = clampf(ice + smoothstepf(0.0f, -12.0f, surfT) * (0.25f + 0.75f * precip) * (dtW * 0.08f), 0.0f, 1.0f);
+                else ice = clampf(ice - smoothstepf(0.0f, 12.0f, surfT) * (dtW * 0.12f), 0.0f, 1.0f);
+                if (elev < 0.0f && surfT > -1.8f) ice = std::max(0.0f, ice - dtW * 0.2f);
+
+                float inflow = 0.0f;
+                if (elev > 0.0f) {
+                    if (eL > c.w + 0.005f) inflow += fetch(inL, x - 1, y, W, H).w * 0.35f;
+                    if (eR > c.w + 0.005f) inflow += fetch(inL, x + 1, y, W, H).w * 0.35f;
+                    if (eD > c.w + 0.005f) inflow += fetch(inL, x, y - 1, W, H).w * 0.35f;
+                    if (eU > c.w + 0.005f) inflow += fetch(inL, x, y + 1, W, H).w * 0.35f;
+                }
+                float river = mixf(lC.w, (elev > 0.0f) ? clampf(precip * 0.28f + inflow * 0.88f, 0.0f, 1.5f) : 0.0f, clampf(dtW * 0.22f, 0.0f, 0.5f));
+
+                float tLow = clampf(precip * 0.95f + std::max(0.0f, moist - 0.35f) * 0.65f - rShadow * 0.3f, 0.0f, 1.0f);
+                float tHigh = clampf(smoothstepf(0.42f, 0.78f, stormNoise(uPos + 0.19f, v + 0.43f, u.simTimeSec * 0.7f)) * (0.25f + 0.75f * clampf(moist, 0.0f, 1.0f)) + convLift * 0.35f, 0.0f, 1.0f);
+                float cB = clampf(dtW * 0.38f, 0.0f, 0.5f);
+
+                outA[i]  = { nWx, nWy, pres, moist };
+                outL[i]  = { surfT, precip, ice, river };
+                outCL[i] = { mixf(cAdv.x, tLow, cB) * polarThin, mixf(cAdv.y, tHigh, cB) * polarThin, 0.0f, 0.0f };
+            }
+        }
+    });
+    atmo_.swap(); climate_.swap(); cloud_.swap();
+}
+
+void CpuBackend::refreshVisualCache(const SimUniforms& u) {
+    const int W = int(gridW_), H = int(gridH_);
+    const auto& inC = crust_.curr(); const auto& inL = climate_.curr();
+    parallelRows(H, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 0; x < W; ++x) {
+                float eL = fetch(inC, x - 1, y, W, H).w - u.seaLevelOffset;
+                float eR = fetch(inC, x + 1, y, W, H).w - u.seaLevelOffset;
+                float eD = fetch(inC, x, y - 1, W, H).w - u.seaLevelOffset;
+                float eU = fetch(inC, x, y + 1, W, H).w - u.seaLevelOffset;
+                Vec3f n = norm3(v3(-(eR - eL) * 1.15f, -(eU - eD) * 1.15f, 1.0f));
+                size_t i = size_t(y) * size_t(W) + size_t(x);
+                float elev = inC[i].w - u.seaLevelOffset;
+                normalBiome_[i] = { n.x, n.y, n.z, classifyBiomeCpu(elev, inL[i].x, inL[i].y, inL[i].z) };
+            }
+        }
+    });
+}
+
+void CpuBackend::updateSliceSample(const SimUniforms& u) {
+    const int W = int(gridW_), H = int(gridH_);
+    const auto& inC = crust_.curr(); const auto& inT = tectonic_.curr(); const auto& inM = mantle_.curr();
+    const auto& inL = climate_.curr(); const auto& inCL = cloud_.curr();
+    for (uint32_t idx = 0; idx < kSliceSamples; ++idx) {
+        float t = float(idx) / float(kSliceSamples - 1u);
+        float du = u.sliceEndU - u.sliceStartU; du -= std::floor(du + 0.5f);
+        float su = fractf(u.sliceStartU + du * t + 1.0f);
+        float sv = clampf(mixf(u.sliceStartV, u.sliceEndV, t), 0.001f, 0.999f);
+        const Vec4f& c = sampleNearest(inC, su, sv, W, H);
+        const Vec4f& tc = sampleNearest(inT, su, sv, W, H);
+        const Vec4f& m = sampleNearest(inM, su, sv, W, H);
+        const Vec4f& l = sampleNearest(inL, su, sv, W, H);
+        const Vec4f& cl = sampleNearest(inCL, su, sv, W, H);
+        GpuSliceColumn col{};
+        col.continentalThick = c.x; col.oceanicThick = c.y; col.sedimentDepth = c.z; col.elevation = c.w;
+        col.plateId = tc.x; col.stress = tc.y; col.upliftSubduct = tc.z; col.magmaFlux = tc.w;
+        col.mantleHeat = m.x; col.lithoTemp = m.y; col.crustAge = m.z; col.seismic = m.w;
+        col.surfaceTemp = l.x; col.precip = l.y; col.iceThick = l.z;
+        col.cloudDensity = clampf(cl.x * 0.75f + cl.y * 0.55f, 0.0f, 1.0f);
+        sliceCols_[idx] = col;
+    }
+}
+
+void CpuBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) {
+    if (!simInitialized_) return;
+    int W = int(gridW_), H = int(gridH_);
+    int px = int(std::min(gridW_ - 1u, uint32_t(clampf(u, 0.0f, 0.9999f) * float(W))));
+    int py = int(std::min(gridH_ - 1u, uint32_t(clampf(v, 0.0f, 0.9999f) * float(H))));
+    size_t i = size_t(py) * size_t(W) + size_t(px);
+
+    const Vec4f& c = crust_.curr()[i];
+    const Vec4f& t = tectonic_.curr()[i];
+    const Vec4f& a = atmo_.curr()[i];
+    const Vec4f& l = climate_.curr()[i];
+    const Vec4f& cl = cloud_.curr()[i];
+    const Vec4f& nb = normalBiome_[i];
+
+    telemetry_.valid = true;
+    telemetry_.u = u; telemetry_.v = v;
+    telemetry_.continentalKm = c.x; telemetry_.oceanicKm = c.y; telemetry_.sedimentKm = c.z;
+    telemetry_.elevationKm = c.w - seaLevelOffset;
+    telemetry_.plateId = uint32_t(std::clamp(std::lround(t.x), 0l, long(numPlates_ - 1)));
+    telemetry_.stress = t.y; telemetry_.magmaFlux = t.w;
+    telemetry_.windSpeed = std::hypot(a.x, a.y);
+    telemetry_.tempC = l.x; telemetry_.precip = l.y; telemetry_.iceThick = l.z;
+    telemetry_.cloud = clampf(cl.x * 0.75f + cl.y * 0.55f, 0.0f, 1.0f);
+    telemetry_.biomeId = uint32_t(std::clamp(std::lround(nb.w), 0l, 11l));
+}
+
+void CpuBackend::pollCursorTelemetry() {
+    // Synchronous on CPU; already up-to-date in requestCursorTelemetry.
+}
+
+bool CpuBackend::exportSnapshot(WorldSnapshot& outSnap, uint32_t seed, float timeMa, float seasonPhase,
+                                const ClimateParams& climate, const SliceState& slice) const {
+    if (!simInitialized_) return false;
+    size_t n = size_t(gridW_) * size_t(gridH_);
+    outSnap.gridW = gridW_; outSnap.gridH = gridH_;
+    outSnap.seed = seed; outSnap.numPlates = numPlates_;
+    outSnap.timeMa = timeMa; outSnap.seasonPhase = seasonPhase;
+    outSnap.climate = climate; outSnap.slice = slice;
+    outSnap.plates = plates_;
+
+    outSnap.crustBytes.resize(n * 16);
+    outSnap.tectonicBytes.resize(n * 16);
+    std::memcpy(outSnap.crustBytes.data(), crust_.curr().data(), n * 16);
+    std::memcpy(outSnap.tectonicBytes.data(), tectonic_.curr().data(), n * 16);
+
+    auto packRGBA16 = [&](const std::vector<Vec4f>& src, std::vector<uint8_t>& dst) {
+        dst.resize(n * 8);
+        uint16_t* out = reinterpret_cast<uint16_t*>(dst.data());
+        for (size_t i = 0; i < n; ++i) {
+            out[i * 4 + 0] = floatToHalf(src[i].x);
+            out[i * 4 + 1] = floatToHalf(src[i].y);
+            out[i * 4 + 2] = floatToHalf(src[i].z);
+            out[i * 4 + 3] = floatToHalf(src[i].w);
+        }
+    };
+    packRGBA16(mantle_.curr(), outSnap.mantleBytes);
+    packRGBA16(atmo_.curr(), outSnap.atmoBytes);
+    packRGBA16(climate_.curr(), outSnap.climateBytes);
+
+    outSnap.cloudBytes.resize(n * 4);
+    uint16_t* clOut = reinterpret_cast<uint16_t*>(outSnap.cloudBytes.data());
+    for (size_t i = 0; i < n; ++i) {
+        clOut[i * 2 + 0] = floatToHalf(cloud_.curr()[i].x);
+        clOut[i * 2 + 1] = floatToHalf(cloud_.curr()[i].y);
+    }
+    return true;
+}
+
+bool CpuBackend::importSnapshot(const WorldSnapshot& snap, const ClimateParams& climate) {
+    if (!simInitialized_ || snap.gridW != gridW_ || snap.gridH != gridH_) return false;
+    size_t n = size_t(gridW_) * size_t(gridH_);
+    numPlates_ = snap.numPlates;
+    plates_ = snap.plates;
+
+    std::memcpy(crust_.a.data(), snap.crustBytes.data(), std::min(snap.crustBytes.size(), n * 16));
+    crust_.b = crust_.a; crust_.curIsA = true;
+    std::memcpy(tectonic_.a.data(), snap.tectonicBytes.data(), std::min(snap.tectonicBytes.size(), n * 16));
+    tectonic_.b = tectonic_.a; tectonic_.curIsA = true;
+
+    auto unpackRGBA16 = [&](const std::vector<uint8_t>& src, CpuPingPong& dst) {
+        if (src.size() < n * 8) return;
+        const uint16_t* in = reinterpret_cast<const uint16_t*>(src.data());
+        for (size_t i = 0; i < n; ++i) {
+            dst.a[i] = { halfToFloat(in[i * 4 + 0]), halfToFloat(in[i * 4 + 1]),
+                         halfToFloat(in[i * 4 + 2]), halfToFloat(in[i * 4 + 3]) };
+        }
+        dst.b = dst.a; dst.curIsA = true;
+    };
+    unpackRGBA16(snap.mantleBytes, mantle_);
+    unpackRGBA16(snap.atmoBytes, atmo_);
+    unpackRGBA16(snap.climateBytes, climate_);
+
+    if (snap.cloudBytes.size() >= n * 4) {
+        const uint16_t* in = reinterpret_cast<const uint16_t*>(snap.cloudBytes.data());
+        for (size_t i = 0; i < n; ++i) {
+            cloud_.a[i] = { halfToFloat(in[i * 2 + 0]), halfToFloat(in[i * 2 + 1]), 0.0f, 0.0f };
+        }
+        cloud_.b = cloud_.a; cloud_.curIsA = true;
+    }
+
+    SimUniforms u{};
+    u.gridW = gridW_; u.gridH = gridH_; u.numPlates = numPlates_; u.seed = snap.seed;
+    u.seaLevelOffset = climate.seaLevelOffset;
+    u.sliceStartU = snap.slice.startU; u.sliceStartV = snap.slice.startV;
+    u.sliceEndU = snap.slice.endU; u.sliceEndV = snap.slice.endV;
+    refreshVisualCache(u);
+    updateSliceSample(u);
+    return true;
+}
+
+// ------------------------------------------------------------------------------
+// IHudCanvas recording
+// ------------------------------------------------------------------------------
+void CpuBackend::beginHudFrame() { hudCmds_.clear(); }
+
+void CpuBackend::pushRect(float x, float y, float w, float h, HudColor col) {
+    hudCmds_.push_back({ false, x, y, w, h, 0, 0, 0, 0, col });
+}
+
+void CpuBackend::pushRectOutline(float x, float y, float w, float h, float t, HudColor col) {
+    pushRect(x, y, w, t, col);
+    pushRect(x, y + h - t, w, t, col);
+    pushRect(x, y + t, t, std::max(0.0f, h - 2.0f * t), col);
+    pushRect(x + w - t, y + t, t, std::max(0.0f, h - 2.0f * t), col);
+}
+
+void CpuBackend::pushText(float x, float y, float scale, HudColor col, std::string_view text) {
+    float cx = x;
+    float gw = float(FontAtlasData::kGlyphW) * scale;
+    float gh = float(FontAtlasData::kGlyphH) * scale;
+    for (char ch : text) {
+        if (ch == '\n') { cx = x; y += gh + 2.0f * scale; continue; }
+        if (ch != ' ') {
+            float u0, v0, u1, v1;
+            fontAtlas_.glyphUV(ch, u0, v0, u1, v1);
+            hudCmds_.push_back({ true, cx, y, gw, gh, u0, v0, u1, v1, col });
+        }
+        cx += gw;
+    }
+}
+
+float CpuBackend::measureText(float scale, std::string_view text) const {
+    return float(text.size()) * float(FontAtlasData::kGlyphW) * scale;
+}
+
+// ------------------------------------------------------------------------------
+// Software Rasterizer (World, Slice, HUD) -> SDL_Renderer streaming texture
+// ------------------------------------------------------------------------------
+void CpuBackend::ensureFramebuffer(int w, int h) {
+    if (w == fbW_ && h == fbH_ && fbTex_) return;
+    fbW_ = std::max(1, w);
+    fbH_ = std::max(1, h);
+    framebuffer_.assign(size_t(fbW_) * size_t(fbH_), 0xFF120B06u);
+    if (fbTex_) SDL_DestroyTexture(fbTex_);
+    fbTex_ = SDL_CreateTexture(sdlRenderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, fbW_, fbH_);
+}
+
+void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) {
+    const int W = int(gridW_), H = int(gridH_);
+    const float aspect = std::max(0.1f, u.viewportAspect);
+    const float spanU = 1.0f / u.camZoom;
+    const float spanV = spanU * (2.0f / aspect);
+    const Vec3f sunDir = norm3(v3(u.sunDirX, u.sunDirY, u.sunDirZ));
+    const float aGeo = clampf(u.interpGeoAlpha, 0.0f, 1.0f);
+    const float aWth = clampf(u.interpWeatherAlpha, 0.0f, 1.0f);
+    const float wSum = std::max(0.0001f, u.lensW0[0] + u.lensW0[1] + u.lensW0[2] + u.lensW0[3] +
+                                         u.lensW1[0] + u.lensW1[1] + u.lensW1[2] + u.lensW1[3]);
+    const float pxU = 1.5f / float(W), pxV = 1.5f / float(H);
+
+    parallelRows(fbH, [&](int y0, int y1) {
+        for (int py = y0; py < y1; ++py) {
+            float sv = (float(py) + 0.5f) / float(fbH);
+            float ndcY = (1.0f - sv) * 2.0f - 1.0f;
+            float mapV = u.camCenterV + ndcY * 0.5f * spanV;
+            uint32_t* row = framebuffer_.data() + size_t(py) * size_t(fbW);
+
+            if (mapV < 0.0f || mapV > 1.0f) {
+                float poleEdge = std::min(std::abs(mapV), std::abs(mapV - 1.0f));
+                Vec3f space = mix3(v3(0.055f, 0.095f, 0.145f), v3(0.015f, 0.025f, 0.042f), smoothstepf(0.0f, 0.18f, poleEdge));
+                uint32_t c = packRGBA(space.x, space.y, space.z, 1.0f);
+                std::fill(row, row + fbW, c);
+                continue;
+            }
+
+            for (int px = 0; px < fbW; ++px) {
+                float su = (float(px) + 0.5f) / float(fbW);
+                float ndcX = su * 2.0f - 1.0f;
+                float mapU = fractf(u.camCenterU + ndcX * 0.5f * spanU + 1.0f);
+
+                Vec4f crust = mix4(sampleBilinear(crust_.prev(), mapU, mapV, W, H), sampleBilinear(crust_.curr(), mapU, mapV, W, H), aGeo);
+                const Vec4f& tectN = sampleNearest(tectonic_.curr(), mapU, mapV, W, H);
+                Vec4f tectS = mix4(sampleBilinear(tectonic_.prev(), mapU, mapV, W, H), sampleBilinear(tectonic_.curr(), mapU, mapV, W, H), aGeo);
+                Vec4f mant = sampleBilinear(mantle_.curr(), mapU, mapV, W, H);
+                Vec4f atmo = mix4(sampleBilinear(atmo_.prev(), mapU, mapV, W, H), sampleBilinear(atmo_.curr(), mapU, mapV, W, H), aWth);
+                Vec4f clim = mix4(sampleBilinear(climate_.prev(), mapU, mapV, W, H), sampleBilinear(climate_.curr(), mapU, mapV, W, H), aWth);
+                Vec4f cld  = mix4(sampleBilinear(cloud_.prev(), mapU, mapV, W, H), sampleBilinear(cloud_.curr(), mapU, mapV, W, H), aWth);
+                Vec4f nb   = sampleBilinear(normalBiome_, mapU, mapV, W, H);
+
+                float elev = crust.w - u.seaLevelOffset;
+                Vec3f n = norm3(v3(nb.x, nb.y, std::max(0.08f, nb.z)));
+                float ndl = clampf(dot3(n, sunDir), 0.0f, 1.0f);
+                float shade = (elev < 0.0f) ? (0.80f + 0.28f * ndl) : (0.42f + 0.72f * ndl);
+
+                int pid = int(std::clamp(std::lround(tectN.x), 0l, long(numPlates_ - 1)));
+                float bEdge = 0.0f;
+                if (u.showBoundaries > 0.5f || u.lensW0[1] > 0.01f) {
+                    if (int(std::lround(sampleNearest(tectonic_.curr(), fractf(mapU + pxU), mapV, W, H).x)) != pid ||
+                        int(std::lround(sampleNearest(tectonic_.curr(), mapU, std::min(0.999f, mapV + pxV), W, H).x)) != pid) {
+                        bEdge = 1.0f;
+                    }
+                }
+
+                Vec3f color{ 0, 0, 0 };
+                Vec3f lavaCol = mix3(v3(0.910f, 0.365f, 0.165f), v3(1.0f, 0.682f, 0.259f), smoothstepf(0.32f, 1.0f, tectS.w));
+                float flicker = 0.85f + 0.15f * std::sin(u.timeSec * 7.0f + mapU * 120.0f + mapV * 80.0f);
+
+                if (u.lensW0[0] > 0.005f) {
+                    float seedVar = fractf(std::sin(std::floor(mapU * 256.0f) * 12.9898f + std::floor(mapV * 256.0f) * 78.233f) * 43758.5453f);
+                    Vec3f lR = mul3(biomeColorCpu(elev, clim.x, clim.y, clim.z, clim.w, seedVar), shade);
+                    if (tectS.w > 0.32f) lR = add3(lR, mul3(lavaCol, smoothstepf(0.32f, 1.0f, tectS.w) * 0.42f * flicker));
+                    if (u.showClouds > 0.5f) {
+                        Vec4f sh = mix4(sampleBilinear(cloud_.prev(), fractf(mapU - 0.004f + 1.0f), clampf(mapV - 0.004f, 0.001f, 0.999f), W, H),
+                                        sampleBilinear(cloud_.curr(), fractf(mapU - 0.004f + 1.0f), clampf(mapV - 0.004f, 0.001f, 0.999f), W, H), aWth);
+                        lR = mul3(lR, 1.0f - clampf(sh.x * 0.72f + sh.y * 0.42f, 0.0f, 1.0f) * 0.30f);
+                        float cd = clampf(cld.x * 0.76f + cld.y * 0.55f, 0.0f, 0.94f);
+                        lR = mix3(lR, mix3(v3(0.79f, 0.84f, 0.90f), v3(0.953f, 0.969f, 0.984f), ndl * 0.65f + 0.35f), smoothstepf(0.18f, 0.92f, cd) * 0.74f);
+                    }
+                    color = add3(color, mul3(lR, u.lensW0[0]));
+                }
+                if (u.lensW0[1] > 0.005f) {
+                    const GpuPlate& p = plates_[size_t(pid)];
+                    Vec3f lT = mix3(mul3(v3(p.colorR, p.colorG, p.colorB), 0.62f + 0.42f * ndl), v3(0.08f, 0.11f, 0.15f), (elev < 0.0f) ? 0.25f : 0.0f);
+                    lT = mix3(lT, v3(0.85f, 0.22f, 0.22f), clampf(tectS.y * 0.85f, 0.0f, 1.0f));
+                    lT = mix3(lT, v3(0.96f, 0.75f, 0.22f), bEdge * 0.85f);
+                    if (tectS.z < -0.15f) lT = mix3(lT, v3(0.22f, 0.78f, 0.95f), clampf(-tectS.z, 0.0f, 1.0f) * 0.6f);
+                    color = add3(color, mul3(lT, u.lensW0[1]));
+                }
+                if (u.lensW0[2] > 0.005f) {
+                    Vec3f lE = mul3(heatmapElevCpu(elev), 0.72f + 0.38f * ndl);
+                    if (std::abs(fractf(elev * 1.25f) - 0.5f) < 0.04f) lE = mul3(lE, 0.82f);
+                    if (std::abs(elev) < 0.06f) lE = v3(0.96f, 0.98f, 1.0f);
+                    color = add3(color, mul3(lE, u.lensW0[2]));
+                }
+                if (u.lensW0[3] > 0.005f) {
+                    Vec3f lTe = mul3(heatmapTempCpu(clim.x), 0.78f + 0.28f * ndl);
+                    if (std::abs(elev) < 0.05f) lTe = mix3(lTe, v3(0.08f, 0.08f, 0.08f), 0.55f);
+                    color = add3(color, mul3(lTe, u.lensW0[3]));
+                }
+                if (u.lensW1[0] > 0.005f) {
+                    Vec3f lRa = mul3(heatmapRainCpu(clim.y), 0.76f + 0.28f * ndl);
+                    if (std::abs(elev) < 0.05f) lRa = mix3(lRa, v3(0.06f, 0.12f, 0.18f), 0.6f);
+                    color = add3(color, mul3(lRa, u.lensW1[0]));
+                }
+                if (u.lensW1[1] > 0.005f) {
+                    float ws = clampf(std::hypot(atmo.x, atmo.y) / 1.1f, 0.0f, 1.0f);
+                    Vec3f lW = mix3(v3(0.08f, 0.16f, 0.28f), v3(0.18f, 0.78f, 0.86f), ws);
+                    lW = mix3(lW, v3(0.98f, 0.84f, 0.28f), smoothstepf(0.55f, 0.95f, ws));
+                    if (std::abs(fractf(atmo.z * 14.0f) - 0.5f) < 0.045f) lW = mix3(lW, v3(1, 1, 1), 0.42f);
+                    color = add3(color, mul3(lW, u.lensW1[1]));
+                }
+                if (u.lensW1[2] > 0.005f) {
+                    Vec3f lC = (crust.x > 4.0f)
+                        ? mix3(v3(0.32f, 0.24f, 0.18f), v3(0.96f, 0.78f, 0.42f), clampf((crust.x - 15.0f) / 50.0f, 0.0f, 1.0f))
+                        : mix3(v3(0.94f, 0.38f, 0.18f), v3(0.08f, 0.22f, 0.52f), clampf(mant.z, 0.0f, 1.0f));
+                    color = add3(color, mul3(mul3(lC, 0.76f + 0.30f * ndl), u.lensW1[2]));
+                }
+                if (u.lensW1[3] > 0.005f) {
+                    Vec3f lM = add3(v3(0.05f, 0.06f, 0.09f), mul3(heatmapTempCpu((mant.x - 0.15f) * 90.0f - 25.0f), 0.28f + 0.72f * clampf(mant.x, 0.0f, 1.0f)));
+                    lM = add3(lM, mul3(lavaCol, clampf(tectS.w * 1.15f, 0.0f, 1.3f) * flicker));
+                    lM = add3(lM, mul3(v3(0.95f, 0.95f, 1.0f), clampf(mant.w, 0.0f, 1.0f) * 0.75f));
+                    color = add3(color, mul3(lM, u.lensW1[3]));
+                }
+                color = mul3(color, 1.0f / wSum);
+
+                if (u.showBoundaries > 0.5f && u.lensW0[1] < 0.85f && bEdge > 0.5f) {
+                    color = mix3(color, mix3(v3(0.85f, 0.22f, 0.23f), v3(0.95f, 0.65f, 0.22f), clampf(tectS.w + 0.2f, 0.0f, 1.0f)), 0.58f);
+                }
+                if (mant.w > 0.08f) {
+                    color = add3(color, mul3(v3(1.0f, 0.32f, 0.20f), mant.w * 0.55f * (0.65f + 0.35f * std::sin(u.timeSec * 14.0f))));
+                }
+                if (u.showWindArrows > 0.5f) {
+                    float cix = std::floor(mapU * 44.0f), ciy = std::floor(mapV * 22.0f);
+                    float cux = fractf(mapU * 44.0f) - 0.5f, cuy = fractf(mapV * 22.0f) - 0.5f;
+                    Vec4f wv = sampleBilinear(atmo_.curr(), (cix + 0.5f) / 44.0f, (ciy + 0.5f) / 22.0f, W, H);
+                    float sp = std::hypot(wv.x, wv.y);
+                    if (sp > 0.08f) {
+                        float dx = wv.x / sp, dy = wv.y / sp;
+                        float along = cux * dx + cuy * dy;
+                        float across = std::abs(-cux * dy + cuy * dx);
+                        float len = std::min(0.36f, sp * 0.38f);
+                        if ((along > -len && along < len && across < 0.032f) ||
+                            (along > len * 0.45f && along < len && across < (len - along) * 0.55f)) {
+                            color = mix3(color, v3(0.88f, 0.96f, 1.0f), 0.72f);
+                        }
+                    }
+                }
+                if (u.showGrid > 0.5f) {
+                    if (std::abs(fractf(mapU * 12.0f) - 0.5f) < 0.006f || std::abs(fractf(mapV * 6.0f) - 0.5f) < 0.008f) {
+                        color = mix3(color, v3(0.65f, 0.80f, 0.92f), 0.25f);
+                    }
+                    if (std::abs(mapV - 0.5f) < 0.0016f) color = mix3(color, v3(0.95f, 0.72f, 0.30f), 0.38f);
+                }
+                if (u.sliceActive > 0.5f) {
+                    float dLine = distToSegmentWrapCpu(mapU, mapV, u.sliceStartU, u.sliceStartV, u.sliceEndU, u.sliceEndV);
+                    float aa = std::max(0.0012f, 0.0028f / u.camZoom);
+                    if (dLine < aa * 2.2f) color = mix3(color, v3(0.05f, 0.08f, 0.12f), smoothstepf(aa * 2.2f, aa * 1.1f, dLine) * 0.75f);
+                    if (dLine < aa * 1.1f) color = mix3(color, v3(0.302f, 0.769f, 0.878f), 0.92f);
+                    float dA = std::hypot(signedDeltaUCpu(mapU, u.sliceStartU) * 2.0f, mapV - u.sliceStartV);
+                    float dB = std::hypot(signedDeltaUCpu(mapU, u.sliceEndU) * 2.0f, mapV - u.sliceEndV);
+                    float rPt = std::max(0.008f, 0.014f / u.camZoom);
+                    if (dA < rPt || dB < rPt) {
+                        float d = std::min(dA, dB);
+                        Vec3f pt = (dA < dB) ? v3(0.941f, 0.659f, 0.235f) : v3(0.302f, 0.769f, 0.878f);
+                        color = (d > rPt * 0.62f) ? mix3(color, v3(0.05f, 0.08f, 0.12f), 0.88f) : pt;
+                    }
+                }
+                if (u.brushVisible > 0.5f) {
+                    float d = std::hypot(signedDeltaUCpu(mapU, u.brushU) * 2.0f, mapV - u.brushV);
+                    if (std::abs(d - u.brushRadius) < std::max(0.0018f, 0.0032f / u.camZoom)) {
+                        color = mix3(color, (u.brushActive > 0.5f) ? v3(0.96f, 0.70f, 0.25f) : v3(0.90f, 0.95f, 1.0f), 0.88f);
+                    }
+                }
+
+                float vig = std::hypot(su - 0.5f, sv - 0.5f);
+                color = mul3(color, 1.0f - smoothstepf(0.55f, 0.92f, vig) * 0.16f);
+                row[px] = packRGBA(color.x, color.y, color.z, 1.0f);
+            }
+        }
+    });
+}
+
+void CpuBackend::rasterizeSlice(int fbW, int fbH, const SliceDrawerRect& r, const SliceRenderUniforms& u) {
+    int x0 = std::max(0, int(r.x)), y0 = std::max(0, int(r.y));
+    int x1 = std::min(fbW, int(r.x + r.w)), y1 = std::min(fbH, int(r.y + r.h));
+    if (x0 >= x1 || y0 >= y1 || sliceCols_.empty()) return;
+
+    auto fetchCol = [&](float t) -> GpuSliceColumn {
+        float f = clampf(t, 0.0f, 1.0f) * float(sliceCols_.size() - 1);
+        int i0 = int(std::floor(f));
+        int i1 = std::min(int(sliceCols_.size()) - 1, i0 + 1);
+        float w = f - float(i0);
+        const auto& a = sliceCols_[size_t(i0)];
+        const auto& b = sliceCols_[size_t(i1)];
+        GpuSliceColumn o{};
+        o.continentalThick = mixf(a.continentalThick, b.continentalThick, w);
+        o.oceanicThick = mixf(a.oceanicThick, b.oceanicThick, w);
+        o.sedimentDepth = mixf(a.sedimentDepth, b.sedimentDepth, w);
+        o.elevation = mixf(a.elevation, b.elevation, w);
+        o.stress = mixf(a.stress, b.stress, w);
+        o.upliftSubduct = mixf(a.upliftSubduct, b.upliftSubduct, w);
+        o.magmaFlux = mixf(a.magmaFlux, b.magmaFlux, w);
+        o.mantleHeat = mixf(a.mantleHeat, b.mantleHeat, w);
+        o.precip = mixf(a.precip, b.precip, w);
+        o.iceThick = mixf(a.iceThick, b.iceThick, w);
+        o.cloudDensity = mixf(a.cloudDensity, b.cloudDensity, w);
+        return o;
+    };
+
+    for (int py = y0; py < y1; ++py) {
+        float ly = (float(py) - r.y) / std::max(1.0f, r.h);
+        float depthKm = mixf(14.0f, -120.0f, ly);
+        uint32_t* row = framebuffer_.data() + size_t(py) * size_t(fbW);
+        for (int px = x0; px < x1; ++px) {
+            float lx = (float(px) - r.x) / std::max(1.0f, r.w);
+            GpuSliceColumn col = fetchCol(lx);
+            float elev = col.elevation - u.seaLevelOffset;
+            float iceTop = elev + col.iceThick * 2.2f;
+            float sedBottom = elev - col.sedimentDepth * 1.4f;
+            float moho = (col.continentalThick > 4.0f) ? (elev - col.continentalThick * 1.08f) : (elev - col.oceanicThick * 1.35f);
+
+            Vec3f c;
+            if (depthKm > std::max(0.0f, iceTop)) {
+                c = mix3(v3(0.11f, 0.19f, 0.28f), v3(0.04f, 0.08f, 0.13f), clampf(depthKm / 14.0f, 0.0f, 1.0f));
+                if (col.cloudDensity > 0.15f && depthKm > 5.5f && depthKm < 12.2f) {
+                    c = mix3(c, v3(0.84f, 0.90f, 0.95f), smoothstepf(0.15f, 0.85f, col.cloudDensity) * std::sin((depthKm - 5.5f) / 6.7f * kPi) * 0.72f);
+                }
+                if (col.precip > 0.25f && depthKm < 7.0f) {
+                    float st = std::sin(lx * 380.0f + depthKm * 3.5f + u.timeSec * 9.0f) * 0.5f + 0.5f;
+                    c = mix3(c, v3(0.42f, 0.72f, 0.92f), smoothstepf(0.7f, 1.0f, st) * col.precip * 0.45f);
+                }
+            } else if (elev < 0.0f && depthKm <= 0.0f && depthKm > elev) {
+                float wt = clampf(-depthKm / std::max(0.5f, -elev), 0.0f, 1.0f);
+                c = mix3(v3(0.18f, 0.55f, 0.69f), v3(0.04f, 0.14f, 0.26f), std::pow(wt, 0.7f));
+                if (depthKm > -0.8f) c = mix3(c, v3(0.52f, 0.82f, 0.90f), 0.35f);
+            } else if (col.iceThick > 0.1f && depthKm <= iceTop && depthKm > elev) {
+                c = mix3(v3(0.75f, 0.86f, 0.94f), v3(0.94f, 0.97f, 0.99f), smoothstepf(elev, iceTop, depthKm));
+            } else if (col.sedimentDepth > 0.05f && depthKm <= elev && depthKm > sedBottom) {
+                c = mix3(v3(0.62f, 0.52f, 0.35f), v3(0.48f, 0.39f, 0.26f), (std::sin(depthKm * 4.5f + lx * 18.0f) * 0.5f + 0.5f) * 0.4f);
+            } else if (depthKm <= elev && depthKm > moho) {
+                float cT = clampf((elev - depthKm) / std::max(1.0f, elev - moho), 0.0f, 1.0f);
+                c = (col.continentalThick > 4.0f)
+                    ? mix3(v3(0.54f, 0.48f, 0.42f), v3(0.36f, 0.29f, 0.26f), cT)
+                    : mix3(v3(0.18f, 0.22f, 0.27f), v3(0.10f, 0.13f, 0.17f), cT);
+                if (col.stress > 0.35f && std::abs(std::sin(lx * 160.0f + depthKm * 0.6f)) > 0.94f) {
+                    c = mix3(c, v3(0.92f, 0.26f, 0.24f), col.stress * 0.8f);
+                }
+            } else {
+                float mt = clampf((-depthKm - 20.0f) / 100.0f, 0.0f, 1.0f);
+                float cw = std::sin(lx * 24.0f + depthKm * 0.11f - u.timeSec * 0.6f) * 0.5f + 0.5f;
+                c = mix3(v3(0.24f, 0.16f, 0.14f), mix3(v3(0.56f, 0.16f, 0.08f), v3(0.82f, 0.30f, 0.10f), mt * 0.7f + cw * 0.3f), smoothstepf(0.0f, 0.55f, mt));
+                if (col.mantleHeat > 0.35f) c = mix3(c, v3(1.0f, 0.58f, 0.16f), smoothstepf(0.35f, 1.0f, col.mantleHeat) * (0.45f + 0.55f * mt) * 0.8f);
+            }
+            if (col.magmaFlux > 0.25f && depthKm < elev + 0.4f) {
+                float g = smoothstepf(0.25f, 0.95f, col.magmaFlux);
+                c = mix3(c, mix3(v3(0.95f, 0.32f, 0.10f), v3(1.0f, 0.78f, 0.26f), g * 0.8f), g * 0.55f);
+            }
+            if (std::abs(depthKm - moho) < 0.75f) c = mix3(c, v3(0.86f, 0.68f, 0.42f), 0.55f);
+            if (std::abs(depthKm) < 0.45f && elev > 0.0f && fractf(lx * 80.0f) > 0.5f) c = mix3(c, v3(0.30f, 0.77f, 0.88f), 0.35f);
+            float gy = std::abs(std::fmod(-depthKm, 25.0f));
+            if (depthKm < -5.0f && (gy < 0.45f || gy > 24.55f)) c = mix3(c, v3(0.85f, 0.92f, 0.98f), 0.16f);
+            if (px == x0 || px == x1 - 1 || py == y0 || py == y1 - 1) c = v3(0.165f, 0.224f, 0.278f);
+
+            row[px] = blendRGBA(row[px], c.x, c.y, c.z, 0.96f);
+        }
+    }
+}
+
+void CpuBackend::rasterizeHud(int fbW, int fbH) {
+    const int atlasW = int(FontAtlasData::kAtlasW);
+    const int atlasH = int(FontAtlasData::kTexH);
+
+    for (const auto& cmd : hudCmds_) {
+        int x0 = std::max(0, int(cmd.x));
+        int y0 = std::max(0, int(cmd.y));
+        int x1 = std::min(fbW, int(cmd.x + cmd.w));
+        int y1 = std::min(fbH, int(cmd.y + cmd.h));
+        if (x0 >= x1 || y0 >= y1) continue;
+
+        if (!cmd.isText) {
+            for (int y = y0; y < y1; ++y) {
+                uint32_t* row = framebuffer_.data() + size_t(y) * size_t(fbW);
+                for (int x = x0; x < x1; ++x) {
+                    row[x] = blendRGBA(row[x], cmd.col.r, cmd.col.g, cmd.col.b, cmd.col.a);
+                }
+            }
+        } else {
+            float invW = 1.0f / std::max(1.0f, cmd.w);
+            float invH = 1.0f / std::max(1.0f, cmd.h);
+            for (int y = y0; y < y1; ++y) {
+                float tv = mixf(cmd.v0, cmd.v1, (float(y) + 0.5f - cmd.y) * invH);
+                int ay = std::clamp(int(tv * float(atlasH)), 0, atlasH - 1);
+                uint32_t* row = framebuffer_.data() + size_t(y) * size_t(fbW);
+                for (int x = x0; x < x1; ++x) {
+                    float tu = mixf(cmd.u0, cmd.u1, (float(x) + 0.5f - cmd.x) * invW);
+                    int ax = std::clamp(int(tu * float(atlasW)), 0, atlasW - 1);
+                    uint8_t a8 = fontAtlas_.pixels[(size_t(ay) * size_t(atlasW) + size_t(ax)) * 4 + 3];
+                    if (a8 > 0) {
+                        row[x] = blendRGBA(row[x], cmd.col.r, cmd.col.g, cmd.col.b, cmd.col.a * (float(a8) / 255.0f));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void CpuBackend::presentFramebuffer(int fbW, int /*fbH*/) {
+    if (!fbTex_ || !sdlRenderer_) return;
+    SDL_UpdateTexture(fbTex_, nullptr, framebuffer_.data(), fbW * 4);
+    SDL_RenderClear(sdlRenderer_);
+    SDL_RenderTexture(sdlRenderer_, fbTex_, nullptr, nullptr);
+    SDL_RenderPresent(sdlRenderer_);
+}
+
+void CpuBackend::renderFrame(const WorldRenderUniforms& worldU,
+                             bool drawSlice,
+                             const SliceDrawerRect& sliceRect,
+                             const SliceRenderUniforms& sliceU) {
+    int vw = 1, vh = 1;
+    drawableSize(vw, vh);
+    ensureFramebuffer(vw, vh);
+    rasterizeWorld(fbW_, fbH_, worldU);
+    if (drawSlice && sliceRect.w > 10.0f && sliceRect.h > 10.0f) {
+        rasterizeSlice(fbW_, fbH_, sliceRect, sliceU);
+    }
+    rasterizeHud(fbW_, fbH_);
+    presentFramebuffer(fbW_, fbH_);
+}
+
+void CpuBackend::renderHudOnly() {
+    int vw = 1, vh = 1;
+    drawableSize(vw, vh);
+    ensureFramebuffer(vw, vh);
+    std::fill(framebuffer_.begin(), framebuffer_.end(), packRGBA(0.024f, 0.043f, 0.067f, 1.0f));
+    rasterizeHud(fbW_, fbH_);
+    presentFramebuffer(fbW_, fbH_);
+}
+
+} // namespace lithos

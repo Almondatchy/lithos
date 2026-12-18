@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/FontAtlas.hpp"
+#include "core/ISandboxBackend.hpp"
 #include "core/Types.hpp"
 #include "gpu/GpuContext.hpp"
 #include "gpu/Simulation.hpp"
@@ -12,21 +13,10 @@
 
 namespace lithos {
 
-struct HudColor {
-    float r, g, b, a;
-};
-
-struct SliceDrawerRect {
-    float x = 0.0f;
-    float y = 0.0f;
-    float w = 0.0f;
-    float h = 0.0f;
-};
-
-class Renderer {
+class Renderer : public IHudCanvas {
 public:
     Renderer() = default;
-    ~Renderer();
+    ~Renderer() override;
 
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
@@ -34,12 +24,12 @@ public:
     bool init(const GpuContext& gpu);
     void shutdown();
 
-    // Custom immediate-mode GPU HUD batching
-    void beginHudFrame();
-    void pushRect(float x, float y, float w, float h, HudColor col);
-    void pushRectOutline(float x, float y, float w, float h, float thick, HudColor col);
-    void pushText(float x, float y, float scale, HudColor col, std::string_view text);
-    float measureText(float scale, std::string_view text) const;
+    // Custom immediate-mode GPU HUD batching (IHudCanvas)
+    void beginHudFrame() override;
+    void pushRect(float x, float y, float w, float h, HudColor col) override;
+    void pushRectOutline(float x, float y, float w, float h, float thick, HudColor col) override;
+    void pushText(float x, float y, float scale, HudColor col, std::string_view text) override;
+    float measureText(float scale, std::string_view text) const override;
 
     void renderFrame(
         const Simulation& sim,

@@ -1,8 +1,8 @@
-# Lithos — GPU-Accelerated Planetary Tectonics & Climate Sandbox
+# Lithos — Planetary Tectonics & Climate Sandbox
 
-A native Linux **C++20** sandbox built directly on the **SDL3 GPU API (Vulkan + SPIR-V compute shaders)** with zero browser, React, or external UI-framework dependencies.
+A native Linux **C++20** sandbox featuring a **3-tier engine with automatic fallback (`Vulkan` → `OpenGL 4.3 Compute` → multithreaded `CPU`)** built on **SDL3** with zero browser, React, GL-loader, or external UI-framework dependencies.
 
-Tuned out of the box for GPUs like the **NVIDIA RTX 3070 Ti** at a **2048 × 1024** wraparound simulation grid (~2.1M cells, 8 compute passes, smooth temporal frame interpolation, live crust cross-section viewer, and a custom GPU-rendered observatory HUD).
+Tuned out of the box for GPUs like the **NVIDIA RTX 3070 Ti** at a **2048 × 1024** wraparound simulation grid (~2.1M cells, 8 compute passes, smooth temporal frame interpolation, live crust cross-section viewer, and a custom embedded-font observatory HUD). If Vulkan WSI fails, it falls back seamlessly to OpenGL 4.3 Core compute shaders (loaded via `SDL_GL_GetProcAddress`), and if that fails, to a multithreaded CPU backend defaulting to **512 × 256** (without overwriting your saved GPU resolution).
 
 ---
 
@@ -88,9 +88,10 @@ All settings are configured through the built-in **Startup Launcher** and the in
 
 | Setting | Options | Notes |
 | :--- | :--- | :--- |
-| Grid Resolution | `512×256`, `1024×512`, `2048×1024`, `4096×2048` | Live GPU reallocation in-game |
+| Backend | `AUTO`, `VULKAN`, `GL 4.3`, `CPU` | `AUTO` tries Vulkan → OpenGL 4.3 → CPU; restart to switch |
+| Grid Resolution | `512×256`, `1024×512`, `2048×1024`, `4096×2048` | Live reallocation; auto CPU fallback uses `512×256` without overwriting saved GPU resolution |
 | World Seed | Numeric input + `RANDOM` button | Generates a fresh planet on apply |
-| Snapshot File | Quick slots (`world_1..3.bin`) or custom filename | Used by `SAVE`/`LOAD` (`F5`/`F9`) |
+| Snapshot File | Quick slots (`world_1..3.bin`) or custom filename | Used by `SAVE`/`LOAD` (`F5`/`F9`); compatible across all 3 backends |
 | Window Mode | Windowed / Fullscreen | Live toggle |
 | Present Mode | `VSync` / `Mailbox` / `Immediate` | Live swapchain switch (with driver support check) |
 | Vulkan Validation | Off / On | Saved immediately; restart to apply |

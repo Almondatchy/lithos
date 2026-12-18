@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/Config.hpp"
+#include "core/ISandboxBackend.hpp"
 #include "core/Types.hpp"
-#include "gpu/Renderer.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -33,6 +33,11 @@ struct ConfigUiState {
     bool defaultsRequested = false;
 
     std::string gpuDriverName = "vulkan";
+    std::string activeBackendLabel = "VULKAN";
+    BackendPref startupBackendPref = BackendPref::Auto;
+    BackendKind activeBackendKind = BackendKind::Vulkan;
+    bool isFallbackBackend = false;
+    std::string fallbackReason;
     std::string configPathHint = "~/.config/lithos/lithos.cfg";
     bool validationActiveNow = false;
 
@@ -107,18 +112,18 @@ struct HudState {
 class Hud {
 public:
     SliceDrawerRect computeSliceRect(float viewW, float viewH, const LayerToggles& toggles) const;
-    void buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel);
-    void buildLauncher(Renderer& r, float viewW, float viewH, HudState& st);
+    void buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel);
+    void buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st);
 
 private:
     bool hit(float mx, float my, float x, float y, float w, float h) const;
-    bool button(Renderer& r, HudState& st, float x, float y, float w, float h,
+    bool button(IHudCanvas& r, HudState& st, float x, float y, float w, float h,
                 const char* label, bool active, bool accentCyan = false, float textScale = 1.25f);
-    void slider(Renderer& r, HudState& st, int id, float x, float y, float w,
+    void slider(IHudCanvas& r, HudState& st, int id, float x, float y, float w,
                 const char* label, float& value, float minV, float maxV, const char* fmtStr);
-    void textField(Renderer& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
+    void textField(IHudCanvas& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
                    std::string& value, const char* placeholder);
-    void drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bool isLauncher);
+    void drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, bool isLauncher);
 };
 
 } // namespace lithos

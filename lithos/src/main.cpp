@@ -1,10 +1,9 @@
+#include "core/BackendFactory.hpp"
 #include "core/Camera.hpp"
 #include "core/Config.hpp"
+#include "core/ISandboxBackend.hpp"
 #include "core/Snapshot.hpp"
 #include "core/Types.hpp"
-#include "gpu/GpuContext.hpp"
-#include "gpu/Renderer.hpp"
-#include "gpu/Simulation.hpp"
 #include "ui/Hud.hpp"
 
 #include <SDL3/SDL.h>
@@ -13,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <random>
 #include <string>
 
@@ -83,32 +83,44 @@ void handleConfigBackspace(ConfigUiState& cfg) {
 } // namespace
 
 int main(int /*argc*/, char** /*argv*/) {
-    // Load persisted user preferences from XDG config file (no CLI flags needed)
+    // Load persisted user preferences from XDG config file (zero CLI flags)
     AppSettings settings{};
     loadAppSettings(settings);
 
-    GpuContext gpu;
-    if (!gpu.init("Lithos — Planetary Tectonics & Climate Sandbox",
-                  settings.windowWidth,
-                  settings.windowHeight,
-                  settings.fullscreen,
-                  settings.presentMode,
-                  settings.enableValidation)) {
+    // 3-tier backend factory: Auto tries Vulkan -> OpenGL 4.3 Compute -> Multithreaded CPU
+    std::unique_ptr<ISandboxBackend> backend =
+        createAndInitBackend("Lithos — Planetary Tectonics & Climate Sandbox", settings);
+    if (!backend) {
         return 1;
     }
 
-    Renderer renderer;
-    if (!renderer.init(gpu)) {
-        std::fprintf(stderr, "[Lithos] Failed to initialize GPU renderer pipelines.\n");
-        return 1;
+    // Track whether the active CPU session is using a non-destructive 512x256 fallback grid
+    // so we NEVER overwrite the user's saved 2048x1024 GPU resolution in lithos.cfg!
+    uint32_t sessionGridW = settings.gridWidth;
+    uint32_t sessionGridH = settings.gridHeight;
+    bool usingCpuFallbackGrid = false;
+    if (backend->kind() == BackendKind::CPU && backend->isFallback() &&
+        (settings.gridWidth > 512u || settings.gridHeight > 256u)) {
+        sessionGridW = backend->defaultGridWidth();
+        sessionGridH = backend->defaultGridHeight();
+        usingCpuFallbackGrid = true;
     }
 
     Hud hud;
     HudState hudState{};
-    hudState.config.gpuDriverName = gpu.driverName();
+    hudState.config.gpuDriverName = backend->driverName();
+    hudState.config.activeBackendLabel = std::string(backendKindShortName(backend->kind()));
+    hudState.config.activeBackendKind = backend->kind();
+    hudState.config.startupBackendPref = settings.backend;
+    hudState.config.isFallbackBackend = backend->isFallback();
+    hudState.config.fallbackReason = backend->fallbackReason();
     hudState.config.configPathHint = resolveConfigPath();
-    hudState.config.validationActiveNow = gpu.validationActive();
+    hudState.config.validationActiveNow = backend->validationActive();
     hudState.config.syncFromSettings(settings);
+    if (usingCpuFallbackGrid) {
+        hudState.config.draft.gridWidth = sessionGridW;
+        hudState.config.draft.gridHeight = sessionGridH;
+    }
 
     std::random_device rd;
     std::mt19937 seedRng(rd() ^ settings.seed);
@@ -118,10 +130,10 @@ int main(int /*argc*/, char** /*argv*/) {
 
     auto syncTextInput = [&](bool needText) {
         if (needText && !textInputActive) {
-            SDL_StartTextInput(gpu.window());
+            SDL_StartTextInput(backend->window());
             textInputActive = true;
         } else if (!needText && textInputActive) {
-            SDL_StopTextInput(gpu.window());
+            SDL_StopTextInput(backend->window());
             textInputActive = false;
         }
     };
@@ -136,11 +148,11 @@ int main(int /*argc*/, char** /*argv*/) {
         bool launched = false;
         while (running && !launched) {
             int viewWi = 1, viewHi = 1;
-            gpu.drawableSize(viewWi, viewHi);
+            backend->drawableSize(viewWi, viewHi);
             float viewW = float(viewWi);
             float viewH = float(viewHi);
             int winW = 1, winH = 1;
-            SDL_GetWindowSize(gpu.window(), &winW, &winH);
+            SDL_GetWindowSize(backend->window(), &winW, &winH);
             float dpiScaleX = (winW > 0) ? (viewW / float(winW)) : 1.0f;
             float dpiScaleY = (winH > 0) ? (viewH / float(winH)) : 1.0f;
 
@@ -184,7 +196,7 @@ int main(int /*argc*/, char** /*argv*/) {
                 }
             }
 
-            hud.buildLauncher(renderer, viewW, viewH, hudState);
+            hud.buildLauncher(backend->hudCanvas(), viewW, viewH, hudState);
             syncTextInput(hudState.config.focusedField != TextFieldId::None);
 
             if (hudState.config.randomizeSeedRequested) {
@@ -203,32 +215,43 @@ int main(int /*argc*/, char** /*argv*/) {
             if (hudState.config.launchRequested) {
                 hudState.config.launchRequested = false;
                 hudState.config.commitTextFields();
+                uint32_t prevSavedW = settings.gridWidth;
+                uint32_t prevSavedH = settings.gridHeight;
                 settings = hudState.config.draft;
-                settings.presentMode = gpu.setPresentMode(settings.presentMode);
-                gpu.setFullscreen(settings.fullscreen);
+                sessionGridW = settings.gridWidth;
+                sessionGridH = settings.gridHeight;
+
+                // Preserve saved GPU grid if user didn't explicitly change grid during CPU auto-fallback
+                if (usingCpuFallbackGrid &&
+                    settings.gridWidth == backend->defaultGridWidth() &&
+                    settings.gridHeight == backend->defaultGridHeight()) {
+                    settings.gridWidth = prevSavedW;
+                    settings.gridHeight = prevSavedH;
+                }
+
+                settings.presentMode = backend->setPresentMode(settings.presentMode);
+                backend->setFullscreen(settings.fullscreen);
                 saveAppSettings(settings);
                 launched = true;
             }
 
-            renderer.renderHudOnly();
+            backend->renderHudOnly();
         }
         syncTextInput(false);
     }
 
     if (!running) {
-        renderer.shutdown();
-        gpu.shutdown();
+        backend->shutdown();
         return 0;
     }
 
     // ----------------------------------------------------------------------
-    // Phase 2: Initialize GPU Simulation Grid & Enter Live Sandbox
+    // Phase 2: Initialize Simulation Grid & Enter Live Sandbox
     // ----------------------------------------------------------------------
-    Simulation sim;
-    if (!sim.init(gpu, settings.gridWidth, settings.gridHeight, settings.seed)) {
-        std::fprintf(stderr, "[Lithos] Failed to initialize GPU compute simulation.\n");
-        renderer.shutdown();
-        gpu.shutdown();
+    if (!backend->initSim(sessionGridW, sessionGridH, settings.seed)) {
+        std::fprintf(stderr, "[Lithos] Failed to initialize %s simulation backend.\n",
+                     backendKindShortName(backend->kind()).data());
+        backend->shutdown();
         return 1;
     }
 
@@ -237,22 +260,28 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.config.focusedField = TextFieldId::None;
     hudState.config.syncFromSettings(settings);
     hudState.seed = settings.seed;
-    hudState.gridW = settings.gridWidth;
-    hudState.gridH = settings.gridHeight;
-    hudState.showToast("Lithos Ready  |  " + std::to_string(settings.gridWidth) + "x" +
-                       std::to_string(settings.gridHeight) + " GPU Grid  |  F10 Config", 3.5f);
+    hudState.gridW = sessionGridW;
+    hudState.gridH = sessionGridH;
+
+    if (backend->isFallback()) {
+        hudState.showToast(backend->fallbackReason() + "  |  " +
+                           std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH) +
+                           "  |  F10 Config", 5.0f);
+    } else {
+        hudState.showToast(std::string(backendKindShortName(backend->kind())) + " Ready  |  " +
+                           std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH) +
+                           " Grid  |  F10 Config", 3.5f);
+    }
 
     Camera cam{};
     SliceState slice{};
 
-    // Smoothly cross-faded diagnostic lens weights
     float lensWeights[kLensCount]{ 1, 0, 0, 0, 0, 0, 0, 0 };
 
-    // Dual-timescale accumulators + interpolation alphas
     double geoAccum = 0.0;
     double weatherAccum = 0.0;
-    const double geoStepInterval = 1.0 / 12.0;      // 12 Hz tectonic compute ticks
-    const double weatherStepInterval = 1.0 / 30.0;  // 30 Hz atmospheric compute ticks
+    const double geoStepInterval = 1.0 / 12.0;
+    const double weatherStepInterval = 1.0 / 30.0;
 
     float simTimeSec = 0.0f;
     float timeMa = 0.0f;
@@ -276,6 +305,8 @@ int main(int /*argc*/, char** /*argv*/) {
             hudState.config.isLauncher = false;
             hudState.config.focusedField = TextFieldId::None;
             hudState.config.syncFromSettings(settings);
+            hudState.config.draft.gridWidth = sessionGridW;
+            hudState.config.draft.gridHeight = sessionGridH;
             panning = false;
             leftDown = false;
         } else {
@@ -298,12 +329,12 @@ int main(int /*argc*/, char** /*argv*/) {
         }
 
         int viewWi = 1, viewHi = 1;
-        gpu.drawableSize(viewWi, viewHi);
+        backend->drawableSize(viewWi, viewHi);
         float viewW = float(viewWi);
         float viewH = float(viewHi);
 
         int winW = 1, winH = 1;
-        SDL_GetWindowSize(gpu.window(), &winW, &winH);
+        SDL_GetWindowSize(backend->window(), &winW, &winH);
         float dpiScaleX = (winW > 0) ? (viewW / float(winW)) : 1.0f;
         float dpiScaleY = (winH > 0) ? (viewH / float(winH)) : 1.0f;
 
@@ -408,7 +439,6 @@ int main(int /*argc*/, char** /*argv*/) {
             }
         }
 
-        // Smooth keyboard panning (disabled while F10 settings modal is open)
         const bool* keys = SDL_GetKeyboardState(nullptr);
         bool shiftHeld = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
         if (!hudState.config.open) {
@@ -419,7 +449,6 @@ int main(int /*argc*/, char** /*argv*/) {
             if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  cam.pan(0.0f, panSpeed);
         }
 
-        // Map cursor position -> world UV
         float mouseU = 0.5f, mouseV = 0.5f;
         cam.screenToUV(hudState.mouseX, hudState.mouseY, viewW, viewH, mouseU, mouseV);
         bool pointerOnMap = !hudState.config.open && !hudState.wantCaptureMouse && mouseV >= 0.0f && mouseV <= 1.0f;
@@ -433,8 +462,8 @@ int main(int /*argc*/, char** /*argv*/) {
         hudState.sliceLengthKm = computeSliceLengthKm(slice);
 
         bool wasMousePressed = hudState.mousePressed;
-        sim.pollCursorTelemetry();
-        hud.buildAndHandle(renderer, viewW, viewH, hudState, sim.telemetry());
+        backend->pollCursorTelemetry();
+        hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState, backend->telemetry());
         syncTextInput(hudState.config.open && hudState.config.focusedField != TextFieldId::None);
 
         // Handle Config Modal Actions
@@ -463,40 +492,58 @@ int main(int /*argc*/, char** /*argv*/) {
             hudState.config.commitTextFields();
 
             AppSettings prev = settings;
+            uint32_t prevSessionW = sessionGridW;
+            uint32_t prevSessionH = sessionGridH;
             settings = hudState.config.draft;
-            settings.presentMode = gpu.setPresentMode(settings.presentMode);
+            sessionGridW = settings.gridWidth;
+            sessionGridH = settings.gridHeight;
+
+            // Preserve saved GPU grid if user didn't explicitly pick a new resolution while on CPU fallback
+            if (usingCpuFallbackGrid &&
+                sessionGridW == prevSessionW &&
+                sessionGridH == prevSessionH) {
+                settings.gridWidth = prev.gridWidth;
+                settings.gridHeight = prev.gridHeight;
+            } else {
+                usingCpuFallbackGrid = false;
+            }
+
+            settings.presentMode = backend->setPresentMode(settings.presentMode);
             if (settings.fullscreen != prev.fullscreen) {
-                gpu.setFullscreen(settings.fullscreen);
+                backend->setFullscreen(settings.fullscreen);
             }
             if (!settings.fullscreen) {
                 int cw = 0, ch = 0;
-                SDL_GetWindowSize(gpu.window(), &cw, &ch);
+                SDL_GetWindowSize(backend->window(), &cw, &ch);
                 if (cw >= 800 && ch >= 500) {
                     settings.windowWidth = cw;
                     settings.windowHeight = ch;
                 }
             }
 
-            bool gridChanged = (settings.gridWidth != prev.gridWidth || settings.gridHeight != prev.gridHeight);
+            bool gridChanged = (sessionGridW != prevSessionW || sessionGridH != prevSessionH);
             bool seedChanged = (settings.seed != prev.seed);
 
             if (gridChanged) {
-                if (sim.resize(settings.gridWidth, settings.gridHeight, settings.seed, hudState.climate)) {
+                if (backend->resize(sessionGridW, sessionGridH, settings.seed, hudState.climate)) {
                     timeMa = 0.0f;
-                    hudState.gridW = settings.gridWidth;
-                    hudState.gridH = settings.gridHeight;
+                    hudState.gridW = sessionGridW;
+                    hudState.gridH = sessionGridH;
                     hudState.seed = settings.seed;
-                    hudState.showToast("Resized GPU Grid to " + std::to_string(settings.gridWidth) + "x" +
-                                       std::to_string(settings.gridHeight));
+                    hudState.showToast("Resized Grid to " + std::to_string(sessionGridW) + "x" +
+                                       std::to_string(sessionGridH));
                 } else {
                     hudState.showToast("Grid Resize Failed");
                 }
             } else if (seedChanged) {
                 timeMa = 0.0f;
                 hudState.seed = settings.seed;
-                sim.regenerate(settings.seed, hudState.climate);
+                backend->regenerate(settings.seed, hudState.climate);
                 hudState.showToast("Regenerated Seed #" + std::to_string(settings.seed));
-            } else if (settings.enableValidation != gpu.validationActive()) {
+            } else if (settings.backend != hudState.config.startupBackendPref) {
+                hudState.showToast("Saved — Restart to Switch Backend", 3.4f);
+            } else if (settings.enableValidation != backend->validationActive() &&
+                       backend->kind() == BackendKind::Vulkan) {
                 hudState.showToast("Saved — Restart to Apply Vulkan Validation", 3.4f);
             } else {
                 hudState.showToast("Settings Saved to lithos.cfg");
@@ -515,13 +562,13 @@ int main(int /*argc*/, char** /*argv*/) {
             settings.seed = hudState.seed;
             saveAppSettings(settings);
             timeMa = 0.0f;
-            sim.regenerate(hudState.seed, hudState.climate);
+            backend->regenerate(hudState.seed, hudState.climate);
             hudState.showToast("Generated Planet Seed #" + std::to_string(hudState.seed));
         }
         if (hudState.saveRequested) {
             hudState.saveRequested = false;
             WorldSnapshot snap;
-            if (sim.exportSnapshot(snap, hudState.seed, timeMa, seasonPhase, hudState.climate, slice) &&
+            if (backend->exportSnapshot(snap, hudState.seed, timeMa, seasonPhase, hudState.climate, slice) &&
                 saveWorldSnapshot(settings.snapshotPath, snap)) {
                 hudState.showToast("Saved: " + settings.snapshotPath);
             } else {
@@ -533,16 +580,16 @@ int main(int /*argc*/, char** /*argv*/) {
             WorldSnapshot snap;
             if (loadWorldSnapshot(settings.snapshotPath, snap)) {
                 bool ok = true;
-                if (snap.gridW != sim.gridW() || snap.gridH != sim.gridH()) {
-                    ok = sim.resize(snap.gridW, snap.gridH, snap.seed, snap.climate);
+                if (snap.gridW != backend->gridW() || snap.gridH != backend->gridH()) {
+                    ok = backend->resize(snap.gridW, snap.gridH, snap.seed, snap.climate);
                     if (ok) {
-                        settings.gridWidth = snap.gridW;
-                        settings.gridHeight = snap.gridH;
+                        sessionGridW = snap.gridW;
+                        sessionGridH = snap.gridH;
                         hudState.gridW = snap.gridW;
                         hudState.gridH = snap.gridH;
                     }
                 }
-                if (ok && sim.importSnapshot(snap, hudState.climate)) {
+                if (ok && backend->importSnapshot(snap, hudState.climate)) {
                     hudState.seed = snap.seed;
                     settings.seed = snap.seed;
                     timeMa = snap.timeMa;
@@ -587,9 +634,9 @@ int main(int /*argc*/, char** /*argv*/) {
         // Prepare Simulation Uniforms
         // ------------------------------------------------------------------
         SimUniforms simU{};
-        simU.gridW = sim.gridW();
-        simU.gridH = sim.gridH();
-        simU.numPlates = sim.numPlates();
+        simU.gridW = backend->gridW();
+        simU.gridH = backend->gridH();
+        simU.numPlates = backend->numPlates();
         simU.seed = hudState.seed;
         simU.timeMa = timeMa;
         simU.seasonPhase = seasonPhase;
@@ -620,7 +667,7 @@ int main(int /*argc*/, char** /*argv*/) {
                          (hudState.activeBrush != BrushTool::Inspect);
         if (sculpting) {
             simU.brushActive = 1u;
-            sim.applyBrushPass(simU);
+            backend->applyBrushPass(simU);
             sliceChanged = true;
         }
 
@@ -640,7 +687,7 @@ int main(int /*argc*/, char** /*argv*/) {
             if (weatherAccum >= weatherStepInterval || hudState.stepOnceRequested) {
                 simU.dtGeo = 0.0f;
                 simU.dtWeather = float(std::min(weatherStepInterval * 1.5, weatherAccum)) * weatherRate;
-                sim.stepWeatherPass(simU);
+                backend->stepWeatherPass(simU);
                 weatherAccum = std::fmod(weatherAccum, weatherStepInterval);
                 didAnyStep = true;
             }
@@ -649,7 +696,7 @@ int main(int /*argc*/, char** /*argv*/) {
                 if (dtGeoStep > 1e-6f) {
                     simU.dtGeo = dtGeoStep;
                     simU.dtWeather = 0.0f;
-                    sim.stepGeoPass(simU);
+                    backend->stepGeoPass(simU);
                     timeMa += dtGeoStep * 0.25f;
                     didAnyStep = true;
                 }
@@ -659,18 +706,16 @@ int main(int /*argc*/, char** /*argv*/) {
         }
 
         if (didAnyStep || sculpting || (frameIndex % 15 == 0)) {
-            sim.refreshVisualCache(simU);
+            backend->refreshVisualCache(simU);
         }
         if (slice.active && (didAnyStep || sculpting || sliceChanged || frameIndex % 6 == 0)) {
-            sim.updateSliceSample(simU);
+            backend->updateSliceSample(simU);
         }
 
-        // Non-blocking cursor telemetry readback every 4 frames
         if (pointerOnMap && (frameIndex % 4 == 0)) {
-            sim.requestCursorTelemetry(mouseU, mouseV, hudState.climate.seaLevelOffset);
+            backend->requestCursorTelemetry(mouseU, mouseV, hudState.climate.seaLevelOffset);
         }
 
-        // Smooth lens cross-fading (~200 ms)
         float blendRate = std::min(1.0f, frameDt * 12.0f);
         for (uint32_t i = 0; i < kLensCount; ++i) {
             float target = (uint32_t(hudState.activeLens) == i) ? 1.0f : 0.0f;
@@ -692,8 +737,8 @@ int main(int /*argc*/, char** /*argv*/) {
         worldU.sunDirX = 0.62f;
         worldU.sunDirY = -0.45f;
         worldU.sunDirZ = 0.64f;
-        worldU.gridW = float(sim.gridW());
-        worldU.gridH = float(sim.gridH());
+        worldU.gridW = float(backend->gridW());
+        worldU.gridH = float(backend->gridH());
         worldU.showClouds = hudState.toggles.clouds ? 1.0f : 0.0f;
         worldU.showWindArrows = hudState.toggles.windArrows ? 1.0f : 0.0f;
         worldU.showBoundaries = hudState.toggles.plateBoundaries ? 1.0f : 0.0f;
@@ -725,7 +770,7 @@ int main(int /*argc*/, char** /*argv*/) {
         sliceU.viewportH = viewH;
         sliceU.numSamples = float(kSliceSamples);
 
-        renderer.renderFrame(sim, worldU, slice.active, sliceRect, sliceU);
+        backend->renderFrame(worldU, slice.active, sliceRect, sliceU);
 
         prevMouseU = mouseU;
         prevMouseV = mouseV;
@@ -733,8 +778,6 @@ int main(int /*argc*/, char** /*argv*/) {
     }
 
     syncTextInput(false);
-    renderer.shutdown();
-    sim.shutdown();
-    gpu.shutdown();
+    backend->shutdown();
     return 0;
 }

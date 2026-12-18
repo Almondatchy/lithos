@@ -8,6 +8,35 @@
 
 namespace lithos {
 
+enum class BackendPref : uint32_t {
+    Auto = 0,
+    Vulkan = 1,
+    OpenGL = 2,
+    CPU = 3
+};
+
+inline constexpr uint32_t kBackendPrefCount = 4;
+
+inline constexpr std::string_view backendPrefName(BackendPref b) {
+    switch (b) {
+        case BackendPref::Auto:   return "AUTO";
+        case BackendPref::Vulkan: return "VULKAN";
+        case BackendPref::OpenGL: return "GL 4.3";
+        case BackendPref::CPU:    return "CPU";
+    }
+    return "AUTO";
+}
+
+inline constexpr std::string_view backendPrefKey(BackendPref b) {
+    switch (b) {
+        case BackendPref::Auto:   return "auto";
+        case BackendPref::Vulkan: return "vulkan";
+        case BackendPref::OpenGL: return "gl";
+        case BackendPref::CPU:    return "cpu";
+    }
+    return "auto";
+}
+
 enum class PresentModePref : uint32_t {
     VSync = 0,
     Mailbox = 1,
@@ -40,6 +69,7 @@ inline constexpr std::array<GridPreset, 4> kGridPresets{{
 }};
 
 struct AppSettings {
+    BackendPref backend = BackendPref::Auto;
     uint32_t gridWidth = kDefaultGridWidth;
     uint32_t gridHeight = kDefaultGridHeight;
     uint32_t seed = 1337;

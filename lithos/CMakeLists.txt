@@ -122,9 +122,14 @@ add_executable(lithos
     src/main.cpp
     src/core/Config.cpp
     src/core/Snapshot.cpp
+    src/core/BackendFactory.cpp
     src/gpu/GpuContext.cpp
     src/gpu/Simulation.cpp
     src/gpu/Renderer.cpp
+    src/gpu/VulkanBackend.cpp
+    src/gpu/GlLoader.cpp
+    src/gpu/GlBackend.cpp
+    src/cpu/CpuBackend.cpp
     src/ui/Hud.cpp
 )
 

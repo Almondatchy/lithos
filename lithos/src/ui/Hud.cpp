@@ -1,5 +1,7 @@
 #include "ui/Hud.hpp"
 
+#include "core/FontAtlas.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -49,7 +51,7 @@ SliceDrawerRect Hud::computeSliceRect(float viewW, float viewH, const LayerToggl
     return { leftMargin, viewH - h - 12.0f, w, h };
 }
 
-bool Hud::button(Renderer& r, HudState& st, float x, float y, float w, float h,
+bool Hud::button(IHudCanvas& r, HudState& st, float x, float y, float w, float h,
                  const char* label, bool active, bool accentCyan, float textScale) {
     bool hovered = hit(st.mouseX, st.mouseY, x, y, w, h);
     if (hovered) st.wantCaptureMouse = true;
@@ -68,7 +70,7 @@ bool Hud::button(Renderer& r, HudState& st, float x, float y, float w, float h,
     return hovered && st.mousePressed;
 }
 
-void Hud::slider(Renderer& r, HudState& st, int id, float x, float y, float w,
+void Hud::slider(IHudCanvas& r, HudState& st, int id, float x, float y, float w,
                  const char* label, float& value, float minV, float maxV, const char* fmtStr) {
     float trackY = y + 16.0f;
     float trackH = 8.0f;
@@ -104,7 +106,7 @@ void Hud::slider(Renderer& r, HudState& st, int id, float x, float y, float w,
     r.pushRect(kx, trackY - 2.0f, 6.0f, trackH + 4.0f, kText);
 }
 
-void Hud::textField(Renderer& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
+void Hud::textField(IHudCanvas& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
                     std::string& value, const char* placeholder) {
     bool hovered = hit(st.mouseX, st.mouseY, x, y, w, h);
     if (hovered) st.wantCaptureMouse = true;
@@ -139,9 +141,9 @@ void Hud::textField(Renderer& r, HudState& st, TextFieldId fieldId, float x, flo
     }
 }
 
-void Hud::drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bool isLauncher) {
-    const float cardW = std::min(740.0f, viewW - 48.0f);
-    const float cardH = std::min(436.0f, viewH - 48.0f);
+void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, bool isLauncher) {
+    const float cardW = std::min(760.0f, viewW - 48.0f);
+    const float cardH = std::min(514.0f, viewH - 48.0f);
     const float cx = (viewW - cardW) * 0.5f;
     const float cy = (viewH - cardH) * 0.5f;
 
@@ -158,14 +160,17 @@ void Hud::drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bo
     r.pushRect(cx + 18.0f, cy + 16.0f, 6.0f, 24.0f, kAmber);
     r.pushText(cx + 32.0f, cy + 14.0f, 2.0f, kText,
                isLauncher ? "LITHOS" : "CONFIGURATION");
-    r.pushText(cx + 32.0f, cy + 35.0f, 1.05f, kTextMuted,
-               isLauncher ? "PLANETARY TECTONICS & CLIMATE SANDBOX  |  SDL3 GPU / VULKAN"
-                          : "CHANGES APPLY LIVE & SAVE AUTOMATICALLY TO LITHOS.CFG");
+    r.pushText(cx + 32.0f, cy + 35.0f, 1.05f, st.config.isFallbackBackend ? kAmber : kTextMuted,
+               st.config.isFallbackBackend ? st.config.fallbackReason.c_str()
+               : (isLauncher ? "PLANETARY TECTONICS & CLIMATE SANDBOX  |  3-TIER ENGINE"
+                             : "CHANGES APPLY LIVE & SAVE AUTOMATICALLY TO LITHOS.CFG"));
 
     char gpuTag[96];
-    std::snprintf(gpuTag, sizeof(gpuTag), "GPU: %s", st.config.gpuDriverName.c_str());
-    float gw = r.measureText(1.05f, gpuTag);
-    r.pushText(cx + cardW - gw - 20.0f, cy + 23.0f, 1.05f, kCyan, gpuTag);
+    std::snprintf(gpuTag, sizeof(gpuTag), "%s  |  %s",
+                  st.config.activeBackendLabel.c_str(), st.config.gpuDriverName.c_str());
+    float gw = r.measureText(0.95f, gpuTag);
+    r.pushText(cx + cardW - gw - 18.0f, cy + 23.0f, 0.95f,
+               st.config.isFallbackBackend ? kAmber : kCyan, gpuTag);
 
     // Two-column layout
     float padX = 24.0f;
@@ -229,12 +234,36 @@ void Hud::drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bo
     y += 30.0f;
     textField(r, st, TextFieldId::SnapshotPath, lx, y, colW, 28.0f, st.config.snapshotText, "lithos_world.bin");
     y += 40.0f;
-    r.pushText(lx, y, 1.0f, kTextMuted, "DEFAULT PROFILE: 2048x1024 (RTX 3070 TI)");
+    r.pushText(lx, y, 1.0f, kTextMuted,
+               (st.config.activeBackendKind == BackendKind::CPU)
+                   ? "CPU FALLBACK DEFAULT: 512x256 (GPU SAVED)"
+                   : "DEFAULT GPU PROFILE: 2048x1024");
 
-    // ---------------- RIGHT COLUMN: DISPLAY & GPU ----------------
+    // ---------------- RIGHT COLUMN: BACKEND & DISPLAY ----------------
     y = y0;
-    r.pushText(rx, y, 1.2f, kCyan, "DISPLAY & GPU");
+    r.pushText(rx, y, 1.2f, kCyan, "BACKEND & DISPLAY");
     y += 22.0f;
+
+    // 4-option Compute / Render Backend selector
+    r.pushText(rx, y, 1.05f, kTextMuted, "COMPUTE BACKEND (AUTO: VK -> GL -> CPU)");
+    y += 16.0f;
+    float bkW = (colW - 18.0f) / 4.0f;
+    for (uint32_t i = 0; i < kBackendPrefCount; ++i) {
+        BackendPref bp = BackendPref(i);
+        if (button(r, st, rx + float(i) * (bkW + 6.0f), y, bkW, 26.0f,
+                   backendPrefName(bp).data(), st.config.draft.backend == bp, true, 0.98f)) {
+            st.config.draft.backend = bp;
+        }
+    }
+    y += 30.0f;
+    if (st.config.draft.backend != st.config.startupBackendPref) {
+        r.pushText(rx, y, 0.95f, kAmber, "RESTART TO SWITCH BACKEND");
+    } else {
+        char bkMsg[64];
+        std::snprintf(bkMsg, sizeof(bkMsg), "ACTIVE: %s", st.config.activeBackendLabel.c_str());
+        r.pushText(rx, y, 0.95f, kTextMuted, bkMsg);
+    }
+    y += 18.0f;
 
     // Window Mode
     r.pushText(rx, y, 1.05f, kTextMuted, "WINDOW MODE");
@@ -320,7 +349,7 @@ void Hud::drawConfigCard(Renderer& r, float viewW, float viewH, HudState& st, bo
     }
 }
 
-void Hud::buildLauncher(Renderer& r, float viewW, float viewH, HudState& st) {
+void Hud::buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st) {
     st.wantCaptureMouse = true;
     r.beginHudFrame();
 
@@ -335,7 +364,7 @@ void Hud::buildLauncher(Renderer& r, float viewW, float viewH, HudState& st) {
     st.mouseReleased = false;
 }
 
-void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel) {
+void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel) {
     st.wantCaptureMouse = false;
     r.beginHudFrame();
 
@@ -394,7 +423,7 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
         ViewLens l = ViewLens(i);
         const char* nm = lensName(l).data();
         float bw = 52.0f;
-        if (cx + bw > viewW - 356.0f) break; // keep clear room for right action buttons
+        if (cx + bw > viewW - 392.0f) break; // keep clear room for right action buttons + backend badge
         if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 1.0f)) {
             st.activeLens = l;
         }
@@ -403,8 +432,11 @@ void Hud::buildAndHandle(Renderer& r, float viewW, float viewH, HudState& st, co
 
     // Right Action Buttons
     float rx = viewW - 10.0f;
-    rx -= 58.0f;
-    if (button(r, st, rx, 8.0f, 58.0f, 28.0f, "CONFIG", modalOpen, false, 1.05f)) {
+    char cfgLabel[32];
+    std::snprintf(cfgLabel, sizeof(cfgLabel), "CFG [%s]", st.config.activeBackendLabel.c_str());
+    float cfgW = std::max(72.0f, r.measureText(0.95f, cfgLabel) + 14.0f);
+    rx -= cfgW;
+    if (button(r, st, rx, 8.0f, cfgW, 28.0f, cfgLabel, modalOpen, false, 0.95f)) {
         st.openConfigRequested = true;
     }
     rx -= 50.0f;

@@ -115,7 +115,7 @@ void main() {
     uint tool        = packedTool & 0xFFu;
     uint paintId     = min((packedTool >> 8u) & 0xFFu, 25u);
 
-    if (brushActive != 0u && tool != 0u && tool < 16u) {
+    if (brushActive != 0u && tool != 0u && (tool < 16u || tool >= 18u)) {
         vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
         vec2 bp = u.brush0.xy;
         float dist = sphereWrapDist(uv, bp);
@@ -258,6 +258,21 @@ void main() {
                 flora.x = mix(flora.x, p1.x, pStr * 0.78);
                 flora.y = mix(flora.y, clamp(p0.z * 0.85 + 0.15, 0.0, 1.0), pStr * 0.75);
                 flora.z *= (1.0 - pStr * 0.5);
+            } else if (tool == 19u) {
+                // Sunken Continental Crust (submerged granite plateau / Shift restores oceanic basalt)
+                if (signDir > 0.0) {
+                    float targetElev = u.climate0.w - (0.45 + 0.75 * (1.0 - falloff));
+                    crust.x = mix(crust.x, 14.5 + 3.5 * falloff, str * 0.62);
+                    crust.y = mix(crust.y, 1.8, str * 0.60);
+                    crust.z = clamp(mix(crust.z, 0.55, str * 0.45), 0.0, 6.0);
+                    crust.w = mix(crust.w, targetElev, str * 0.60);
+                    tect.z = clamp(tect.z - str * 0.12, -1.0, 1.0);
+                    flora.x *= (1.0 - str * 0.75);
+                } else {
+                    crust.x = max(0.0, crust.x - str * 4.5);
+                    crust.y = mix(crust.y, 6.8, str * 0.55);
+                    crust.w = mix(crust.w, u.climate0.w - 3.8, str * 0.55);
+                }
             }
         }
     }

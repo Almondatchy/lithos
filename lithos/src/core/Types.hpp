@@ -122,7 +122,7 @@ inline constexpr std::string_view lensName(ViewLens lens) {
 }
 
 // ------------------------------------------------------------------------------
-// God-mode brush, shaping, province & disaster trigger tools (0..18)
+// God-mode brush, shaping, province & disaster trigger tools (0..19)
 // ------------------------------------------------------------------------------
 enum class BrushTool : uint32_t {
     Inspect = 0,        // Read / pan / orbit (or drag slice endpoints)
@@ -143,10 +143,11 @@ enum class BrushTool : uint32_t {
     BiomePainter = 15,  // Paint any of the 26 Earth biomes with climate support
     VolcanicArc = 16,   // Establish sustained volcanic arc region / caldera belt
     RiftZone = 17,      // Split continent via active rift valley -> proto-ocean birth
-    IgneousProvince = 18// Emplace Large Igneous Province (flood basalt trap plateau)
+    IgneousProvince = 18,// Emplace Large Igneous Province (flood basalt trap plateau)
+    SunkenCrust = 19    // Sculpt submerged granite shelves & sunken continental plateaus
 };
 
-inline constexpr uint32_t kBrushCount = 19;
+inline constexpr uint32_t kBrushCount = 20;
 
 inline constexpr uint32_t packBrushTool(BrushTool tool, uint32_t paintBiomeId) {
     return (uint32_t(tool) & 0xFFu) | ((paintBiomeId & 0xFFu) << 8u);
@@ -182,6 +183,7 @@ inline constexpr std::string_view brushName(BrushTool tool) {
         case BrushTool::VolcanicArc:     return "VOLC ARC";
         case BrushTool::RiftZone:        return "RIFT ZONE";
         case BrushTool::IgneousProvince: return "IGNEOUS LIP";
+        case BrushTool::SunkenCrust:     return "SUNKEN CRUST";
     }
     return "INSPECT";
 }

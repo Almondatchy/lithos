@@ -177,7 +177,7 @@ const CONTROLS = [
   { input: 'WASD / Arrows / Right-Drag', action: 'Pan flat map or gimbal-free orbit 3D globe over poles' },
   { input: 'Left-Drag (Globe + Inspect)', action: 'Orbit 3D planet smoothly with 1-finger or left-mouse drag' },
   { input: 'Mouse Wheel / + / - / Pinch', action: 'Zoom smoothly toward cursor or 2-finger pinch midpoint' },
-  { input: 'Left-Drag / 1-Finger Drag', action: 'Paint Mountain, Volc Arc, Rift Zone, LIP, Rainforest, 26 Biomes, or drag slice A/B' },
+  { input: 'Left-Drag / 1-Finger Drag', action: 'Paint Mountain, Sunken Crust, Volc Arc, Rift Zone, LIP, Rainforest, 26 Biomes, or Slice' },
   { input: 'Shift + Left-Drag', action: 'Invert brush sign or erase blueprint fault boundaries' },
   { input: '1 – 9, 0', action: 'Cross-fade 10 lenses: Relief, Plates, Elev, Temp, Rain, Wind, Crust, Magma, Flora, Curr' },
   { input: 'Space / Tab / C', action: 'Pause/Resume (Space), toggle Crust Slice (Tab), toggle Climate & Auto CO2 drawer (C)' },
@@ -188,6 +188,24 @@ const CONTROLS = [
 
 const NEW_SYSTEMS = [
   {
+    title: 'Archean Cratons & Accretion',
+    tag: 'Natural Evolution · Deep Time',
+    accent: 'text-[#F59E0B]',
+    desc: 'Generated worlds begin with compact domain-warped Archean cratons, curved island-arc splinters, and drowned shelves that naturally weld into larger continents via subduction accretion and deep-basin sediment lithification.',
+  },
+  {
+    title: 'Glaciers, Meanders & Deltas',
+    tag: 'Coupled Erosion & Strata',
+    accent: 'text-[#38BDF8]',
+    desc: 'Differential rock/sediment erodibility, glacial U-valley carving and peripheral moraines, meltwater runoff, low-slope meandering rivers, prograding coastal deltas, and exposed sedimentary rock strata.',
+  },
+  {
+    title: 'Seafloor & Sunken Crust',
+    tag: 'SUNKEN CRUST · 20 Tools',
+    accent: 'text-[#06B6D4]',
+    desc: 'Shaded mid-ocean ridge axial valleys, orthogonal transform fractures, abyssal hills, drowned guyot seamounts, and sunken continental granite crust shelves sculptable with the SUNKEN CRUST brush.',
+  },
+  {
     title: 'Volcanic Arcs, Rifts & LIPs',
     tag: 'Full Tectonic Coupling',
     accent: 'text-[#F59E0B]',
@@ -197,37 +215,19 @@ const NEW_SYSTEMS = [
     title: 'Real Earth Plate Polygons',
     tag: '5 Eras · 700 Ma – 0 Ma',
     accent: 'text-[#06B6D4]',
-    desc: 'Cryogenian, Pangaea, Cretaceous, Last Glacial Max, and Modern Earth presets pack closed geological plate polygons, era force vectors, and volcanic/LIP provinces directly into the simulation.',
+    desc: 'Cryogenian, Pangaea, Cretaceous, Last Glacial Max, and Modern Earth presets pack closed geological plate polygons, era force vectors, stepped continental shelves, fracture seams, and volcanic belts.',
   },
   {
-    title: 'Ocean Gyres & Currents',
-    tag: 'CURR Lens (0) · SST',
-    accent: 'text-[#38BDF8]',
-    desc: 'Wind-driven subtropical/subpolar gyres, Coriolis deflection, coastal upwelling, and warm/cold western boundary SST anomalies rendered via lens 0 and animated current overlays.',
-  },
-  {
-    title: 'Carbon–CO2 & Vitals Charts',
-    tag: 'AUTO CO2 · VITALS (V)',
-    accent: 'text-[#22C55E]',
-    desc: 'Silicate weathering and flood-basalt degassing dynamically evolve CO2 and ice-albedo feedbacks while an in-app Vitals drawer plots live global stats and 180-point deep-time sparklines.',
-  },
-  {
-    title: '26 Earth Biomes & Brushes',
-    tag: 'Mountain · Rainforest · Painter',
-    accent: 'text-[#22C55E]',
-    desc: 'Full WWF-grounded taxonomy spanning reefs, ice sheets, taiga, temperate/tropical rainforests, savannas, wetlands, mangroves, deltas, deserts, and alpine peaks with dedicated shaping brushes.',
-  },
-  {
-    title: 'Rivers & Precipitation',
-    tag: 'RGBA16F Hydrology',
-    accent: 'text-[#38BDF8]',
-    desc: '8-neighbor downhill river flow accumulation, orographic & rain-shadow precipitation, soil wetness, and rain/snow phase transitions rendered on Relief and under the upgraded RAIN lens.',
-  },
-  {
-    title: 'Crisp Upsampling & 3D Globe',
+    title: 'Clearer Relief & Crust Map',
     tag: 'RAW · BILIN · AA+BC (I)',
-    accent: 'text-[#F59E0B]',
-    desc: 'Catmull-Rom bicubic upsampling with fwidth analytic AA on coastlines, rifts, and faults, paired with analytic 3D Globe raycasting and cross-polar reflection wraparound.',
+    accent: 'text-[#38BDF8]',
+    desc: 'Crisp coastline bevels with turquoise shoals, lit undersea ridges/fractures/seamounts, crevassed glaciers, sedimentary bedding bands, azure meandering rivers, and silty delta plumes across 2D & 3D Globe.',
+  },
+  {
+    title: 'Ocean Gyres & CO2 Vitals',
+    tag: 'CURR Lens (0) · VITALS (V)',
+    accent: 'text-[#22C55E]',
+    desc: 'Coriolis gyres, coastal upwelling, and silicate-weathering CO2–albedo feedbacks plotted alongside 180-point deep-time Temp/CO2/Ice/Flora/Magma sparklines and all 26 Earth biomes.',
   },
   {
     title: 'Disasters & Field Guide',
@@ -301,9 +301,10 @@ export function App() {
               Lithos is a native C++20 simulation built directly on SDL3 with zero external UI or GL-loader dependencies.
               It automatically selects <strong className="text-white">Vulkan</strong>, falls back to{' '}
               <strong className="text-white">OpenGL 4.3 Compute</strong>, or runs on a persistent{' '}
-              <strong className="text-white">CPU thread pool</strong> — featuring volcanic arcs, continental rifting
-              and proto-ocean birth, Large Igneous Provinces, real Earth plate polygons across 5 eras, ocean gyre
-              currents, dynamic carbon–CO2 feedback, deep-time vitals charts, and Snapshot v4 persistence.
+              <strong className="text-white">CPU thread pool</strong> — featuring primitive Archean cratons that accrete
+              naturally over deep time, coupled glacial erosion, meandering rivers and deltas, sedimentary lithification,
+              shaded seafloor ridges/fractures/seamounts, sunken continental crust, real Earth plate polygons across 5 eras,
+              and Snapshot v4 persistence.
             </p>
 
             <div className="grid grid-cols-2 gap-px border border-[#1E293B] bg-[#1E293B] sm:grid-cols-4">

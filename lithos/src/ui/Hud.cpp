@@ -41,13 +41,13 @@ const char* seasonLabel(float phase) {
 
 const char* lensTooltip(ViewLens l) {
     switch (l) {
-        case ViewLens::Relief:        return "Shaded 26 biomes, live greenery, snow, magma & clouds.";
+        case ViewLens::Relief:        return "Crisp coasts, shaded seafloor ridges/seamounts, glaciers, strata & rivers.";
         case ViewLens::Tectonics:     return "Plate IDs, fault stress, subduction arcs & rift seams.";
         case ViewLens::Elevation:     return "Bathymetry & hypsometric elevation contours (km).";
         case ViewLens::Temperature:   return "Surface air temperature heatmap (-40C to +45C).";
         case ViewLens::Moisture:      return "Precipitation rate, snow phase & cyan river channels.";
         case ViewLens::Wind:          return "Wind velocity magnitude & surface pressure isobars.";
-        case ViewLens::Crust:         return "Continental thickness, LIP basalt traps & seafloor age.";
+        case ViewLens::Crust:         return "Continental thickness, sunken shelves, LIP traps & seafloor age.";
         case ViewLens::Volcanism:     return "Mantle plumes, volcanic arcs, rifts, LIPs & quakes.";
         case ViewLens::Flora:         return "Living canopy biomass, moisture health, ash & scars.";
         case ViewLens::OceanCurrents: return "Ocean surface gyres, SST thermal anomalies & upwelling.";
@@ -76,6 +76,7 @@ const char* brushTooltip(BrushTool b) {
         case BrushTool::VolcanicArc:     return "Paint sustained subduction/hotspot volcanic arc chains.";
         case BrushTool::RiftZone:        return "Split crust via active rifting toward proto-ocean birth.";
         case BrushTool::IgneousProvince: return "Emplace flood basalt Large Igneous Province plateau (Shift erases).";
+        case BrushTool::SunkenCrust:     return "Sculpt submerged granite shelves & sunken plateaus (Shift restores ocean).";
     }
     return "";
 }
@@ -264,6 +265,7 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
             static const HelpEntry kItems[] = {
                 { "SLICE/INSPECT",  "Read 26-biome, hydrology, province & current telemetry; drag A/B handles or orbit globe." },
                 { "RAISE / TRENCH", "Thicken continental crust (Raise) or carve abyssal subduction trenches (Trench)." },
+                { "SUNKEN CRUST",   "Sculpt submerged granite shelves & sunken continental plateaus (Shift restores basalt ocean)." },
                 { "MOUNTAIN / RFT", "Sculpt ridged mountain belts (Mountain) or split crust via rifting -> proto-ocean (Rift)." },
                 { "VOLC ARC / LIP", "Establish sustained volcanic arcs (Volc Arc) or flood basalt plateaus (Igneous LIP)." },
                 { "RAINFOREST/BIO", "Grow rainforest canopy (Rainforest) or paint any of the 26 Earth biomes (Biome Paint)." },
@@ -278,13 +280,13 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
         }
         case HelpTab::Lenses: {
             static const HelpEntry kItems[] = {
-                { "1: RELIEF",      "All 26 Earth biomes shaded by sun angle, live flora, rivers, ash, traps, magma & clouds." },
+                { "1: RELIEF",      "Crisp coasts, lit seafloor ridges/seamounts/sunken shelves, crevassed glaciers, strata & deltas." },
                 { "2: PLATES",      "Distinct tectonic plate tints, boundary faults, stress heat, volcanic arcs & rift seams." },
                 { "3: ELEV",        "Hypsometric land elevations and deep bathymetric contours relative to sea level." },
                 { "4: TEMP",        "Surface air temperature from freezing indigo (-40C) to scorching crimson (+45C)." },
-                { "5: RAIN",        "Precipitation rate, snow-phase frost tint & cyan downhill river accumulation channels." },
+                { "5: RAIN",        "Precipitation rate, snow-phase frost tint & cyan meandering river channels." },
                 { "6: WIND",        "Wind speed ramp (Hadley/Ferrel/Polar cells + cyclones) with surface pressure isobars." },
-                { "7: CRUST",       "Continental thickness (tan/gold), flood basalt traps & seafloor age (orange to blue)." },
+                { "7: CRUST",       "Exposed granite (gold), sunken granite shelves (teal), sedimentary strata, LIP traps & ocean age." },
                 { "8: MAGMA",       "Mantle plumes, volcanic arcs, active rifts, LIP flood basalts, eruptions & quakes." },
                 { "9: FLORA",       "Dynamic vegetation biomass (tan bare -> green canopy), moisture health, burn scars & ash." },
                 { "0: CURR",        "Ocean surface gyres, western boundary warm/cold SST anomalies & coastal upwelling." }
@@ -306,12 +308,12 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
         }
         case HelpTab::Science: {
             static const HelpEntry kItems[] = {
-                { "RIFTS & LIPS",   "Active rifts thin crust, uplift flanking shoulders, birth young basalt oceans & seed flood basalt plateaus." },
+                { "ARCHEAN START",  "Generated worlds begin with compact shield cratons & island arcs that accrete into continents." },
+                { "EROSION & DELTA","Soft sediment erodes faster than granite; glaciers carve valleys; rivers meander into deltas." },
+                { "SEAFLOOR & SNK", "Shaded mid-ocean ridges, fracture zones, seamounts & submerged sunken continental crust shelves." },
                 { "CARBON & OCEAN", "Auto CO2 balances volcanic/LIP outgassing vs silicate weathering; ocean gyres advect warm/cold SST plumes." },
                 { "26 BIOMES",      "Marine (abyssal, trench, shelf, coral reef, polar sea), ice/tundra, 8 forests, 3 grasslands, 4 wetlands & 4 arid." },
-                { "HYDROLOGY",      "8-neighbor downhill runoff accumulates rivers, computes orographic + ITCZ + monsoon precip & snow phase." },
                 { "SPHERICAL GRID", "True cross-polar reflection wraparound (y<0 flips longitude by 180 deg) and cos(lat) metric scaling." },
-                { "DISASTERS",      "Eruptions launch ash & sulfur cooling; quakes radiate shockwaves & tsunamis; warm lows spin up cyclones." },
                 { "SNAPSHOT V4",    "Saves full crust, tectonic, mantle, atmo, climate, flora, hazard, hydro, province, ocean & vitals history." }
             };
             renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kCyan);
@@ -953,10 +955,10 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
     // ------------------------------------------------------------------
     static constexpr BrushTool kSandboxTools[] = {
         BrushTool::Inspect, BrushTool::RaiseCrust, BrushTool::LowerTrench,
-        BrushTool::Mountain, BrushTool::VolcanicArc, BrushTool::RiftZone,
-        BrushTool::IgneousProvince, BrushTool::Rainforest, BrushTool::BiomePainter,
-        BrushTool::SeedCraton, BrushTool::Hotspot, BrushTool::Moisture,
-        BrushTool::Heat, BrushTool::Ice, BrushTool::PlatePush
+        BrushTool::SunkenCrust, BrushTool::Mountain, BrushTool::VolcanicArc,
+        BrushTool::RiftZone, BrushTool::IgneousProvince, BrushTool::Rainforest,
+        BrushTool::BiomePainter, BrushTool::SeedCraton, BrushTool::Hotspot,
+        BrushTool::Moisture, BrushTool::Heat, BrushTool::Ice, BrushTool::PlatePush
     };
     static constexpr BrushTool kDisasterTools[] = {
         BrushTool::Eruption, BrushTool::Quake, BrushTool::Tsunami, BrushTool::Cyclone
@@ -968,15 +970,15 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
     const float railX = 10.0f;
     const float railY = topH + 10.0f;
 #if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
-    const float bh = 19.5f;
-    const float step = 21.0f;
+    const float bh = 18.0f;
+    const float step = 19.5f;
 #else
-    const float bh = 17.0f;
-    const float step = 18.5f;
+    const float bh = 16.0f;
+    const float step = 17.5f;
 #endif
     const bool showBiomePicker = (st.activeBrush == BrushTool::BiomePainter);
     const float pickerH = showBiomePicker ? 22.0f : 0.0f;
-    const float estRailH = 20.0f + float(kNumSandbox) * step + pickerH + 20.0f + float(kNumDisaster) * step + 168.0f;
+    const float estRailH = 20.0f + float(kNumSandbox) * step + pickerH + 20.0f + float(kNumDisaster) * step + 166.0f;
     const float railH = std::min(viewH - railY - 10.0f, estRailH);
 
     r.pushRect(railX, railY, railW, railH, kBgPanel);
@@ -994,10 +996,11 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
 
     for (size_t i = 0; i < kNumSandbox; ++i) {
         BrushTool bt = kSandboxTools[i];
-        bool accentCyan = (bt == BrushTool::Inspect || bt == BrushTool::Rainforest ||
-                           bt == BrushTool::BiomePainter || bt == BrushTool::RiftZone);
+        bool accentCyan = (bt == BrushTool::Inspect || bt == BrushTool::SunkenCrust ||
+                           bt == BrushTool::Rainforest || bt == BrushTool::BiomePainter ||
+                           bt == BrushTool::RiftZone);
         if (button(r, st, railX + 7.0f, ty, mainBW, bh, brushName(bt).data(),
-                   st.activeBrush == bt, accentCyan, 0.86f, brushTooltip(bt))) {
+                   st.activeBrush == bt, accentCyan, 0.84f, brushTooltip(bt))) {
             st.activeBrush = bt;
         }
         helpChip(r, st, railX + 7.0f + mainBW + 3.0f, ty, qW, bh, brushTooltip(bt));
@@ -1302,8 +1305,10 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
         std::snprintf(l4, sizeof(l4), "RIV %3.2f PCP %2.0f%% WET %2.0f%%%s",
                       tel.riverFlow, tel.precipRate * 100.0f, tel.wetness * 100.0f,
                       (tel.snowPhase > 0.5f) ? " *" : "");
-        std::snprintf(l5, sizeof(l5), "C:%4.1f O:%3.1f S:%3.1fkm",
-                      tel.continentalKm, tel.oceanicKm, tel.sedimentKm);
+        bool isSunkenCont = (tel.continentalKm >= 4.0f && tel.elevationKm < 0.0f);
+        std::snprintf(l5, sizeof(l5), "C:%4.1f O:%3.1f S:%3.1fkm%s",
+                      tel.continentalKm, tel.oceanicKm, tel.sedimentKm,
+                      isSunkenCont ? " [SNK]" : "");
         std::snprintf(l6, sizeof(l6), "ARC %2.0f%% RFT %2.0f%% LIP %3.1fkm",
                       tel.volcanicArc * 100.0f, tel.riftIntensity * 100.0f, tel.lipBasaltKm);
         std::snprintf(l7, sizeof(l7), "CUR %3.2f SST %+4.1fC UPW %2.0f%%",

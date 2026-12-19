@@ -95,10 +95,18 @@ void main() {
         }
     }
 
-    float baseSeed = max(clim.y * 0.30 * (1.0 - snowPhase * 0.45), clim.w * 0.28);
-    float runoff = (elev > 0.0) ? clamp(baseSeed + inflow * 0.86, 0.0, 1.5) : 0.0;
+    float meltwater = clim.z * smoothstep(-3.0, 8.0, clim.x) * 0.45;
+    float baseSeed = max(clim.y * 0.30 * (1.0 - snowPhase * 0.45) + meltwater, clim.w * 0.28);
+    float slopeMag = length(gradE);
+    float meanderWave = 1.0;
+    if (elev > 0.0 && elev < 0.75 && slopeMag < 0.35) {
+        meanderWave = 1.0 + 0.28 * smoothstep(0.35, 0.04, slopeMag) * sin((uv.x * 96.0 + uv.y * 48.0) * PI);
+    }
+    float deltaBoost = (elev > 0.0 && elev < 0.22 && inflow > 0.25) ? 1.12 : 1.0;
+    float runoff = (elev > 0.0) ? clamp((baseSeed + inflow * 0.86 * deltaBoost) * meanderWave, 0.0, 1.5) : 0.0;
     float river = mix(prevH.x, runoff, clamp(dtW * 0.22, 0.0, 0.5));
-    float wetTarget = (elev > 0.0) ? clamp(pRate * 0.62 + river * 0.55 + ((elev < 0.28) ? 0.14 : 0.0), 0.0, 1.0) : 0.0;
+    float deltaWet = (elev > 0.0 && elev < 0.24 && river > 0.24) ? 0.22 : 0.0;
+    float wetTarget = (elev > 0.0) ? clamp(pRate * 0.62 + river * 0.55 + ((elev < 0.28) ? 0.14 : 0.0) + deltaWet, 0.0, 1.0) : 0.0;
     float wetness = mix(prevH.z, wetTarget, clamp(dtW * 0.28, 0.0, 0.5));
 
     imageStore(outHydro, gid, vec4(river, pRate, wetness, snowPhase));

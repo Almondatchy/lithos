@@ -48,7 +48,7 @@ float classifyBiome(float elev, float temp, float precip, float ice,
     if (elev > 2.2 && temp < 11.0 && moist > 0.28) return 17.0;
 
     if (wetness > 0.88 && elev < 0.30 && riverFlow > 0.55) return 21.0;
-    if (elev < 0.14 && riverFlow > 0.36) return 20.0;
+    if (elev < 0.16 && riverFlow > 0.28) return 20.0;
     if (elev < 0.12 && temp > 20.5 && absLat < 0.38 && moist > 0.52) return 19.0;
     if (elev < 0.35 && wetness > 0.72 && temp > 1.5) return 18.0;
 

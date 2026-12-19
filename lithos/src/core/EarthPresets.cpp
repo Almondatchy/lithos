@@ -662,13 +662,30 @@ void buildEraData(EarthEra era,
                 }
             }
 
-            float coastNoise = fbmSphere(lon, lat, seed, 4) * 2.8f;
+            float coastNoise = fbmSphere(lon, lat, seed, 5) * 3.1f +
+                               fbmSphere(lon * 2.1f, lat * 2.1f, seed + 509u, 3) * 0.95f;
             float sdN = bestSigned + coastNoise;
-            float landMask = std::clamp((sdN + 1.8f) / 3.6f, 0.0f, 1.0f);
-            float shelfMask = std::clamp((sdN + 7.5f) / 7.5f, 0.0f, 1.0f);
+            float landMask = std::clamp((sdN + 1.6f) / 3.2f, 0.0f, 1.0f);
+            float shelfMask = std::clamp((sdN + 8.5f) / 8.5f, 0.0f, 1.0f);
+            // Stepped sunken continental shelf & submerged plateau margin
+            float sunkenStep = std::clamp((sdN + 11.0f) / 9.0f, 0.0f, 1.0f) * (1.0f - landMask);
 
             float detail = fbmSphere(lon, lat, seed + 313u, 4);
-            float elev = -4.2f + shelfMask * 3.7f + landMask * (0.5f + baseElev + detail * 0.45f) + seaBias;
+            float fineDetail = fbmSphere(lon * 3.2f, lat * 3.2f, seed + 887u, 3);
+            float abyssGrain = (1.0f - std::fabs(fineDetail)) * 0.36f;
+
+            // Orthogonal transform fracture zone bands & seamount hills in deep ocean
+            float fracWarp = fbmSphere(lon * 0.8f, lat * 0.8f, seed + 619u, 2) * 0.45f;
+            float fracBand = std::sin(lat * 0.34f + lon * 0.08f + fracWarp * 3.2f);
+            float fractureSeam = std::exp(-fracBand * fracBand * 18.0f) * (1.0f - shelfMask);
+
+            float seaMountNoise = smoothNoise(lon * 0.24f + 7.1f, lat * 0.24f - 3.3f, seed + 911u);
+            float seamountChain = std::max(0.0f, seaMountNoise - 0.72f) / 0.28f;
+            seamountChain = seamountChain * seamountChain * (1.0f - shelfMask) * 2.15f;
+
+            float elev = -4.55f + shelfMask * 3.65f + sunkenStep * 0.68f +
+                         landMask * (0.52f + baseElev + detail * 0.48f + fineDetail * 0.14f) +
+                         (1.0f - landMask) * (abyssGrain - fractureSeam * 0.65f + seamountChain) + seaBias;
 
             float ridgeVal = 0.0f;
             for (int i = 0; i < ridgeCount; ++i) {
@@ -684,12 +701,25 @@ void buildEraData(EarthEra era,
                 elev -= t * t * trenches[i].intensity;
             }
 
-            // Mid-ocean ridge hint in Modern/LGM
+            // Mid-ocean ridge crests + axial rift valley & flanking transform offsets
             if (era == EarthEra::Modern || era == EarthEra::LastGlacialMax) {
                 float dMAR = distToSegmentDeg(lon, lat, -28, 60, -14, -45);
-                if (dMAR < 6.0f) elev += (1.0f - dMAR / 6.0f) * 1.3f;
+                if (dMAR < 7.5f) {
+                    float crest = 1.0f - dMAR / 7.5f;
+                    float axialValley = std::exp(-(dMAR * dMAR) / 0.95f) * 0.72f;
+                    elev += crest * 1.65f - axialValley;
+                }
                 float dEPR = distToSegmentDeg(lon, lat, -104, 15, -112, -52);
-                if (dEPR < 6.0f) elev += (1.0f - dEPR / 6.0f) * 1.0f;
+                if (dEPR < 7.5f) {
+                    float crest = 1.0f - dEPR / 7.5f;
+                    float axialValley = std::exp(-(dEPR * dEPR) / 1.15f) * 0.48f;
+                    elev += crest * 1.35f - axialValley;
+                }
+                float dCIR = distToSegmentDeg(lon, lat, 58, 10, 74, -42);
+                if (dCIR < 6.5f) {
+                    float crest = 1.0f - dCIR / 6.5f;
+                    elev += crest * 1.25f - std::exp(-(dCIR * dCIR) / 1.0f) * 0.45f;
+                }
             }
 
             // Volcanic arcs, rift zones & LIP flood basalts

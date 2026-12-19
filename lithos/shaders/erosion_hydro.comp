@@ -77,21 +77,45 @@ void main() {
     if (dtGeo > 1e-6 && erosionRate > 0.001) {
         float stepE = min(0.18, dtGeo * erosionRate * 0.35);
         if (elev > 0.0) {
-            float cut = (slope * (0.35 + precip * 0.85 + river * 0.65) + ice * slope * 0.6) * stepE;
-            float sedCut = min(crust.z, cut * 0.7);
-            crust.z = max(0.0, crust.z - sedCut);
-            crust.x = max(0.0, crust.x - (cut - sedCut) * 1.4);
-            crust.w = max(-10.5, crust.w - cut * 0.55);
+            // Soft sediment erodes faster than crystalline granite; active glaciers incise U-valleys
+            float sedFrac = clamp(crust.z / max(0.35, crust.z + crust.x * 0.15), 0.0, 1.0);
+            float erodibility = mix(0.85, 1.55, sedFrac);
+            float hydroCut = slope * (0.35 + precip * 0.80 + river * 0.85) * erodibility;
+            float glacialCut = (ice > 0.28) ? (ice * (0.25 + slope * 0.90)) : 0.0;
+            float cut = (hydroCut + glacialCut) * stepE;
 
-            if (crust.w < avgN - 0.02) {
-                float dep = (avgN - crust.w) * stepE * 0.55;
+            float sedCut = min(crust.z, cut * 0.78);
+            crust.z = max(0.0, crust.z - sedCut);
+            crust.x = max(0.0, crust.x - (cut - sedCut) * 1.15);
+            float isoGlacial = (ice > 0.35) ? (ice * 0.045 * stepE) : 0.0;
+            crust.w = max(-10.5, crust.w - cut * 0.52 - isoGlacial);
+
+            // Valley/alluvial floodplain aggradation
+            if (crust.w < avgN - 0.015 || (elev < 0.65 && slope < 0.30 && river > 0.22)) {
+                float basinDiff = max(0.0, avgN - crust.w);
+                float alluvial = (elev < 0.65 && slope < 0.30 && river > 0.22) ? (river * 0.18) : 0.0;
+                float dep = (basinDiff * 0.60 + alluvial) * stepE;
                 crust.z = clamp(crust.z + dep, 0.0, 9.0);
-                crust.w = clamp(crust.w + dep * 0.45, -10.5, 9.2);
+                crust.w = clamp(crust.w + dep * 0.42, -10.5, 9.2);
+            }
+            // Peripheral glacial moraine deposition at melting ice terminus
+            if (ice > 0.10 && ice < 0.52 && temp > -3.5 && maxHigher > 0.04) {
+                float moraine = clamp(maxHigher * 0.35, 0.0, 0.4) * stepE * 0.45;
+                crust.z = clamp(crust.z + moraine, 0.0, 9.0);
+                crust.w = clamp(crust.w + moraine * 0.35, -10.5, 9.2);
             }
         } else if (maxHigher > 0.05 && elev > -3.5) {
-            float dep = clamp(maxHigher * 0.25, 0.0, 0.5) * stepE * 0.4;
+            float dep = clamp(maxHigher * 0.25, 0.0, 0.5) * stepE * 0.45;
             crust.z = clamp(crust.z + dep, 0.0, 9.0);
             crust.w = min(crust.w + dep * 0.25, seaLevel + 0.05);
+        }
+
+        // Prograding coastal river delta fan buildup across shore/river mouths
+        if (abs(elev) < 0.35 && river > 0.28) {
+            float deltaDep = (river - 0.22) * stepE * 0.65;
+            crust.z = clamp(crust.z + deltaDep, 0.0, 9.0);
+            crust.x = clamp(crust.x + deltaDep * 0.35, 0.0, 72.0);
+            crust.w = min(crust.w + deltaDep * 0.30, seaLevel + 0.14);
         }
     }
 

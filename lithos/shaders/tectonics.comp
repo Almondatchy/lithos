@@ -211,9 +211,9 @@ void main() {
                     uplift = mix(uplift, -clamp(maxConv * 0.7, 0.0, 1.0), 0.4);
                     magma = clamp(magma + maxConv * dtGeo * 0.45, 0.0, 1.2);
                 } else {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * 0.9, 0.0, 68.0);
-                    magma = clamp(magma + maxConv * dtGeo * 0.65, 0.0, 1.3);
-                    uplift = mix(uplift, clamp(maxConv * 0.45, 0.0, 1.0), 0.35);
+                    crust.x = clamp(crust.x + maxConv * dtGeo * (1.25 + mant.x * 0.65), 0.0, 68.0);
+                    magma = clamp(magma + maxConv * dtGeo * 0.72, 0.0, 1.3);
+                    uplift = mix(uplift, clamp(maxConv * 0.50, 0.0, 1.0), 0.35);
                 }
             }
 

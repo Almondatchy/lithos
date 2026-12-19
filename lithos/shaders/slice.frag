@@ -98,23 +98,25 @@ void main() {
     }
     // 3. Glacial ice cap / snow
     else if (ice > 0.1 && depthKm <= iceTop && depthKm > elev) {
-        outCol = mix(vec3(0.75, 0.86, 0.94), vec3(0.94, 0.97, 0.99), smoothstep(elev, iceTop, depthKm));
+        float it = smoothstep(elev, iceTop, depthKm);
+        outCol = mix(vec3(0.58, 0.78, 0.92), vec3(0.95, 0.98, 1.00), it);
     }
-    // 4. Sediment strata
+    // 4. Stratified sedimentary rock bedding
     else if (sedDepth > 0.05 && depthKm <= elev && depthKm > sedBottom) {
+        float bed = fract(depthKm * 1.4 + x * 4.0);
         float stripe = sin(depthKm * 4.5 + x * 18.0) * 0.5 + 0.5;
-        outCol = mix(vec3(0.62, 0.52, 0.35), vec3(0.48, 0.39, 0.26), stripe * 0.4);
+        vec3 sandstone = mix(vec3(0.70, 0.56, 0.36), vec3(0.52, 0.40, 0.26), step(0.45, bed));
+        outCol = mix(sandstone, vec3(0.38, 0.30, 0.24), stripe * 0.35);
     }
-    // 5. Crust (granitic continental vs dark basaltic oceanic)
+    // 5. Crust (emergent granite vs sunken continental granite shelf vs oceanic basalt)
     else if (depthKm <= elev && depthKm > mohoDepth) {
         float cT = clamp((elev - depthKm) / max(1.0, elev - mohoDepth), 0.0, 1.0);
-        if (contThick > 4.0) {
-            // Continental granite/metamorphic basement with subtle strata
+        if (contThick >= 4.0) {
             float strata = sin(depthKm * 0.48 + x * 9.0) * 0.5 + 0.5;
-            outCol = mix(vec3(0.54, 0.48, 0.42), vec3(0.36, 0.29, 0.26), cT);
-            outCol *= (0.92 + 0.14 * strata);
+            vec3 topC = (elev < 0.0) ? vec3(0.38, 0.50, 0.54) : vec3(0.54, 0.48, 0.42);
+            vec3 botC = (elev < 0.0) ? vec3(0.24, 0.32, 0.36) : vec3(0.36, 0.29, 0.26);
+            outCol = mix(topC, botC, cT) * (0.92 + 0.14 * strata);
         } else {
-            // Oceanic basalt / gabbro
             outCol = mix(vec3(0.18, 0.22, 0.27), vec3(0.10, 0.13, 0.17), cT);
         }
 

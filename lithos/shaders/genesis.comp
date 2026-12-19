@@ -188,18 +188,31 @@ void main() {
     float ridgeNoise = 1.0 - abs(periodicFbm(uv, 16.0, seed + 701u) * 2.0 - 1.0);
     float lat = abs(uv.y - 0.5) * 2.0;
 
-    float contScore = pA.phys.y * 0.56 + contNoise * 0.52 + (detailNoise - 0.5) * 0.16 - 0.12;
+    // Multi-octave coastal domain warp for natural peninsulas, fjords, and island chains
+    float cwU = (periodicFbm(uv + vec2(0.11, 0.43), 10.0, seed + 307u) - 0.5) * 0.055;
+    float cwV = (periodicFbm(uv + vec2(0.71, 0.19), 10.0, seed + 613u) - 0.5) * 0.042;
+    vec2 cuv = vec2(fract(uv.x + cwU + 1.0), clamp(uv.y + cwV, 0.002, 0.998));
+    float cratonMacro = periodicFbm(cuv, 8.0, seed + 211u);
+    float cratonCluster = periodicFbm(cuv + vec2(0.37, 0.61), 16.0, seed + 521u);
+    float arcSplinter = (convergence > 0.06 && pA.colorType.w < 0.5)
+        ? boundaryMask * clamp(convergence, 0.0, 1.4) * (0.12 + 0.16 * ridgeNoise)
+        : 0.0;
+
+    // Primitive Archean Earth: compact ancient shield cratons (~14-20% emergent land) + submerged granite shelves
+    float contScore = pA.phys.y * 0.42 + cratonMacro * 0.50 + cratonCluster * 0.24 + (detailNoise - 0.5) * 0.18 - 0.18 + arcSplinter;
     if (useBlueprint) {
         contScore = ((pA.colorType.w > 0.5) ? 0.72 : 0.18) + (contNoise - 0.5) * 0.28 + (detailNoise - 0.5) * 0.14;
     }
-    contScore += smoothstep(0.75, 1.0, lat) * 0.08 * (detailNoise - 0.35);
+    contScore += smoothstep(0.78, 1.0, lat) * 0.06 * (detailNoise - 0.40);
 
-    float contMask = smoothstep(0.46, 0.56, contScore);
-    float shelfMask = smoothstep(0.39, 0.50, contScore);
+    float contMask = smoothstep(0.42, 0.51, contScore);
+    float shelfMask = smoothstep(0.30, 0.44, contScore);
+    float sunkenMask = shelfMask * (1.0 - contMask);
 
-    float contThick = contMask * (26.0 + 18.0 * smoothstep(0.50, 0.85, contScore) + 8.0 * ridgeNoise);
-    float oceanThick = mix(6.5 + 2.5 * detailNoise, 0.0, contMask);
-    float sediment = mix(0.6 * shelfMask, 0.35 + 0.6 * (1.0 - ridgeNoise), contMask);
+    float contThick = contMask * (27.0 + 17.0 * smoothstep(0.46, 0.78, contScore) + 7.5 * ridgeNoise)
+                    + sunkenMask * (6.0 + 12.0 * shelfMask);
+    float oceanThick = mix(6.5 + 2.5 * detailNoise, 0.0, clamp(contMask + sunkenMask * 0.75, 0.0, 1.0));
+    float sediment = mix(0.55 * shelfMask, 0.28 + 0.50 * (1.0 - ridgeNoise), contMask);
 
     float uplift = 0.0;
     float magma = 0.0;
@@ -225,25 +238,41 @@ void main() {
     }
 
     float plumeField = periodicFbm(uv + vec2(0.41, 0.73), 8.0, seed + 997u);
-    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * (useBlueprint ? 0.35 : 0.85) + magma * 0.45 + hotspotBoost * 1.15;
+    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * (useBlueprint ? 0.35 : 0.92) + magma * 0.45 + hotspotBoost * 1.15;
     if (hotspotBoost > 0.15) {
         magma = clamp(magma + hotspotBoost * 0.85, 0.0, 1.4);
         contThick += hotspotBoost * 8.0;
         uplift += hotspotBoost * 0.35;
     }
-    float lithoTemp = clamp(0.25 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
+    float lithoTemp = clamp(0.28 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
 
     float crustAge = mix(clamp(edgeDist * 5.2 + detailNoise * 0.15, 0.02, 0.98), 0.75, contMask);
     if (convergence < -0.05) crustAge *= smoothstep(0.0, 0.09, edgeDist);
 
+    // Shaped undersea geology: orthogonal transform fracture zones, seamount/guyot chains & abyssal hills
+    float fractPhase = (uv.y - 0.5) * 28.0 + sin(uv.x * PI * 2.0) * 1.2 + (periodicFbm(uv, 8.0, seed + 619u) - 0.5) * 2.8;
+    float fractDist = abs(fract(fractPhase) - 0.5);
+    float fractureSeam = exp(-fractDist * fractDist * 46.0) * (1.0 - contMask);
+    float seamountRaw = periodicFbm(uv + vec2(0.19, 0.57), 18.0, seed + 911u);
+    float seamountPeak = pow(clamp((seamountRaw - 0.62) / 0.38, 0.0, 1.0), 1.65);
+    // Old oceanic peaks flatten into drowned guyots; younger ridges host tall volcanic seamounts
+    float guyotCap = mix(2.35, 1.45, crustAge);
+    float seamountRelief = min(seamountPeak * 2.65, guyotCap) * (1.0 - clamp(contMask + sunkenMask * 0.6, 0.0, 1.0));
+    float abyssHills = (1.0 - abs(periodicFbm(uv, 32.0, seed + 1217u) * 2.0 - 1.0)) * 0.44 * (1.0 - contMask);
+
     float rhoM = 3.32;
     float rhoC = 2.72;
-    float cElev = (contThick * (rhoM - rhoC) / rhoM) - 4.4 + sediment * 0.45;
-    float oElev = -4.2 + (1.0 - crustAge) * 1.9 + (oceanThick - 6.5) * 0.35 + sediment * 0.22;
-    float elev = mix(oElev, cElev, contMask);
-    if (convergence > 0.05 && pA.colorType.w < 0.5) elev -= boundaryMask * clamp(convergence, 0.0, 1.4) * 3.8;
-    if (convergence < -0.05 && contMask < 0.5) elev += boundaryMask * clamp(-convergence, 0.0, 1.4) * 1.65;
-    elev += (detailNoise - 0.5) * mix(0.8, 1.4, contMask);
+    float cElev = (contThick * (rhoM - rhoC) / rhoM) - 4.45 + sediment * 0.48;
+    float oElev = -4.35 + (1.0 - crustAge) * 1.95 + (oceanThick - 6.5) * 0.35 + sediment * 0.22
+                + abyssHills + seamountRelief - fractureSeam * 0.72;
+    float elev = mix(oElev, cElev, clamp(contMask + sunkenMask * 0.92, 0.0, 1.0));
+    if (convergence > 0.05 && pA.colorType.w < 0.5) elev -= boundaryMask * clamp(convergence, 0.0, 1.4) * 3.9;
+    if (convergence < -0.05 && contMask < 0.5) {
+        float ridgeGain = boundaryMask * clamp(-convergence, 0.0, 1.4) * 1.85;
+        float axialValley = exp(-edgeDist * edgeDist * 6400.0) * clamp(-convergence, 0.0, 1.4) * 0.88;
+        elev += ridgeGain - axialValley;
+    }
+    elev += (detailNoise - 0.5) * mix(0.65, 1.35, contMask);
     elev = clamp(elev, -10.5, 8.8);
 
     float eraIce = -1.0;
@@ -257,11 +286,18 @@ void main() {
             contThick = clamp(26.0 + max(0.0, elev) * 5.2 + eraDetail.g * 12.0, 18.0, 72.0);
             oceanThick = mix(6.5, 0.0, contMask);
             sediment = clamp(0.28 + 0.55 * (1.0 - eraDetail.g) * smoothstep(2.5, 0.0, elev), 0.05, 1.4);
+        } else if (elev >= -2.1 && pA.colorType.w > 0.5) {
+            // Earth Era sunken continental crust shelves & submerged plateaus (Zealandia, Sunda, Doggerland)
+            float snk = clamp((elev + 2.1) / 2.05, 0.0, 1.0);
+            contMask = 0.25 * snk;
+            contThick = clamp(5.0 + snk * 13.0, 4.5, 19.0);
+            oceanThick = mix(5.8, 1.8, snk);
+            sediment = clamp(0.45 + 0.45 * snk, 0.2, 1.1);
         } else {
             contMask = 0.0;
             contThick = 0.0;
             oceanThick = clamp(6.5 + elev * 0.25, 3.0, 9.5);
-            sediment = clamp(0.55 * smoothstep(-2.5, -0.1, elev), 0.0, 0.9);
+            sediment = clamp(0.45 * smoothstep(-2.8, -0.2, elev), 0.0, 0.85);
         }
         eraIce = eraDetail.b;
         eraMoist = clamp((eraDetail.a * 255.0 - 1.0) / 254.0, 0.02, 1.0);

@@ -63,10 +63,16 @@ void main() {
             crust.x = clamp(crust.x + plumeDrive * 1.4, 0.0, 72.0);
         }
 
+        if (crust.z > 2.2) {
+            float lithify = min(crust.z - 2.0, dtGeo * 0.14);
+            crust.z = max(0.0, crust.z - lithify);
+            crust.x = clamp(crust.x + lithify * 0.85, 0.0, 72.0);
+        }
+
         float rhoM = 3.32;
         float rhoC = 2.72;
-        float contMask = smoothstep(2.0, 14.0, crust.x);
-        float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.4 + crust.z * 0.45;
+        float contMask = smoothstep(2.0, 12.0, crust.x);
+        float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.45 + crust.z * 0.48;
         float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
         float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.75 + tect.w * 0.85;
         if (tect.z < -0.15 && contMask < 0.4) {

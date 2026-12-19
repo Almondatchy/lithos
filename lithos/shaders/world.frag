@@ -159,22 +159,42 @@ vec3 getBiomeBaseColor(int bid) {
 
 vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
                 float floraBio, float floraHealth, float ash, float scar,
-                int bid, float wetness, bool showRivers) {
+                int bid, float wetness, bool showRivers,
+                float contThick, float sedDepth, vec2 uv) {
     vec3 base = getBiomeBaseColor(bid);
     if (elev < 0.0) {
         float depth = clamp(-elev / 8.0, 0.0, 1.0);
-        vec3 shallow = (bid == 3) ? vec3(0.11, 0.62, 0.67) : vec3(0.21, 0.52, 0.62);
-        vec3 shelf   = vec3(0.095, 0.31, 0.44);
-        vec3 abyss   = vec3(0.025, 0.085, 0.17);
+        vec3 shallow = (bid == 3) ? vec3(0.11, 0.64, 0.69) : vec3(0.20, 0.54, 0.65);
+        vec3 shelf   = vec3(0.085, 0.30, 0.45);
+        vec3 abyss   = vec3(0.022, 0.078, 0.165);
         vec3 c = (depth < 0.22) ? mix(shallow, shelf, depth / 0.22) : mix(shelf, abyss, pow((depth - 0.22) / 0.78, 0.72));
-        c = mix(c, base, (bid == 3) ? 0.58 : 0.25);
-        c = mix(vec3(0.40, 0.73, 0.78), c, smoothstep(0.0, 0.12, -elev));
+        c = mix(c, base, (bid == 3) ? 0.58 : 0.24);
+        // Distinct sunken continental crust shelf/plateau tint (granite beneath ocean)
+        if (contThick >= 4.0) {
+            float sunkenW = smoothstep(4.0, 16.0, contThick) * (1.0 - smoothstep(-0.3, -3.2, elev) * 0.45);
+            vec3 sunkenShelf = mix(vec3(0.135, 0.425, 0.545), vec3(0.085, 0.285, 0.395), clamp(-elev / 2.5, 0.0, 1.0));
+            c = mix(c, sunkenShelf, sunkenW * 0.68);
+        }
+        // Silty delta turbidity plume where major rivers enter shallow sea
+        if (showRivers && river > 0.20 && elev > -0.22) {
+            float plumeW = smoothstep(0.20, 0.65, river) * smoothstep(-0.22, -0.01, elev);
+            c = mix(c, vec3(0.22, 0.48, 0.44), plumeW * 0.55);
+        }
+        // Turquoise coastal shoal rim
+        c = mix(vec3(0.36, 0.78, 0.84), c, smoothstep(0.0, 0.16, -elev));
         if (ice > 0.32) c = mix(c, vec3(0.84, 0.91, 0.95), smoothstep(0.32, 0.76, ice));
         if (ash > 0.08) c = mix(c, vec3(0.26, 0.25, 0.26), clamp(ash * 0.48, 0.0, 0.55));
         return c;
     }
 
     vec3 col = base * (0.93 + 0.14 * seedVar);
+    // Warm sedimentary rock bedding strata on exposed arid/canyon/highland sedimentary aprons
+    if (sedDepth > 0.85 && floraBio < 0.45 && ice < 0.25) {
+        float strata = smoothstep(0.30, 0.85, fract(elev * 3.2 + seedVar * 0.15));
+        vec3 sedCol = mix(vec3(0.68, 0.51, 0.33), vec3(0.54, 0.34, 0.22), strata);
+        float sedVis = smoothstep(0.85, 2.8, sedDepth) * (1.0 - floraBio * 1.4) * 0.42;
+        col = mix(col, sedCol, clamp(sedVis, 0.0, 0.42));
+    }
     if (wetness > 0.62 && bid != 21) {
         col = mix(col, vec3(0.16, 0.36, 0.34), smoothstep(0.62, 0.95, wetness) * 0.32);
     }
@@ -182,15 +202,21 @@ vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
         vec3 lush = mix(vec3(0.46, 0.50, 0.22), (temp > 18.0) ? vec3(0.06, 0.30, 0.13) : vec3(0.13, 0.35, 0.18), clamp(floraHealth, 0.0, 1.0));
         col = mix(col, lush, clamp(floraBio * 0.58, 0.0, 0.62));
     }
+    // Prograding coastal deltaic silt apron
+    if (showRivers && river > 0.22 && elev < 0.18) {
+        float dFan = smoothstep(0.22, 0.62, river) * smoothstep(0.18, 0.01, elev);
+        col = mix(col, vec3(0.26, 0.52, 0.36), dFan * 0.48);
+    }
     col = mix(col, vec3(0.48, 0.46, 0.44), smoothstep(2.6, 4.3, elev) * 0.55);
     float snowMask = max(smoothstep(0.26, 0.74, ice), smoothstep(3.7, 5.4, elev) * smoothstep(6.0, -4.0, temp));
     if (bid == 5 || bid == 25) snowMask = max(snowMask, 0.78);
-    col = mix(col, vec3(0.918, 0.949, 0.969), snowMask);
+    float crevasse = 0.95 + 0.05 * sin(uv.x * 160.0 + uv.y * 80.0 + elev * 2.5);
+    col = mix(col, vec3(0.918, 0.949, 0.969) * crevasse, snowMask);
     if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
     if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
-    if (showRivers && river > 0.16) {
-        vec3 rivCol = mix(vec3(0.16, 0.46, 0.68), vec3(0.24, 0.60, 0.80), smoothstep(0.2, 0.9, river));
-        col = mix(col, rivCol, smoothstep(0.16, 0.58, river) * (1.0 - snowMask * 0.70));
+    if (showRivers && river > 0.14) {
+        vec3 rivCol = mix(vec3(0.16, 0.58, 0.84), vec3(0.30, 0.82, 0.98), smoothstep(0.18, 0.85, river));
+        col = mix(col, rivCol, smoothstep(0.14, 0.52, river) * (1.0 - snowMask * 0.65));
     }
     return col;
 }
@@ -340,7 +366,7 @@ void main() {
     float elev = crust.w - seaLevel;
     vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
     float ndl = clamp(dot(normal, sunDir), 0.0, 1.0);
-    float shade = (elev < 0.0) ? (0.80 + 0.28 * ndl) : (0.42 + 0.72 * ndl);
+    float shade = (elev < 0.0) ? (0.68 + 0.48 * ndl) : (0.42 + 0.72 * ndl);
 
     int pid = int(clamp(round(tectN.x), 0.0, 31.0));
     ivec2 nc = wrapSphere(ivec2(floor(vec2(uv.x * float(W), uv.y * float(H)))), W, H);
@@ -363,14 +389,17 @@ void main() {
     vec3 color = vec3(0.0);
     if (needRelief) {
         float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-        vec3 baseBiom = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers);
+        vec3 baseBiom = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers, crust.x, crust.z, uv);
         if (pv.z > 0.45 && elev > 0.0) baseBiom = mix(baseBiom, vec3(0.22, 0.20, 0.23), clamp((pv.z - 0.45) * 0.14, 0.0, 0.48));
         if (pv.y > 0.35 && elev > -0.8) baseBiom = mix(baseBiom, vec3(0.45, 0.26, 0.18), clamp((pv.y - 0.35) * 0.35, 0.0, 0.28));
         vec3 lRelief = baseBiom * shade;
+        // Crisp coastline outline bevel for high map clarity
+        float coastBevel = 1.0 - smoothstep(0.0, 0.055, abs(elev));
+        lRelief = mix(lRelief, vec3(0.05, 0.10, 0.14), coastBevel * (smoothAA ? 0.28 : 0.36));
         if (smoothAA) {
             float fwElev = max(fwidth(elev), 0.015);
-            float coastAA = 1.0 - smoothstep(0.0, fwElev * 1.4, abs(elev));
-            lRelief = mix(lRelief, vec3(0.40, 0.68, 0.74) * (0.76 + 0.28 * ndl), coastAA * 0.24);
+            float coastAA = 1.0 - smoothstep(0.0, fwElev * 1.3, abs(elev));
+            lRelief = mix(lRelief, vec3(0.32, 0.66, 0.74) * (0.76 + 0.28 * ndl), coastAA * 0.22);
         }
         if (elev < 0.0 && clim.z < 0.4) {
             vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
@@ -430,11 +459,22 @@ void main() {
         color += lWind * u.lensW1.y;
     }
     if (needCrust) {
-        vec3 lCrust = (crust.x > 4.0)
-            ? mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0))
-            : mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
+        vec3 lCrust;
+        if (crust.x >= 4.0) {
+            if (elev < 0.0) {
+                // Sunken continental granite shelf / drowned microcontinent plateau
+                lCrust = mix(vec3(0.18, 0.48, 0.56), vec3(0.46, 0.66, 0.52), clamp((crust.x - 4.0) / 22.0, 0.0, 1.0));
+            } else {
+                lCrust = mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0));
+            }
+        } else {
+            lCrust = mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
+        }
+        if (crust.z > 1.4) {
+            lCrust = mix(lCrust, vec3(0.76, 0.60, 0.34), clamp((crust.z - 1.4) * 0.22, 0.0, 0.52));
+        }
         if (pv.z > 0.25) lCrust = mix(lCrust, vec3(0.46, 0.24, 0.62), clamp(pv.z / 5.0, 0.0, 0.85));
-        color += lCrust * (0.76 + 0.30 * ndl) * u.lensW1.z;
+        color += lCrust * (0.72 + 0.36 * ndl) * u.lensW1.z;
     }
     if (needMagma) {
         vec3 lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));

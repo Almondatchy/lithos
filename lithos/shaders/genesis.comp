@@ -8,8 +8,9 @@ struct Plate {
     vec4 colorType; // rgb = display tint, w = isContinental
 };
 
-// Set 0: Read-only resources (buffers)
-layout(set = 0, binding = 0, std430) readonly buffer PlateBuffer {
+// Set 0: Read-only resources (sampler 0, then storage buffer 1 per SDL3 GPU SPIR-V layout)
+layout(set = 0, binding = 0) uniform sampler2D texBlueprint;
+layout(set = 0, binding = 1, std430) readonly buffer PlateBuffer {
     Plate plates[];
 } plateBuf;
 
@@ -101,35 +102,62 @@ void main() {
     uint seed = u.gridInfo.w;
     uint numPlates = u.gridInfo.z;
 
-    // Domain-warp UV for organic curved plate boundaries
-    float warpX = (periodicFbm(uv + vec2(0.17, 0.31), 6.0, seed + 17u) - 0.5) * 0.085;
-    float warpY = (periodicFbm(uv + vec2(0.63, 0.09), 6.0, seed + 53u) - 0.5) * 0.065;
-    vec2 wuv = vec2(fract(uv.x + warpX + 1.0), clamp(uv.y + warpY, 0.001, 0.999));
-
-    // Find closest & second closest tectonic plate
+    bool useBlueprint = (u.extra.y > 0.5);
     uint bestId = 0u;
     uint secondId = 0u;
     float bestDist = 1e9;
     float secondDist = 1e9;
+    float edgeDist = 0.08;
+    float boundaryMask = 0.0;
+    float hotspotBoost = 0.0;
 
-    for (uint i = 0u; i < numPlates; ++i) {
-        vec2 pSeed = plateBuf.plates[i].seedVel.xy;
-        float d = sphereWrapDist(wuv, pSeed);
-        if (d < bestDist) {
-            secondDist = bestDist;
-            secondId = bestId;
-            bestDist = d;
-            bestId = i;
-        } else if (d < secondDist) {
-            secondDist = d;
-            secondId = i;
+    if (useBlueprint) {
+        ivec2 bpSize = textureSize(texBlueprint, 0);
+        ivec2 bpC = ivec2(int(floor(uv.x * float(bpSize.x))) % bpSize.x, clamp(int(floor(uv.y * float(bpSize.y))), 0, bpSize.y - 1));
+        vec4 bp = texelFetch(texBlueprint, bpC, 0);
+        bestId = min(uint(round(bp.r * 255.0 / 8.0)), numPlates - 1u);
+        boundaryMask = (bp.g > 0.5) ? 0.92 : 0.0;
+        hotspotBoost = bp.b;
+        secondId = bestId;
+        for (int dy = -2; dy <= 2 && secondId == bestId; ++dy) {
+            int yy = clamp(bpC.y + dy, 0, bpSize.y - 1);
+            for (int dx = -2; dx <= 2; ++dx) {
+                int xx = (bpC.x + dx + bpSize.x) % bpSize.x;
+                uint nb = min(uint(round(texelFetch(texBlueprint, ivec2(xx, yy), 0).r * 255.0 / 8.0)), numPlates - 1u);
+                if (nb != bestId) {
+                    secondId = nb;
+                    boundaryMask = max(boundaryMask, clamp(1.0 - length(vec2(float(dx), float(dy))) / 3.2, 0.0, 1.0) * 0.85);
+                    break;
+                }
+            }
         }
+        edgeDist = (1.0 - boundaryMask) * 0.14;
+    } else {
+        // Domain-warp UV for organic curved plate boundaries
+        float warpX = (periodicFbm(uv + vec2(0.17, 0.31), 6.0, seed + 17u) - 0.5) * 0.085;
+        float warpY = (periodicFbm(uv + vec2(0.63, 0.09), 6.0, seed + 53u) - 0.5) * 0.065;
+        vec2 wuv = vec2(fract(uv.x + warpX + 1.0), clamp(uv.y + warpY, 0.001, 0.999));
+
+        // Find closest & second closest tectonic plate
+        for (uint i = 0u; i < numPlates; ++i) {
+            vec2 pSeed = plateBuf.plates[i].seedVel.xy;
+            float d = sphereWrapDist(wuv, pSeed);
+            if (d < bestDist) {
+                secondDist = bestDist;
+                secondId = bestId;
+                bestDist = d;
+                bestId = i;
+            } else if (d < secondDist) {
+                secondDist = d;
+                secondId = i;
+            }
+        }
+        edgeDist = secondDist - bestDist;
+        boundaryMask = exp(-edgeDist * 52.0);
     }
 
     Plate pA = plateBuf.plates[bestId];
     Plate pB = plateBuf.plates[secondId];
-    float edgeDist = secondDist - bestDist;
-    float boundaryMask = exp(-edgeDist * 52.0);
 
     // Relative convergence along normal from A -> B
     vec2 pAuv = pA.seedVel.xy;
@@ -140,7 +168,7 @@ void main() {
     float nLen = max(length(nAB), 1e-4);
     nAB /= nLen;
     vec2 relVel = pA.seedVel.zw - pB.seedVel.zw;
-    float convergence = dot(relVel, nAB) * 40.0; // >0 convergent, <0 divergent
+    float convergence = (secondId == bestId) ? 0.0 : dot(relVel, nAB) * 40.0; // >0 convergent, <0 divergent
 
     // Multi-octave continental noise
     float contNoise = periodicFbm(uv, 6.0, seed + 211u);
@@ -189,9 +217,10 @@ void main() {
         uplift = boundaryMask * divStr * 0.25;
     }
 
-    // Mantle plumes / hotspots
+    // Mantle plumes / hotspots (amplified by blueprint hotspot seeds when active)
     float plumeField = periodicFbm(uv + vec2(0.41, 0.73), 8.0, seed + 997u);
-    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * 0.85 + magma * 0.45;
+    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * 0.85 + magma * 0.45 + hotspotBoost * 0.95;
+    magma = max(magma, hotspotBoost * 0.62);
     float lithoTemp = clamp(0.25 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
 
     // Seafloor age proxy (young at ridges, old in deep abyss)

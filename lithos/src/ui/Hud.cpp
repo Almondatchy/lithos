@@ -234,9 +234,21 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     y += 30.0f;
     textField(r, st, TextFieldId::SnapshotPath, lx, y, colW, 28.0f, st.config.snapshotText, "lithos_world.bin");
     y += 40.0f;
-    r.pushText(lx, y, 1.0f, kTextMuted,
+    r.pushText(lx, y, 1.05f, kTextMuted, "SIMULATION SPEED MULTIPLIER");
+    y += 16.0f;
+    float spW = (colW - float(kSimSpeedPresets.size() - 1) * 5.0f) / float(kSimSpeedPresets.size());
+    for (uint32_t i = 0; i < uint32_t(kSimSpeedPresets.size()); ++i) {
+        float sp = kSimSpeedPresets[i];
+        bool active = (std::fabs(st.config.draft.simSpeed - sp) < 0.01f);
+        if (button(r, st, lx + float(i) * (spW + 5.0f), y, spW, 24.0f,
+                   simSpeedLabel(sp), active, true, 0.98f)) {
+            st.config.draft.simSpeed = sp;
+        }
+    }
+    y += 30.0f;
+    r.pushText(lx, y, 0.95f, kTextMuted,
                (st.config.activeBackendKind == BackendKind::CPU)
-                   ? "CPU FALLBACK DEFAULT: 512x256 (GPU SAVED)"
+                   ? "CPU DEFAULT: 512x256 (GPU SAVED)"
                    : "DEFAULT GPU PROFILE: 2048x1024");
 
     // ---------------- RIGHT COLUMN: BACKEND & DISPLAY ----------------
@@ -328,8 +340,11 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     float footY = cy + cardH - 54.0f;
     r.pushRect(cx, footY - 12.0f, cardW, 1.0f, kBorder);
 
-    if (button(r, st, lx, footY, 126.0f, 34.0f, "RESET DEFAULTS", false, true, 1.05f)) {
+    if (button(r, st, lx, footY, 126.0f, 34.0f, "RESET DEFAULTS", false, true, 1.02f)) {
         st.config.defaultsRequested = true;
+    }
+    if (button(r, st, lx + 134.0f, footY, 126.0f, 34.0f, "DESIGN WORLD", false, true, 1.02f)) {
+        st.config.designWorldRequested = true;
     }
 
     if (isLauncher) {
@@ -415,15 +430,19 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         st.showToast(std::string("Time Regime: ") + std::string(regimeName(st.regime)));
     }
     cx += 66.0f;
-    slider(r, st, 100, cx, 7.0f, 92.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.2fx");
-    cx += 106.0f;
+    if (button(r, st, cx, 8.0f, 48.0f, 28.0f, simSpeedLabel(st.simSpeed), st.simSpeed > 1.01f || st.simSpeed < 0.99f, false, 1.02f)) {
+        st.cycleSimSpeedRequested = true;
+    }
+    cx += 54.0f;
+    slider(r, st, 100, cx, 7.0f, 84.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.2fx");
+    cx += 96.0f;
 
     // 8 Diagnostic View Lenses
     for (uint32_t i = 0; i < kLensCount; ++i) {
         ViewLens l = ViewLens(i);
         const char* nm = lensName(l).data();
         float bw = 52.0f;
-        if (cx + bw > viewW - 392.0f) break; // keep clear room for right action buttons + backend badge
+        if (cx + bw > viewW - 460.0f) break; // keep clear room for right action buttons + backend badge
         if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 1.0f)) {
             st.activeLens = l;
         }
@@ -459,6 +478,10 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     if (button(r, st, rx, 8.0f, 60.0f, 28.0f, "CLIMATE", st.toggles.climatePanelOpen, true, 1.02f)) {
         st.toggles.climatePanelOpen = !st.toggles.climatePanelOpen;
     }
+    rx -= 68.0f;
+    if (button(r, st, rx, 8.0f, 64.0f, 28.0f, "BLUEPRNT", false, true, 0.95f)) {
+        st.openBlueprintRequested = true;
+    }
 
     // ------------------------------------------------------------------
     // 2. LEFT TOOL RAIL — God-Mode Brushes & Layer Toggles
@@ -480,11 +503,18 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
 
     for (uint32_t i = 0; i < kBrushCount; ++i) {
         BrushTool bt = BrushTool(i);
-        if (button(r, st, railX + 8.0f, ty, railW - 16.0f, 24.0f, brushName(bt).data(),
+#if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
+        const float bh = 30.0f;
+        const float step = 33.0f;
+#else
+        const float bh = 24.0f;
+        const float step = 27.0f;
+#endif
+        if (button(r, st, railX + 8.0f, ty, railW - 16.0f, bh, brushName(bt).data(),
                    st.activeBrush == bt, i == 0, 1.05f)) {
             st.activeBrush = bt;
         }
-        ty += 27.0f;
+        ty += step;
     }
 
     ty += 6.0f;

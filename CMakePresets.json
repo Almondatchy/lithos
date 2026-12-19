@@ -45,12 +45,53 @@
         "CMAKE_BUILD_TYPE": "Release",
         "LITHOS_FETCH_SDL3": "ON"
       }
+    },
+    {
+      "name": "win-msvc-release",
+      "displayName": "Windows x64 Release (MSVC)",
+      "description": "Native Windows x64 build using Visual Studio 2022 MSVC and FetchContent SDL3",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/win-msvc",
+      "cacheVariables": {
+        "LITHOS_FETCH_SDL3": "ON",
+        "LITHOS_ENABLE_VULKAN": "ON"
+      }
+    },
+    {
+      "name": "win-mingw-release",
+      "displayName": "Windows x64 Release (MinGW-w64)",
+      "description": "Cross-compile Windows x64 binary from Linux using MinGW-w64 and FetchContent SDL3",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/win-mingw",
+      "toolchainFile": "${sourceDir}/cmake/mingw-w64-x86_64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITHOS_FETCH_SDL3": "ON",
+        "LITHOS_ENABLE_VULKAN": "ON"
+      }
+    },
+    {
+      "name": "android-lite",
+      "displayName": "Android Lite (CPU Touch)",
+      "description": "Lean CPU-only Android NDK preset (512x256 default, landscape touch UI)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/android-lite",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LITHOS_ANDROID_LITE": "ON",
+        "LITHOS_ENABLE_VULKAN": "OFF",
+        "LITHOS_FETCH_SDL3": "ON"
+      }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
     { "name": "debug", "configurePreset": "debug" },
     { "name": "asan", "configurePreset": "asan" },
-    { "name": "fetch-sdl3", "configurePreset": "fetch-sdl3" }
+    { "name": "fetch-sdl3", "configurePreset": "fetch-sdl3" },
+    { "name": "win-msvc-release", "configurePreset": "win-msvc-release", "configuration": "Release" },
+    { "name": "win-mingw-release", "configurePreset": "win-mingw-release" },
+    { "name": "android-lite", "configurePreset": "android-lite" }
   ]
 }

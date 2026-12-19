@@ -39,6 +39,7 @@ inline Vec3f norm3(Vec3f a) {
 }
 
 inline int wrapX(int x, int W) {
+    if ((W & (W - 1)) == 0) return x & (W - 1);
     int r = x % W;
     return (r < 0) ? (r + W) : r;
 }
@@ -49,17 +50,31 @@ inline const Vec4f& fetch(const std::vector<Vec4f>& buf, int x, int y, int W, in
 }
 
 inline Vec4f sampleBilinear(const std::vector<Vec4f>& buf, float u, float v, int W, int H) {
-    float px = u * float(W) - 0.5f;
-    float py = v * float(H) - 0.5f;
-    int ix = int(std::floor(px));
-    int iy = int(std::floor(py));
-    float fx = px - float(ix);
-    float fy = py - float(iy);
-    Vec4f a = fetch(buf, ix, iy, W, H);
-    Vec4f b = fetch(buf, ix + 1, iy, W, H);
-    Vec4f c = fetch(buf, ix, iy + 1, W, H);
-    Vec4f d = fetch(buf, ix + 1, iy + 1, W, H);
-    return mix4(mix4(a, b, fx), mix4(c, d, fx), fy);
+    const float px = u * float(W) - 0.5f;
+    const float py = v * float(H) - 0.5f;
+    const int ix = int(std::floor(px));
+    const int iy = int(std::floor(py));
+    const float fx = px - float(ix);
+    const float fy = py - float(iy);
+    const int x0 = wrapX(ix, W);
+    const int x1 = wrapX(ix + 1, W);
+    const int y0 = clampY(iy, H);
+    const int y1 = clampY(iy + 1, H);
+    const Vec4f* r0 = buf.data() + size_t(y0) * size_t(W);
+    const Vec4f* r1 = buf.data() + size_t(y1) * size_t(W);
+    const Vec4f& a = r0[x0];
+    const Vec4f& b = r0[x1];
+    const Vec4f& c = r1[x0];
+    const Vec4f& d = r1[x1];
+    const float ix1 = 1.0f - fx;
+    const float iy1 = 1.0f - fy;
+    const float w00 = ix1 * iy1, w10 = fx * iy1, w01 = ix1 * fy, w11 = fx * fy;
+    return {
+        a.x * w00 + b.x * w10 + c.x * w01 + d.x * w11,
+        a.y * w00 + b.y * w10 + c.y * w01 + d.y * w11,
+        a.z * w00 + b.z * w10 + c.z * w01 + d.z * w11,
+        a.w * w00 + b.w * w10 + c.w * w01 + d.w * w11
+    };
 }
 
 inline const Vec4f& sampleNearest(const std::vector<Vec4f>& buf, float u, float v, int W, int H) {
@@ -276,25 +291,133 @@ CpuBackend::~CpuBackend() {
     shutdown();
 }
 
+void CpuBackend::startThreadPool(uint32_t numThreads) {
+    stopThreadPool();
+    numThreads_ = std::max(1u, numThreads);
+    if (numThreads_ <= 1) return;
+    poolStop_ = false;
+    uint32_t workerCount = numThreads_ - 1u;
+    workers_.reserve(workerCount);
+    for (uint32_t tid = 0; tid < workerCount; ++tid) {
+        workers_.emplace_back([this, tid]() {
+            uint64_t seenEpoch = 0;
+            for (;;) {
+                std::function<void(int, int)> task;
+                int y0 = 0, y1 = 0;
+                {
+                    std::unique_lock<std::mutex> lock(poolMutex_);
+                    poolWorkCv_.wait(lock, [&]() { return poolStop_ || poolEpoch_ != seenEpoch; });
+                    if (poolStop_) return;
+                    seenEpoch = poolEpoch_;
+                    if (tid < poolActiveWorkers_) {
+                        y0 = int(tid) * poolChunk_;
+                        y1 = std::min(poolHeight_, y0 + poolChunk_);
+                        task = poolTask_;
+                    }
+                }
+                if (task && y0 < y1) {
+                    task(y0, y1);
+                }
+                if (tid < poolActiveWorkers_) {
+                    std::lock_guard<std::mutex> lock(poolMutex_);
+                    if (poolRemaining_ > 0 && --poolRemaining_ == 0) {
+                        poolDoneCv_.notify_one();
+                    }
+                }
+            }
+        });
+    }
+}
+
+void CpuBackend::stopThreadPool() {
+    if (workers_.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        poolStop_ = true;
+    }
+    poolWorkCv_.notify_all();
+    for (auto& th : workers_) {
+        if (th.joinable()) th.join();
+    }
+    workers_.clear();
+}
+
 template <typename Fn>
 void CpuBackend::parallelRows(int height, Fn&& fn) const {
-    uint32_t threads = std::min<uint32_t>(numThreads_, uint32_t(std::max(1, height)));
-    if (threads <= 1 || height < 32) {
+    if (height <= 0) return;
+    if (workers_.empty() || height < 32) {
         fn(0, height);
         return;
     }
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1);
-    int chunk = (height + int(threads) - 1) / int(threads);
-    for (uint32_t t = 0; t + 1 < threads; ++t) {
-        int y0 = int(t) * chunk;
-        int y1 = std::min(height, y0 + chunk);
-        if (y0 >= y1) break;
-        pool.emplace_back([y0, y1, &fn]() { fn(y0, y1); });
+    uint32_t threads = std::min<uint32_t>(numThreads_, uint32_t(height));
+    if (threads <= 1) {
+        fn(0, height);
+        return;
     }
-    int lastY0 = int(threads - 1) * chunk;
-    if (lastY0 < height) fn(lastY0, height);
-    for (auto& th : pool) th.join();
+    int chunk = (height + int(threads) - 1) / int(threads);
+    uint32_t bgWorkers = threads - 1u;
+    {
+        std::lock_guard<std::mutex> lock(poolMutex_);
+        poolTask_ = [&](int y0, int y1) { fn(y0, y1); };
+        poolHeight_ = height;
+        poolChunk_ = chunk;
+        poolActiveWorkers_ = bgWorkers;
+        poolRemaining_ = bgWorkers;
+        ++poolEpoch_;
+    }
+    poolWorkCv_.notify_all();
+
+    int mainY0 = int(bgWorkers) * chunk;
+    if (mainY0 < height) {
+        fn(mainY0, height);
+    }
+
+    std::unique_lock<std::mutex> lock(poolMutex_);
+    poolDoneCv_.wait(lock, [&]() { return poolRemaining_ == 0; });
+    poolTask_ = nullptr;
+}
+
+void CpuBackend::buildStaticLuts() {
+    if (stormNoiseLut_.empty()) {
+        stormNoiseLut_.resize(size_t(kStormLutW) * size_t(kStormLutH));
+        for (int y = 0; y < kStormLutH; ++y) {
+            float v = (float(y) + 0.5f) / float(kStormLutH);
+            for (int x = 0; x < kStormLutW; ++x) {
+                float u = (float(x) + 0.5f) / float(kStormLutW);
+                stormNoiseLut_[size_t(y) * size_t(kStormLutW) + size_t(x)] = stormNoise(u, v, 0.0f);
+            }
+        }
+    }
+    if (ditherLut_.empty()) {
+        ditherLut_.resize(256u * 256u);
+        for (int y = 0; y < 256; ++y) {
+            for (int x = 0; x < 256; ++x) {
+                float s = fractf(std::sin(float(x) * 12.9898f + float(y) * 78.233f) * 43758.5453f);
+                ditherLut_[size_t(y) * 256u + size_t(x)] = uint8_t(clampf(s, 0.0f, 1.0f) * 255.0f + 0.5f);
+            }
+        }
+    }
+}
+
+void CpuBackend::rebuildLatLut() {
+    latLut_.resize(gridH_);
+    for (uint32_t y = 0; y < gridH_; ++y) {
+        float v = (float(y) + 0.5f) / float(gridH_);
+        float sLat = (v - 0.5f) * kPi;
+        float absLat = std::abs(sLat);
+        latLut_[y].sLat = sLat;
+        latLut_[y].absLat = absLat;
+        latLut_[y].corSign = (sLat >= 0.0f) ? -1.0f : 1.0f;
+        latLut_[y].polarThin = mixf(1.0f, 0.72f, smoothstepf(1.1f, 1.5f, absLat));
+    }
+}
+
+float CpuBackend::sampleStormLut(float u, float v, float t) const {
+    float su = u + t * (0.25f / 14.0f);
+    su -= std::floor(su);
+    int x = int(su * float(kStormLutW)) & (kStormLutW - 1);
+    int y = std::clamp(int(v * float(kStormLutH)), 0, kStormLutH - 1);
+    return stormNoiseLut_[size_t(y) * size_t(kStormLutW) + size_t(x)];
 }
 
 bool CpuBackend::initDevice(const char* title, int width, int height, bool fullscreen,
@@ -327,6 +450,8 @@ bool CpuBackend::initDevice(const char* title, int width, int height, bool fulls
 
     const char* rName = SDL_GetRendererName(sdlRenderer_);
     numThreads_ = std::clamp(std::thread::hardware_concurrency(), 1u, 16u);
+    startThreadPool(numThreads_);
+    buildStaticLuts();
     driverName_ = std::string("CPU (") + std::to_string(numThreads_) + "T, " + (rName ? rName : "sw") + ")";
     std::printf("[Lithos][CPU] Initialized %s | video=%s\n",
                 driverName_.c_str(),
@@ -340,6 +465,7 @@ bool CpuBackend::initDevice(const char* title, int width, int height, bool fulls
 }
 
 void CpuBackend::shutdown() {
+    stopThreadPool();
     if (fbTex_) { SDL_DestroyTexture(fbTex_); fbTex_ = nullptr; }
     if (sdlRenderer_) { SDL_DestroyRenderer(sdlRenderer_); sdlRenderer_ = nullptr; }
     if (window_) { SDL_DestroyWindow(window_); window_ = nullptr; SDL_Quit(); }
@@ -367,6 +493,10 @@ PresentModePref CpuBackend::setPresentMode(PresentModePref requested) {
     return (vsync == 0) ? PresentModePref::Immediate : PresentModePref::VSync;
 }
 
+void CpuBackend::setWorldBlueprint(const WorldBlueprint* blueprint) {
+    blueprint_ = blueprint;
+}
+
 void CpuBackend::allocateSim() {
     size_t n = size_t(gridW_) * size_t(gridH_);
     crust_.resize(n);
@@ -377,6 +507,8 @@ void CpuBackend::allocateSim() {
     cloud_.resize(n);
     normalBiome_.assign(n, Vec4f{});
     sliceCols_.assign(kSliceSamples, GpuSliceColumn{});
+    buildStaticLuts();
+    rebuildLatLut();
 }
 
 void CpuBackend::generatePlates(uint32_t seed) {
@@ -423,43 +555,81 @@ bool CpuBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const Cli
 }
 
 void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
-    generatePlates(seed);
+    const bool useBp = (blueprint_ != nullptr && blueprint_->active && blueprint_->numPlates() > 0);
+    if (useBp) {
+        numPlates_ = std::min(blueprint_->numPlates(), kMaxPlates);
+        plates_.assign(kMaxPlates, GpuPlate{});
+        for (uint32_t i = 0; i < numPlates_; ++i) {
+            plates_[i] = blueprint_->plates()[i];
+        }
+    } else {
+        generatePlates(seed);
+    }
     const int W = int(gridW_), H = int(gridH_);
     const float co2 = climate.greenhouseCO2;
 
     parallelRows(H, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             float v = (float(y) + 0.5f) / float(H);
+            int bpY = std::clamp(int(v * float(kBlueprintH)), 0, int(kBlueprintH) - 1);
             for (int x = 0; x < W; ++x) {
                 float u = (float(x) + 0.5f) / float(W);
                 size_t idx = size_t(y) * size_t(W) + size_t(x);
 
-                float warpX = (periodicFbm(u + 0.17f, v + 0.31f, 6.0f, seed + 17u) - 0.5f) * 0.085f;
-                float warpY = (periodicFbm(u + 0.63f, v + 0.09f, 6.0f, seed + 53u) - 0.5f) * 0.065f;
-                float wux = fractf(u + warpX + 1.0f);
-                float wvy = clampf(v + warpY, 0.001f, 0.999f);
-
                 uint32_t bestId = 0, secondId = 0;
                 float bestDist = 1e9f, secondDist = 1e9f;
-                for (uint32_t i = 0; i < numPlates_; ++i) {
-                    float d = sphereWrapDist(wux, wvy, plates_[i].seedU, plates_[i].seedV);
-                    if (d < bestDist) {
-                        secondDist = bestDist; secondId = bestId;
-                        bestDist = d; bestId = i;
-                    } else if (d < secondDist) {
-                        secondDist = d; secondId = i;
+                float edgeDist = 0.08f;
+                float bMask = 0.0f;
+                float hotspotBoost = 0.0f;
+
+                if (useBp) {
+                    int bpX = int(u * float(kBlueprintW)) & int(kBlueprintW - 1u);
+                    size_t bi = size_t(bpY) * size_t(kBlueprintW) + size_t(bpX);
+                    bestId = std::min<uint32_t>(blueprint_->plateIds()[bi], numPlates_ - 1u);
+                    bMask = blueprint_->borderMask()[bi] ? 0.92f : 0.0f;
+                    // Check small radius around bp cell for smooth boundary stress & neighbor plate
+                    secondId = bestId;
+                    for (int dy = -3; dy <= 3 && secondId == bestId; ++dy) {
+                        int yy = std::clamp(bpY + dy, 0, int(kBlueprintH) - 1);
+                        for (int dx = -3; dx <= 3; ++dx) {
+                            int xx = (bpX + dx + int(kBlueprintW)) & int(kBlueprintW - 1u);
+                            uint32_t nb = std::min<uint32_t>(blueprint_->plateIds()[size_t(yy) * kBlueprintW + size_t(xx)], numPlates_ - 1u);
+                            if (nb != bestId) {
+                                secondId = nb;
+                                float d = std::hypot(float(dx), float(dy)) / 4.25f;
+                                bMask = std::max(bMask, clampf(1.0f - d, 0.0f, 1.0f) * 0.85f);
+                                break;
+                            }
+                        }
                     }
+                    edgeDist = (1.0f - bMask) * 0.14f;
+                    hotspotBoost = float(blueprint_->hotspotField()[bi]) / 255.0f;
+                } else {
+                    float warpX = (periodicFbm(u + 0.17f, v + 0.31f, 6.0f, seed + 17u) - 0.5f) * 0.085f;
+                    float warpY = (periodicFbm(u + 0.63f, v + 0.09f, 6.0f, seed + 53u) - 0.5f) * 0.065f;
+                    float wux = fractf(u + warpX + 1.0f);
+                    float wvy = clampf(v + warpY, 0.001f, 0.999f);
+
+                    for (uint32_t i = 0; i < numPlates_; ++i) {
+                        float d = sphereWrapDist(wux, wvy, plates_[i].seedU, plates_[i].seedV);
+                        if (d < bestDist) {
+                            secondDist = bestDist; secondId = bestId;
+                            bestDist = d; bestId = i;
+                        } else if (d < secondDist) {
+                            secondDist = d; secondId = i;
+                        }
+                    }
+                    edgeDist = secondDist - bestDist;
+                    bMask = std::exp(-edgeDist * 52.0f);
                 }
 
                 const GpuPlate& pA = plates_[bestId];
                 const GpuPlate& pB = plates_[secondId];
-                float edgeDist = secondDist - bestDist;
-                float bMask = std::exp(-edgeDist * 52.0f);
                 float du = pB.seedU - pA.seedU; du -= std::floor(du + 0.5f);
                 float nx = du * 2.0f, ny = pB.seedV - pA.seedV;
                 float nl = std::max(std::hypot(nx, ny), 1e-4f);
                 nx /= nl; ny /= nl;
-                float conv = ((pA.velU - pB.velU) * nx + (pA.velV - pB.velV) * ny) * 40.0f;
+                float conv = (secondId == bestId) ? 0.0f : ((pA.velU - pB.velU) * nx + (pA.velV - pB.velV) * ny) * 40.0f;
 
                 float contNoise = periodicFbm(u, v, 6.0f, seed + 211u);
                 float detailNoise = periodicFbm(u, v, 24.0f, seed + 409u);
@@ -467,6 +637,10 @@ void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
                 float lat = std::abs(v - 0.5f) * 2.0f;
 
                 float contScore = pA.continentalBias * 0.56f + contNoise * 0.52f + (detailNoise - 0.5f) * 0.16f - 0.12f;
+                if (useBp) {
+                    // Respect user's continental vs. oceanic choices much more decisively
+                    contScore = (pA.isContinental > 0.5f ? 0.72f : 0.18f) + (contNoise - 0.5f) * 0.28f + (detailNoise - 0.5f) * 0.14f;
+                }
                 contScore += smoothstepf(0.75f, 1.0f, lat) * 0.08f * (detailNoise - 0.35f);
 
                 float contMask = smoothstepf(0.46f, 0.56f, contScore);
@@ -496,7 +670,12 @@ void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
                 }
 
                 float plume = periodicFbm(u + 0.41f, v + 0.73f, 8.0f, seed + 997u);
-                float mHeat = smoothstepf(0.68f, 0.88f, plume) * 0.85f + magma * 0.45f;
+                float mHeat = smoothstepf(0.68f, 0.88f, plume) * (useBp ? 0.35f : 0.85f) + magma * 0.45f + hotspotBoost * 1.15f;
+                if (hotspotBoost > 0.15f) {
+                    magma = clampf(magma + hotspotBoost * 0.85f, 0.0f, 1.4f);
+                    contThick += hotspotBoost * 8.0f;
+                    uplift += hotspotBoost * 0.35f;
+                }
                 float lithoT = clampf(0.25f + 0.55f * mHeat + (1.0f - contMask) * 0.12f, 0.0f, 1.0f);
                 float age = mixf(clampf(edgeDist * 5.2f + detailNoise * 0.15f, 0.02f, 0.98f), 0.75f, contMask);
                 if (conv < -0.05f) age *= smoothstepf(0.0f, 0.09f, edgeDist);
@@ -808,66 +987,80 @@ void CpuBackend::stepWeatherPass(const SimUniforms& u) {
     const auto& inC = crust_.curr(); const auto& inT = tectonic_.curr();
     const auto& inA = atmo_.curr();  const auto& inL = climate_.curr(); const auto& inCL = cloud_.curr();
     auto& outA = atmo_.prev(); auto& outL = climate_.prev(); auto& outCL = cloud_.prev();
+    const float subLat = std::sin(u.seasonPhase) * u.axialTiltRad;
+    const float co2Boost = 9.5f * std::log(std::max(0.15f, u.greenhouseCO2));
+    const float adv = dtW * 0.014f;
+    const float advCld = adv * 1.15f;
+    const float pBlend = clampf(dtW * 0.35f, 0.0f, 0.5f);
+    const float wBlend = clampf(dtW * 0.42f, 0.0f, 0.6f);
+    const float rBlend = clampf(dtW * 0.45f, 0.0f, 0.6f);
+    const float rivBlend = clampf(dtW * 0.22f, 0.0f, 0.5f);
+    const float cB = clampf(dtW * 0.38f, 0.0f, 0.5f);
+    const float invW = 1.0f / float(W);
+    const float invH = 1.0f / float(H);
 
     parallelRows(H, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
-            float v = (float(y) + 0.5f) / float(H);
-            float sLat = (v - 0.5f) * kPi;
-            float subLat = std::sin(u.seasonPhase) * u.axialTiltRad;
-            float effLat = clampf(sLat - subLat, -kPi * 0.5f, kPi * 0.5f);
-            float absLat = std::abs(sLat);
-            float shiftedAbs = std::abs(sLat - subLat * 0.6f);
-            float corSign = (sLat >= 0.0f) ? -1.0f : 1.0f;
-            float insol = u.solarLuminosity * std::max(0.05f, std::cos(effLat));
-            float co2Boost = 9.5f * std::log(std::max(0.15f, u.greenhouseCO2));
-            float beltP = 0.5f - 0.17f * std::cos(shiftedAbs * 6.0f);
-            float tWU = -std::cos(shiftedAbs * 3.0f) * 0.58f;
-            float tWV = -std::sin((sLat - subLat * 0.5f) * 6.0f) * 0.22f;
-            float itcz = std::exp(-std::pow((sLat - subLat * 0.7f) * 5.0f, 2.0f)) * 0.22f;
-            float polarThin = mixf(1.0f, 0.72f, smoothstepf(1.1f, 1.5f, absLat));
+            const float v = (float(y) + 0.5f) * invH;
+            const LatLutRow& lr = latLut_[size_t(y)];
+            const float sLat = lr.sLat;
+            const float effLat = clampf(sLat - subLat, -kPi * 0.5f, kPi * 0.5f);
+            const float shiftedAbs = std::abs(sLat - subLat * 0.6f);
+            const float corSign = lr.corSign;
+            const float insol = u.solarLuminosity * std::max(0.05f, std::cos(effLat));
+            const float beltP = 0.5f - 0.17f * std::cos(shiftedAbs * 6.0f);
+            const float tWU = -std::cos(shiftedAbs * 3.0f) * 0.58f;
+            const float tWV = -std::sin((sLat - subLat * 0.5f) * 6.0f) * 0.22f;
+            const float itczArg = (sLat - subLat * 0.7f) * 5.0f;
+            const float itcz = std::exp(-(itczArg * itczArg)) * 0.22f;
+            const float polarThin = lr.polarThin;
 
+            const size_t rowBase = size_t(y) * size_t(W);
             for (int x = 0; x < W; ++x) {
-                float uPos = (float(x) + 0.5f) / float(W);
-                size_t i = size_t(y) * size_t(W) + size_t(x);
+                const float uPos = (float(x) + 0.5f) * invW;
+                const size_t i = rowBase + size_t(x);
                 const Vec4f& c = inC[i]; const Vec4f& t = inT[i];
                 const Vec4f& aC = inA[i]; const Vec4f& lC = inL[i];
-                float elev = c.w - u.seaLevelOffset;
-                bool isOcean = (elev < 0.0f);
+                const float elev = c.w - u.seaLevelOffset;
+                const bool isOcean = (elev < 0.0f);
 
-                float adv = dtW * 0.014f;
-                Vec4f aAdv = sampleBilinear(inA, fractf(uPos - aC.x * adv + 1.0f), clampf(v - aC.y * adv, 0.001f, 0.999f), W, H);
-                Vec4f cAdv = sampleBilinear(inCL, fractf(uPos - aC.x * adv * 1.15f + 1.0f), clampf(v - aC.y * adv * 1.15f, 0.001f, 0.999f), W, H);
+                const float au = fractf(uPos - aC.x * adv + 1.0f);
+                const float av = clampf(v - aC.y * adv, 0.001f, 0.999f);
+                const Vec4f aAdv = sampleBilinear(inA, au, av, W, H);
+                const float cu = fractf(uPos - aC.x * advCld + 1.0f);
+                const float cv = clampf(v - aC.y * advCld, 0.001f, 0.999f);
+                const Vec4f cAdv = sampleBilinear(inCL, cu, cv, W, H);
 
-                float targetT = clampf((insol * 54.0f - 20.0f) + co2Boost - lC.z * (isOcean ? 7.5f : 10.5f) - std::max(0.0f, elev) * 6.4f + t.w * 4.2f, -65.0f, 58.0f);
-                float surfT = mixf(lC.x, targetT, clampf(dtW * 0.55f * (isOcean ? 0.55f : 1.0f), 0.0f, 0.6f));
+                const float targetT = clampf((insol * 54.0f - 20.0f) + co2Boost - lC.z * (isOcean ? 7.5f : 10.5f) - std::max(0.0f, elev) * 6.4f + t.w * 4.2f, -65.0f, 58.0f);
+                const float surfT = mixf(lC.x, targetT, clampf(dtW * 0.55f * (isOcean ? 0.55f : 1.0f), 0.0f, 0.6f));
 
-                float gPx = fetch(inA, x + 2, y, W, H).z - fetch(inA, x - 2, y, W, H).z;
-                float gPy = fetch(inA, x, y + 2, W, H).z - fetch(inA, x, y - 2, W, H).z;
-                float tP = beltP - (surfT - 10.0f) * 0.0028f * (isOcean ? 0.45f : 1.0f) + (stormNoise(uPos, v, u.simTimeSec) - 0.5f) * 0.14f;
-                float pres = mixf(aAdv.z, clampf(tP, 0.1f, 0.9f), clampf(dtW * 0.35f, 0.0f, 0.5f));
+                const float gPx = fetch(inA, x + 2, y, W, H).z - fetch(inA, x - 2, y, W, H).z;
+                const float gPy = fetch(inA, x, y + 2, W, H).z - fetch(inA, x, y - 2, W, H).z;
+                const float sNoise0 = sampleStormLut(uPos, v, u.simTimeSec);
+                const float tP = beltP - (surfT - 10.0f) * 0.0028f * (isOcean ? 0.45f : 1.0f) + (sNoise0 - 0.5f) * 0.14f;
+                const float pres = mixf(aAdv.z, clampf(tP, 0.1f, 0.9f), pBlend);
 
-                float geoX = -gPy * corSign * 2.2f - gPx * 0.9f;
-                float geoY =  gPx * corSign * 2.2f - gPy * 0.9f;
-                float wBlend = clampf(dtW * 0.42f, 0.0f, 0.6f);
-                float drag = 1.0f - smoothstepf(0.5f, 6.0f, elev) * 0.32f;
-                float nWx = clampf(mixf(aAdv.x, tWU + geoX, wBlend) * drag, -1.2f, 1.2f);
-                float nWy = clampf(mixf(aAdv.y, tWV + geoY, wBlend) * drag, -1.2f, 1.2f);
+                const float geoX = -gPy * corSign * 2.2f - gPx * 0.9f;
+                const float geoY =  gPx * corSign * 2.2f - gPy * 0.9f;
+                const float drag = 1.0f - smoothstepf(0.5f, 6.0f, elev) * 0.32f;
+                const float nWx = clampf(mixf(aAdv.x, tWU + geoX, wBlend) * drag, -1.2f, 1.2f);
+                const float nWy = clampf(mixf(aAdv.y, tWV + geoY, wBlend) * drag, -1.2f, 1.2f);
 
-                float eL = fetch(inC, x - 1, y, W, H).w, eR = fetch(inC, x + 1, y, W, H).w;
-                float eD = fetch(inC, x, y - 1, W, H).w, eU = fetch(inC, x, y + 1, W, H).w;
-                float wg = (nWx * (eR - eL) + nWy * (eU - eD)) * 0.5f;
-                float oro = std::max(0.0f, wg) * 2.2f;
-                float rShadow = std::max(0.0f, -wg) * 1.1f;
+                const float eL = fetch(inC, x - 1, y, W, H).w, eR = fetch(inC, x + 1, y, W, H).w;
+                const float eD = fetch(inC, x, y - 1, W, H).w, eU = fetch(inC, x, y + 1, W, H).w;
+                const float wg = (nWx * (eR - eL) + nWy * (eU - eD)) * 0.5f;
+                const float oro = std::max(0.0f, wg) * 2.2f;
+                const float rShadow = std::max(0.0f, -wg) * 1.1f;
 
                 float evap = 0.0f;
                 if (isOcean && lC.z < 0.7f) evap = (0.14f + 0.55f * smoothstepf(-5.0f, 32.0f, surfT)) * dtW * 0.35f;
                 else if (!isOcean && lC.w > 0.05f) evap = std::min(0.15f, lC.w * 0.12f) * dtW * 0.25f;
 
-                float convLift = std::max(0.0f, 0.52f - pres) * 1.8f + itcz;
+                const float convLift = std::max(0.0f, 0.52f - pres) * 1.8f + itcz;
                 float moist = aAdv.w + evap;
-                float pRate = clampf(moist * (0.28f + convLift + oro - rShadow * 0.55f), 0.0f, 1.0f);
+                const float pRate = clampf(moist * (0.28f + convLift + oro - rShadow * 0.55f), 0.0f, 1.0f);
                 moist = clampf(moist - pRate * dtW * 0.28f, 0.02f, 1.4f);
-                float precip = mixf(lC.y, pRate, clampf(dtW * 0.45f, 0.0f, 0.6f));
+                const float precip = mixf(lC.y, pRate, rBlend);
 
                 float ice = lC.z;
                 if (surfT < 0.0f) ice = clampf(ice + smoothstepf(0.0f, -12.0f, surfT) * (0.25f + 0.75f * precip) * (dtW * 0.08f), 0.0f, 1.0f);
@@ -881,11 +1074,10 @@ void CpuBackend::stepWeatherPass(const SimUniforms& u) {
                     if (eD > c.w + 0.005f) inflow += fetch(inL, x, y - 1, W, H).w * 0.35f;
                     if (eU > c.w + 0.005f) inflow += fetch(inL, x, y + 1, W, H).w * 0.35f;
                 }
-                float river = mixf(lC.w, (elev > 0.0f) ? clampf(precip * 0.28f + inflow * 0.88f, 0.0f, 1.5f) : 0.0f, clampf(dtW * 0.22f, 0.0f, 0.5f));
+                const float river = mixf(lC.w, (elev > 0.0f) ? clampf(precip * 0.28f + inflow * 0.88f, 0.0f, 1.5f) : 0.0f, rivBlend);
 
-                float tLow = clampf(precip * 0.95f + std::max(0.0f, moist - 0.35f) * 0.65f - rShadow * 0.3f, 0.0f, 1.0f);
-                float tHigh = clampf(smoothstepf(0.42f, 0.78f, stormNoise(uPos + 0.19f, v + 0.43f, u.simTimeSec * 0.7f)) * (0.25f + 0.75f * clampf(moist, 0.0f, 1.0f)) + convLift * 0.35f, 0.0f, 1.0f);
-                float cB = clampf(dtW * 0.38f, 0.0f, 0.5f);
+                const float tLow = clampf(precip * 0.95f + std::max(0.0f, moist - 0.35f) * 0.65f - rShadow * 0.3f, 0.0f, 1.0f);
+                const float tHigh = clampf(smoothstepf(0.42f, 0.78f, sampleStormLut(uPos + 0.19f, v + 0.43f, u.simTimeSec * 0.7f)) * (0.25f + 0.75f * clampf(moist, 0.0f, 1.0f)) + convLift * 0.35f, 0.0f, 1.0f);
 
                 outA[i]  = { nWx, nWy, pres, moist };
                 outL[i]  = { surfT, precip, ice, river };
@@ -1104,15 +1296,48 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
     const Vec3f sunDir = norm3(v3(u.sunDirX, u.sunDirY, u.sunDirZ));
     const float aGeo = clampf(u.interpGeoAlpha, 0.0f, 1.0f);
     const float aWth = clampf(u.interpWeatherAlpha, 0.0f, 1.0f);
-    const float wSum = std::max(0.0001f, u.lensW0[0] + u.lensW0[1] + u.lensW0[2] + u.lensW0[3] +
-                                         u.lensW1[0] + u.lensW1[1] + u.lensW1[2] + u.lensW1[3]);
-    const float pxU = 1.5f / float(W), pxV = 1.5f / float(H);
+    const bool blendGeo = (aGeo < 0.999f);
+    const bool blendWth = (aWth < 0.999f);
+    const bool needRelief = (u.lensW0[0] > 0.005f);
+    const bool needTect   = (u.lensW0[1] > 0.005f);
+    const bool needElev   = (u.lensW0[2] > 0.005f);
+    const bool needTemp   = (u.lensW0[3] > 0.005f);
+    const bool needRain   = (u.lensW1[0] > 0.005f);
+    const bool needWind   = (u.lensW1[1] > 0.005f);
+    const bool needCrust  = (u.lensW1[2] > 0.005f);
+    const bool needMagma  = (u.lensW1[3] > 0.005f);
+    const bool needBounds = (u.showBoundaries > 0.5f || u.lensW0[1] > 0.01f);
+    const bool needClouds = (needRelief && u.showClouds > 0.5f);
+    const bool needAtmo   = needWind;
+    const bool needClim   = (needRelief || needTemp || needRain);
+    const bool needMant   = true; // needed for seismic pulse overlay
+
+    const float invWSum = 1.0f / std::max(0.0001f, u.lensW0[0] + u.lensW0[1] + u.lensW0[2] + u.lensW0[3] +
+                                                   u.lensW1[0] + u.lensW1[1] + u.lensW1[2] + u.lensW1[3]);
+    const float invFbW = 1.0f / float(fbW);
+    const float invFbH = 1.0f / float(fbH);
+    const float halfSpanU = 0.5f * spanU;
+    const float halfSpanV = 0.5f * spanV;
+    const float seisPulse = 0.65f + 0.35f * std::sin(u.timeSec * 14.0f);
+    const float timeFlick = u.timeSec * 7.0f;
+
+    const auto& crustC = crust_.curr();
+    const auto& crustP = crust_.prev();
+    const auto& tectC  = tectonic_.curr();
+    const auto& tectP  = tectonic_.prev();
+    const auto& mantC  = mantle_.curr();
+    const auto& atmoC  = atmo_.curr();
+    const auto& atmoP  = atmo_.prev();
+    const auto& climC  = climate_.curr();
+    const auto& climP  = climate_.prev();
+    const auto& cldC   = cloud_.curr();
+    const auto& cldP   = cloud_.prev();
 
     parallelRows(fbH, [&](int y0, int y1) {
         for (int py = y0; py < y1; ++py) {
-            float sv = (float(py) + 0.5f) / float(fbH);
+            float sv = (float(py) + 0.5f) * invFbH;
             float ndcY = (1.0f - sv) * 2.0f - 1.0f;
-            float mapV = u.camCenterV + ndcY * 0.5f * spanV;
+            float mapV = u.camCenterV + ndcY * halfSpanV;
             uint32_t* row = framebuffer_.data() + size_t(py) * size_t(fbW);
 
             if (mapV < 0.0f || mapV > 1.0f) {
@@ -1123,52 +1348,84 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
                 continue;
             }
 
+            const float syV = (sv - 0.5f) * (sv - 0.5f);
+            const int nearY = clampY(int(mapV * float(H)), H);
+            const int nearY1 = clampY(nearY + 1, H);
+            const int dithY = (int(mapV * 256.0f) & 255) << 8;
+
             for (int px = 0; px < fbW; ++px) {
-                float su = (float(px) + 0.5f) / float(fbW);
+                float su = (float(px) + 0.5f) * invFbW;
                 float ndcX = su * 2.0f - 1.0f;
-                float mapU = fractf(u.camCenterU + ndcX * 0.5f * spanU + 1.0f);
+                float mapU = u.camCenterU + ndcX * halfSpanU;
+                mapU -= std::floor(mapU);
 
-                Vec4f crust = mix4(sampleBilinear(crust_.prev(), mapU, mapV, W, H), sampleBilinear(crust_.curr(), mapU, mapV, W, H), aGeo);
-                const Vec4f& tectN = sampleNearest(tectonic_.curr(), mapU, mapV, W, H);
-                Vec4f tectS = mix4(sampleBilinear(tectonic_.prev(), mapU, mapV, W, H), sampleBilinear(tectonic_.curr(), mapU, mapV, W, H), aGeo);
-                Vec4f mant = sampleBilinear(mantle_.curr(), mapU, mapV, W, H);
-                Vec4f atmo = mix4(sampleBilinear(atmo_.prev(), mapU, mapV, W, H), sampleBilinear(atmo_.curr(), mapU, mapV, W, H), aWth);
-                Vec4f clim = mix4(sampleBilinear(climate_.prev(), mapU, mapV, W, H), sampleBilinear(climate_.curr(), mapU, mapV, W, H), aWth);
-                Vec4f cld  = mix4(sampleBilinear(cloud_.prev(), mapU, mapV, W, H), sampleBilinear(cloud_.curr(), mapU, mapV, W, H), aWth);
-                Vec4f nb   = sampleBilinear(normalBiome_, mapU, mapV, W, H);
+                const Vec4f crust = blendGeo
+                    ? mix4(sampleBilinear(crustP, mapU, mapV, W, H), sampleBilinear(crustC, mapU, mapV, W, H), aGeo)
+                    : sampleBilinear(crustC, mapU, mapV, W, H);
+                const int nearX = wrapX(int(mapU * float(W)), W);
+                const Vec4f& tectN = tectC[size_t(nearY) * size_t(W) + size_t(nearX)];
+                const Vec4f tectS = blendGeo
+                    ? mix4(sampleBilinear(tectP, mapU, mapV, W, H), sampleBilinear(tectC, mapU, mapV, W, H), aGeo)
+                    : sampleBilinear(tectC, mapU, mapV, W, H);
+                const Vec4f mant = needMant ? sampleBilinear(mantC, mapU, mapV, W, H) : Vec4f{};
+                const Vec4f atmo = needAtmo
+                    ? (blendWth ? mix4(sampleBilinear(atmoP, mapU, mapV, W, H), sampleBilinear(atmoC, mapU, mapV, W, H), aWth)
+                                : sampleBilinear(atmoC, mapU, mapV, W, H))
+                    : Vec4f{};
+                const Vec4f clim = needClim
+                    ? (blendWth ? mix4(sampleBilinear(climP, mapU, mapV, W, H), sampleBilinear(climC, mapU, mapV, W, H), aWth)
+                                : sampleBilinear(climC, mapU, mapV, W, H))
+                    : Vec4f{};
+                const Vec4f cld = needClouds
+                    ? (blendWth ? mix4(sampleBilinear(cldP, mapU, mapV, W, H), sampleBilinear(cldC, mapU, mapV, W, H), aWth)
+                                : sampleBilinear(cldC, mapU, mapV, W, H))
+                    : Vec4f{};
+                const Vec4f nb = sampleBilinear(normalBiome_, mapU, mapV, W, H);
 
-                float elev = crust.w - u.seaLevelOffset;
-                Vec3f n = norm3(v3(nb.x, nb.y, std::max(0.08f, nb.z)));
-                float ndl = clampf(dot3(n, sunDir), 0.0f, 1.0f);
-                float shade = (elev < 0.0f) ? (0.80f + 0.28f * ndl) : (0.42f + 0.72f * ndl);
+                const float elev = crust.w - u.seaLevelOffset;
+                const float nz = std::max(0.08f, nb.z);
+                const float invNL = 1.0f / std::sqrt(nb.x * nb.x + nb.y * nb.y + nz * nz);
+                const float ndl = clampf((nb.x * sunDir.x + nb.y * sunDir.y + nz * sunDir.z) * invNL, 0.0f, 1.0f);
+                const float shade = (elev < 0.0f) ? (0.80f + 0.28f * ndl) : (0.42f + 0.72f * ndl);
 
-                int pid = int(std::clamp(std::lround(tectN.x), 0l, long(numPlates_ - 1)));
+                int pid = int(tectN.x + 0.5f);
+                if (pid < 0) pid = 0;
+                else if (pid >= int(numPlates_)) pid = int(numPlates_) - 1;
+
                 float bEdge = 0.0f;
-                if (u.showBoundaries > 0.5f || u.lensW0[1] > 0.01f) {
-                    if (int(std::lround(sampleNearest(tectonic_.curr(), fractf(mapU + pxU), mapV, W, H).x)) != pid ||
-                        int(std::lround(sampleNearest(tectonic_.curr(), mapU, std::min(0.999f, mapV + pxV), W, H).x)) != pid) {
-                        bEdge = 1.0f;
-                    }
+                if (needBounds) {
+                    const int pidR = int(tectC[size_t(nearY) * size_t(W) + size_t(wrapX(nearX + 1, W))].x + 0.5f);
+                    const int pidD = int(tectC[size_t(nearY1) * size_t(W) + size_t(nearX)].x + 0.5f);
+                    if (pidR != pid || pidD != pid) bEdge = 1.0f;
                 }
 
                 Vec3f color{ 0, 0, 0 };
-                Vec3f lavaCol = mix3(v3(0.910f, 0.365f, 0.165f), v3(1.0f, 0.682f, 0.259f), smoothstepf(0.32f, 1.0f, tectS.w));
-                float flicker = 0.85f + 0.15f * std::sin(u.timeSec * 7.0f + mapU * 120.0f + mapV * 80.0f);
+                Vec3f lavaCol = (tectS.w > 0.32f || needMagma)
+                    ? mix3(v3(0.910f, 0.365f, 0.165f), v3(1.0f, 0.682f, 0.259f), smoothstepf(0.32f, 1.0f, tectS.w))
+                    : Vec3f{};
+                const float flicker = (tectS.w > 0.32f || needMagma)
+                    ? (0.85f + 0.15f * std::sin(timeFlick + mapU * 120.0f + mapV * 80.0f))
+                    : 1.0f;
 
-                if (u.lensW0[0] > 0.005f) {
-                    float seedVar = fractf(std::sin(std::floor(mapU * 256.0f) * 12.9898f + std::floor(mapV * 256.0f) * 78.233f) * 43758.5453f);
+                if (needRelief) {
+                    const float seedVar = float(ditherLut_[size_t(dithY | (int(mapU * 256.0f) & 255))]) * (1.0f / 255.0f);
                     Vec3f lR = mul3(biomeColorCpu(elev, clim.x, clim.y, clim.z, clim.w, seedVar), shade);
                     if (tectS.w > 0.32f) lR = add3(lR, mul3(lavaCol, smoothstepf(0.32f, 1.0f, tectS.w) * 0.42f * flicker));
-                    if (u.showClouds > 0.5f) {
-                        Vec4f sh = mix4(sampleBilinear(cloud_.prev(), fractf(mapU - 0.004f + 1.0f), clampf(mapV - 0.004f, 0.001f, 0.999f), W, H),
-                                        sampleBilinear(cloud_.curr(), fractf(mapU - 0.004f + 1.0f), clampf(mapV - 0.004f, 0.001f, 0.999f), W, H), aWth);
+                    if (needClouds) {
+                        const float shu = fractf(mapU - 0.004f + 1.0f);
+                        const float shv = clampf(mapV - 0.004f, 0.001f, 0.999f);
+                        const Vec4f sh = blendWth
+                            ? mix4(sampleBilinear(cldP, shu, shv, W, H), sampleBilinear(cldC, shu, shv, W, H), aWth)
+                            : sampleBilinear(cldC, shu, shv, W, H);
                         lR = mul3(lR, 1.0f - clampf(sh.x * 0.72f + sh.y * 0.42f, 0.0f, 1.0f) * 0.30f);
-                        float cd = clampf(cld.x * 0.76f + cld.y * 0.55f, 0.0f, 0.94f);
-                        lR = mix3(lR, mix3(v3(0.79f, 0.84f, 0.90f), v3(0.953f, 0.969f, 0.984f), ndl * 0.65f + 0.35f), smoothstepf(0.18f, 0.92f, cd) * 0.74f);
+                        const float cd = clampf(cld.x * 0.76f + cld.y * 0.55f, 0.0f, 0.94f);
+                        if (cd > 0.18f) {
+                            lR = mix3(lR, mix3(v3(0.79f, 0.84f, 0.90f), v3(0.953f, 0.969f, 0.984f), ndl * 0.65f + 0.35f), smoothstepf(0.18f, 0.92f, cd) * 0.74f);
+                        }
                     }
                     color = add3(color, mul3(lR, u.lensW0[0]));
                 }
-                if (u.lensW0[1] > 0.005f) {
+                if (needTect) {
                     const GpuPlate& p = plates_[size_t(pid)];
                     Vec3f lT = mix3(mul3(v3(p.colorR, p.colorG, p.colorB), 0.62f + 0.42f * ndl), v3(0.08f, 0.11f, 0.15f), (elev < 0.0f) ? 0.25f : 0.0f);
                     lT = mix3(lT, v3(0.85f, 0.22f, 0.22f), clampf(tectS.y * 0.85f, 0.0f, 1.0f));
@@ -1176,54 +1433,54 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
                     if (tectS.z < -0.15f) lT = mix3(lT, v3(0.22f, 0.78f, 0.95f), clampf(-tectS.z, 0.0f, 1.0f) * 0.6f);
                     color = add3(color, mul3(lT, u.lensW0[1]));
                 }
-                if (u.lensW0[2] > 0.005f) {
+                if (needElev) {
                     Vec3f lE = mul3(heatmapElevCpu(elev), 0.72f + 0.38f * ndl);
                     if (std::abs(fractf(elev * 1.25f) - 0.5f) < 0.04f) lE = mul3(lE, 0.82f);
                     if (std::abs(elev) < 0.06f) lE = v3(0.96f, 0.98f, 1.0f);
                     color = add3(color, mul3(lE, u.lensW0[2]));
                 }
-                if (u.lensW0[3] > 0.005f) {
+                if (needTemp) {
                     Vec3f lTe = mul3(heatmapTempCpu(clim.x), 0.78f + 0.28f * ndl);
                     if (std::abs(elev) < 0.05f) lTe = mix3(lTe, v3(0.08f, 0.08f, 0.08f), 0.55f);
                     color = add3(color, mul3(lTe, u.lensW0[3]));
                 }
-                if (u.lensW1[0] > 0.005f) {
+                if (needRain) {
                     Vec3f lRa = mul3(heatmapRainCpu(clim.y), 0.76f + 0.28f * ndl);
                     if (std::abs(elev) < 0.05f) lRa = mix3(lRa, v3(0.06f, 0.12f, 0.18f), 0.6f);
                     color = add3(color, mul3(lRa, u.lensW1[0]));
                 }
-                if (u.lensW1[1] > 0.005f) {
-                    float ws = clampf(std::hypot(atmo.x, atmo.y) / 1.1f, 0.0f, 1.0f);
+                if (needWind) {
+                    float ws = clampf(std::sqrt(atmo.x * atmo.x + atmo.y * atmo.y) / 1.1f, 0.0f, 1.0f);
                     Vec3f lW = mix3(v3(0.08f, 0.16f, 0.28f), v3(0.18f, 0.78f, 0.86f), ws);
                     lW = mix3(lW, v3(0.98f, 0.84f, 0.28f), smoothstepf(0.55f, 0.95f, ws));
                     if (std::abs(fractf(atmo.z * 14.0f) - 0.5f) < 0.045f) lW = mix3(lW, v3(1, 1, 1), 0.42f);
                     color = add3(color, mul3(lW, u.lensW1[1]));
                 }
-                if (u.lensW1[2] > 0.005f) {
+                if (needCrust) {
                     Vec3f lC = (crust.x > 4.0f)
                         ? mix3(v3(0.32f, 0.24f, 0.18f), v3(0.96f, 0.78f, 0.42f), clampf((crust.x - 15.0f) / 50.0f, 0.0f, 1.0f))
                         : mix3(v3(0.94f, 0.38f, 0.18f), v3(0.08f, 0.22f, 0.52f), clampf(mant.z, 0.0f, 1.0f));
                     color = add3(color, mul3(mul3(lC, 0.76f + 0.30f * ndl), u.lensW1[2]));
                 }
-                if (u.lensW1[3] > 0.005f) {
+                if (needMagma) {
                     Vec3f lM = add3(v3(0.05f, 0.06f, 0.09f), mul3(heatmapTempCpu((mant.x - 0.15f) * 90.0f - 25.0f), 0.28f + 0.72f * clampf(mant.x, 0.0f, 1.0f)));
                     lM = add3(lM, mul3(lavaCol, clampf(tectS.w * 1.15f, 0.0f, 1.3f) * flicker));
                     lM = add3(lM, mul3(v3(0.95f, 0.95f, 1.0f), clampf(mant.w, 0.0f, 1.0f) * 0.75f));
                     color = add3(color, mul3(lM, u.lensW1[3]));
                 }
-                color = mul3(color, 1.0f / wSum);
+                color = mul3(color, invWSum);
 
                 if (u.showBoundaries > 0.5f && u.lensW0[1] < 0.85f && bEdge > 0.5f) {
                     color = mix3(color, mix3(v3(0.85f, 0.22f, 0.23f), v3(0.95f, 0.65f, 0.22f), clampf(tectS.w + 0.2f, 0.0f, 1.0f)), 0.58f);
                 }
                 if (mant.w > 0.08f) {
-                    color = add3(color, mul3(v3(1.0f, 0.32f, 0.20f), mant.w * 0.55f * (0.65f + 0.35f * std::sin(u.timeSec * 14.0f))));
+                    color = add3(color, mul3(v3(1.0f, 0.32f, 0.20f), mant.w * 0.55f * seisPulse));
                 }
                 if (u.showWindArrows > 0.5f) {
                     float cix = std::floor(mapU * 44.0f), ciy = std::floor(mapV * 22.0f);
                     float cux = fractf(mapU * 44.0f) - 0.5f, cuy = fractf(mapV * 22.0f) - 0.5f;
-                    Vec4f wv = sampleBilinear(atmo_.curr(), (cix + 0.5f) / 44.0f, (ciy + 0.5f) / 22.0f, W, H);
-                    float sp = std::hypot(wv.x, wv.y);
+                    Vec4f wv = sampleBilinear(atmoC, (cix + 0.5f) / 44.0f, (ciy + 0.5f) / 22.0f, W, H);
+                    float sp = std::sqrt(wv.x * wv.x + wv.y * wv.y);
                     if (sp > 0.08f) {
                         float dx = wv.x / sp, dy = wv.y / sp;
                         float along = cux * dx + cuy * dy;
@@ -1262,8 +1519,12 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
                     }
                 }
 
-                float vig = std::hypot(su - 0.5f, sv - 0.5f);
-                color = mul3(color, 1.0f - smoothstepf(0.55f, 0.92f, vig) * 0.16f);
+                const float sxU = su - 0.5f;
+                const float vig2 = sxU * sxU + syV;
+                if (vig2 > 0.3025f) {
+                    float vig = std::sqrt(vig2);
+                    color = mul3(color, 1.0f - smoothstepf(0.55f, 0.92f, vig) * 0.16f);
+                }
                 row[px] = packRGBA(color.x, color.y, color.z, 1.0f);
             }
         }

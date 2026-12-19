@@ -2,10 +2,16 @@
 
 #include "core/FontAtlas.hpp"
 #include "core/ISandboxBackend.hpp"
+#include "core/WorldBlueprint.hpp"
 
 #include <SDL3/SDL.h>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace lithos {
@@ -60,6 +66,7 @@ public:
     bool setFullscreen(bool fullscreen) override;
     PresentModePref setPresentMode(PresentModePref requested) override;
 
+    void setWorldBlueprint(const WorldBlueprint* blueprint) override;
     bool initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) override;
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) override;
     void regenerate(uint32_t seed, const ClimateParams& climate) override;
@@ -97,8 +104,22 @@ public:
     float measureText(float scale, std::string_view text) const override;
 
 private:
+    struct LatLutRow {
+        float sLat = 0.0f;
+        float absLat = 0.0f;
+        float corSign = 1.0f;
+        float polarThin = 1.0f;
+    };
+
+    void startThreadPool(uint32_t numThreads);
+    void stopThreadPool();
+
     template <typename Fn>
     void parallelRows(int height, Fn&& fn) const;
+
+    void buildStaticLuts();
+    void rebuildLatLut();
+    float sampleStormLut(float u, float v, float t) const;
 
     void allocateSim();
     void generatePlates(uint32_t seed);
@@ -118,8 +139,31 @@ private:
     std::string driverName_ = "CPU Software";
     uint32_t numThreads_ = 4;
 
+    // Persistent worker thread pool (eliminates per-pass thread spawn/join overhead)
+    mutable std::mutex poolMutex_;
+    mutable std::condition_variable poolWorkCv_;
+    mutable std::condition_variable poolDoneCv_;
+    std::vector<std::thread> workers_;
+    mutable std::function<void(int, int)> poolTask_;
+    mutable int poolHeight_ = 0;
+    mutable int poolChunk_ = 1;
+    mutable uint32_t poolActiveWorkers_ = 0;
+    mutable uint32_t poolRemaining_ = 0;
+    mutable uint64_t poolEpoch_ = 0;
+    bool poolStop_ = false;
+
+    // Precomputed LUTs (trading a few MB of RAM for much faster stepping/rasterization)
+    static constexpr int kStormLutW = 256;
+    static constexpr int kStormLutH = 128;
+    std::vector<float> stormNoiseLut_;
+    std::vector<LatLutRow> latLut_;
+    std::vector<uint8_t> ditherLut_; // 256x256 deterministic relief variation LUT
+
     FontAtlasData fontAtlas_{};
     std::vector<CpuHudCmd> hudCmds_;
+
+    // Optional pre-generation world blueprint
+    const WorldBlueprint* blueprint_ = nullptr;
 
     // Simulation state
     bool simInitialized_ = false;

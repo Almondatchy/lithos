@@ -196,15 +196,18 @@ void main() {
     float seaLevel = u.interp.z;
     float tSec = u.interp.w;
 
-    // Temporally interpolated state sampling (eliminates step-popping between ticks)
-    vec4 crust   = mix(sampleWrapBilinear(texCrustPrev, uv, W, H),   sampleWrapBilinear(texCrustCurr, uv, W, H), aGeo);
+    // Temporally interpolated state sampling (hardware 1-tap bilinear on continuous fields)
+    bool blendGeo = (aGeo < 0.999);
+    bool blendWth = (aWth < 0.999);
+    vec4 crust   = blendGeo ? mix(texture(texCrustPrev, uv), texture(texCrustCurr, uv), aGeo) : texture(texCrustCurr, uv);
     vec4 tectN   = sampleWrapNearest(texTectCurr, uv, W, H);
-    vec4 tectS   = mix(sampleWrapBilinear(texTectPrev, uv, W, H),    sampleWrapBilinear(texTectCurr, uv, W, H), aGeo);
-    vec4 mantle  = sampleWrapBilinear(texMantle, uv, W, H);
-    vec4 atmo    = mix(sampleWrapBilinear(texAtmoPrev, uv, W, H),    sampleWrapBilinear(texAtmoCurr, uv, W, H), aWth);
-    vec4 clim    = mix(sampleWrapBilinear(texClimatePrev, uv, W, H), sampleWrapBilinear(texClimateCurr, uv, W, H), aWth);
-    vec2 cloud   = mix(sampleWrapBilinear(texCloudPrev, uv, W, H).xy,sampleWrapBilinear(texCloudCurr, uv, W, H).xy, aWth);
-    vec4 normBio = sampleWrapBilinear(texNormalBiome, uv, W, H);
+    vec4 tectS   = blendGeo ? mix(sampleWrapBilinear(texTectPrev, uv, W, H), sampleWrapBilinear(texTectCurr, uv, W, H), aGeo)
+                            : sampleWrapBilinear(texTectCurr, uv, W, H);
+    vec4 mantle  = texture(texMantle, uv);
+    vec4 atmo    = blendWth ? mix(texture(texAtmoPrev, uv), texture(texAtmoCurr, uv), aWth) : texture(texAtmoCurr, uv);
+    vec4 clim    = blendWth ? mix(texture(texClimatePrev, uv), texture(texClimateCurr, uv), aWth) : texture(texClimateCurr, uv);
+    vec2 cloud   = blendWth ? mix(texture(texCloudPrev, uv).xy, texture(texCloudCurr, uv).xy, aWth) : texture(texCloudCurr, uv).xy;
+    vec4 normBio = texture(texNormalBiome, uv);
 
     float elev = crust.w - seaLevel;
     vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
@@ -217,85 +220,102 @@ void main() {
     // Plate ID & crisp boundary detection
     int pid = int(clamp(round(tectN.x), 0.0, 31.0));
     float bEdge = 0.0;
-    float pxU = 1.5 / float(W);
-    float pxV = 1.5 / float(H);
-    if (int(round(sampleWrapNearest(texTectCurr, vec2(fract(uv.x + pxU), uv.y), W, H).x)) != pid ||
-        int(round(sampleWrapNearest(texTectCurr, vec2(uv.x, min(0.999, uv.y + pxV)), W, H).x)) != pid) {
-        bEdge = 1.0;
+    bool needBoundary = (u.lensW0.y > 0.005) || (u.toggles0.w > 0.5 && u.lensW0.y < 0.85);
+    if (needBoundary) {
+        float pxU = 1.5 / float(W);
+        float pxV = 1.5 / float(H);
+        if (int(round(sampleWrapNearest(texTectCurr, vec2(fract(uv.x + pxU), uv.y), W, H).x)) != pid ||
+            int(round(sampleWrapNearest(texTectCurr, vec2(uv.x, min(0.999, uv.y + pxV)), W, H).x)) != pid) {
+            bEdge = 1.0;
+        }
     }
 
     // ------------------------------------------------------------------
-    // Compute each of the 8 diagnostic lenses
+    // Compute only active diagnostic lenses (major fragment ALU savings)
     // ------------------------------------------------------------------
-    float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-    vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar) * shade;
-
-    // Gentle ocean specular highlight
-    if (elev < 0.0 && clim.z < 0.4) {
-        vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
-        float spec = pow(max(dot(normal, halfVec), 0.0), 32.0);
-        lRelief += vec3(0.18, 0.25, 0.30) * spec * (1.0 - clim.z);
-    }
-
-    // Subtle volcanic glow / seismic ring flash even in relief mode
-    float magmaGlow = smoothstep(0.32, 1.0, tectS.w);
-    vec3 lavaCol = mix(vec3(0.910, 0.365, 0.165), vec3(1.0, 0.682, 0.259), clamp(magmaGlow, 0.0, 1.0));
+    vec3 lavaCol = mix(vec3(0.910, 0.365, 0.165), vec3(1.0, 0.682, 0.259), clamp(smoothstep(0.32, 1.0, tectS.w), 0.0, 1.0));
     float flicker = 0.85 + 0.15 * sin(tSec * 7.0 + uv.x * 120.0 + uv.y * 80.0);
-    lRelief += lavaCol * magmaGlow * 0.42 * flicker;
 
-    // Cloud shadow + drifting cloud deck on relief view
-    if (u.toggles0.y > 0.5) {
-        vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
-        vec2 shCld = mix(sampleWrapBilinear(texCloudPrev, shadowUV, W, H).xy,
-                         sampleWrapBilinear(texCloudCurr, shadowUV, W, H).xy, aWth);
-        float shDensity = clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0);
-        lRelief *= (1.0 - shDensity * 0.30);
+    vec3 lRelief = vec3(0.0);
+    if (u.lensW0.x > 0.005) {
+        float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
+        lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar) * shade;
 
-        float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55, 0.0, 0.94);
-        vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
-        lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+        if (elev < 0.0 && clim.z < 0.4) {
+            vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
+            float spec = pow(max(dot(normal, halfVec), 0.0), 32.0);
+            lRelief += vec3(0.18, 0.25, 0.30) * spec * (1.0 - clim.z);
+        }
+
+        float magmaGlow = smoothstep(0.32, 1.0, tectS.w);
+        lRelief += lavaCol * magmaGlow * 0.42 * flicker;
+
+        if (u.toggles0.y > 0.5) {
+            vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
+            vec2 shCld = blendWth ? mix(texture(texCloudPrev, shadowUV).xy, texture(texCloudCurr, shadowUV).xy, aWth)
+                                  : texture(texCloudCurr, shadowUV).xy;
+            float shDensity = clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0);
+            lRelief *= (1.0 - shDensity * 0.30);
+
+            float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55, 0.0, 0.94);
+            vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
+            lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+        }
     }
 
-    // Lens 1: Tectonic plates + stress + subduction arcs
-    vec3 plateTint = plateBuf.plates[pid].colorType.rgb;
-    vec3 lTect = mix(plateTint * (0.62 + 0.42 * ndl), vec3(0.08, 0.11, 0.15), (elev < 0.0) ? 0.25 : 0.0);
-    lTect = mix(lTect, vec3(0.85, 0.22, 0.22), clamp(tectS.y * 0.85, 0.0, 1.0));
-    lTect = mix(lTect, vec3(0.96, 0.75, 0.22), clamp(bEdge * 0.85, 0.0, 1.0));
-    if (tectS.z < -0.15) lTect = mix(lTect, vec3(0.22, 0.78, 0.95), clamp(-tectS.z, 0.0, 1.0) * 0.6);
+    vec3 lTect = vec3(0.0);
+    if (u.lensW0.y > 0.005) {
+        vec3 plateTint = plateBuf.plates[pid].colorType.rgb;
+        lTect = mix(plateTint * (0.62 + 0.42 * ndl), vec3(0.08, 0.11, 0.15), (elev < 0.0) ? 0.25 : 0.0);
+        lTect = mix(lTect, vec3(0.85, 0.22, 0.22), clamp(tectS.y * 0.85, 0.0, 1.0));
+        lTect = mix(lTect, vec3(0.96, 0.75, 0.22), clamp(bEdge * 0.85, 0.0, 1.0));
+        if (tectS.z < -0.15) lTect = mix(lTect, vec3(0.22, 0.78, 0.95), clamp(-tectS.z, 0.0, 1.0) * 0.6);
+    }
 
-    // Lens 2: Elevation / Bathymetry with contour lines
-    vec3 lElev = heatmapElev(elev) * (0.72 + 0.38 * ndl);
-    float contour = abs(fract(elev * 1.25) - 0.5);
-    if (contour < 0.04) lElev *= 0.82;
-    if (abs(elev) < 0.06) lElev = vec3(0.96, 0.98, 1.0); // crisp coastline
+    vec3 lElev = vec3(0.0);
+    if (u.lensW0.z > 0.005) {
+        lElev = heatmapElev(elev) * (0.72 + 0.38 * ndl);
+        float contour = abs(fract(elev * 1.25) - 0.5);
+        if (contour < 0.04) lElev *= 0.82;
+        if (abs(elev) < 0.06) lElev = vec3(0.96, 0.98, 1.0);
+    }
 
-    // Lens 3: Temperature
-    vec3 lTemp = heatmapTemp(clim.x) * (0.78 + 0.28 * ndl);
-    if (abs(elev) < 0.05) lTemp = mix(lTemp, vec3(0.08), 0.55);
+    vec3 lTemp = vec3(0.0);
+    if (u.lensW0.w > 0.005) {
+        lTemp = heatmapTemp(clim.x) * (0.78 + 0.28 * ndl);
+        if (abs(elev) < 0.05) lTemp = mix(lTemp, vec3(0.08), 0.55);
+    }
 
-    // Lens 4: Moisture & precipitation
-    vec3 lRain = heatmapRain(clim.y) * (0.76 + 0.28 * ndl);
-    if (abs(elev) < 0.05) lRain = mix(lRain, vec3(0.06, 0.12, 0.18), 0.6);
+    vec3 lRain = vec3(0.0);
+    if (u.lensW1.x > 0.005) {
+        lRain = heatmapRain(clim.y) * (0.76 + 0.28 * ndl);
+        if (abs(elev) < 0.05) lRain = mix(lRain, vec3(0.06, 0.12, 0.18), 0.6);
+    }
 
-    // Lens 5: Wind speed & pressure
-    float wSpd = clamp(length(atmo.xy) / 1.1, 0.0, 1.0);
-    vec3 lWind = mix(vec3(0.08, 0.16, 0.28), vec3(0.18, 0.78, 0.86), wSpd);
-    lWind = mix(lWind, vec3(0.98, 0.84, 0.28), smoothstep(0.55, 0.95, wSpd));
-    // Pressure isobars
-    float iso = abs(fract(atmo.z * 14.0) - 0.5);
-    if (iso < 0.045) lWind = mix(lWind, vec3(1.0), 0.42);
-    if (abs(elev) < 0.05) lWind = mix(lWind, vec3(0.95), 0.35);
+    vec3 lWind = vec3(0.0);
+    if (u.lensW1.y > 0.005) {
+        float wSpd = clamp(length(atmo.xy) / 1.1, 0.0, 1.0);
+        lWind = mix(vec3(0.08, 0.16, 0.28), vec3(0.18, 0.78, 0.86), wSpd);
+        lWind = mix(lWind, vec3(0.98, 0.84, 0.28), smoothstep(0.55, 0.95, wSpd));
+        float iso = abs(fract(atmo.z * 14.0) - 0.5);
+        if (iso < 0.045) lWind = mix(lWind, vec3(1.0), 0.42);
+        if (abs(elev) < 0.05) lWind = mix(lWind, vec3(0.95), 0.35);
+    }
 
-    // Lens 6: Crust thickness & seafloor age
-    vec3 lCrust = (crust.x > 4.0)
-        ? mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0))
-        : mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
-    lCrust *= (0.76 + 0.30 * ndl);
+    vec3 lCrust = vec3(0.0);
+    if (u.lensW1.z > 0.005) {
+        lCrust = (crust.x > 4.0)
+            ? mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0))
+            : mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
+        lCrust *= (0.76 + 0.30 * ndl);
+    }
 
-    // Lens 7: Volcanism, mantle plumes & seismic energy
-    vec3 lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));
-    lMagma += lavaCol * clamp(tectS.w * 1.15, 0.0, 1.3) * flicker;
-    lMagma += vec3(0.95, 0.95, 1.0) * clamp(mantle.w, 0.0, 1.0) * 0.75;
+    vec3 lMagma = vec3(0.0);
+    if (u.lensW1.w > 0.005) {
+        lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));
+        lMagma += lavaCol * clamp(tectS.w * 1.15, 0.0, 1.3) * flicker;
+        lMagma += vec3(0.95, 0.95, 1.0) * clamp(mantle.w, 0.0, 1.0) * 0.75;
+    }
 
     // Cross-fade all lens weights smoothly
     float wSum = max(0.0001,
@@ -333,8 +353,8 @@ void main() {
         vec2 cellId = floor(uv * cellScale);
         vec2 cellUV = fract(uv * cellScale) - 0.5;
         vec2 cellCenter = (cellId + 0.5) / cellScale;
-        vec2 wv = mix(sampleWrapBilinear(texAtmoPrev, cellCenter, W, H).xy,
-                      sampleWrapBilinear(texAtmoCurr, cellCenter, W, H).xy, aWth);
+        vec2 wv = blendWth ? mix(texture(texAtmoPrev, cellCenter).xy, texture(texAtmoCurr, cellCenter).xy, aWth)
+                           : texture(texAtmoCurr, cellCenter).xy;
         float sp = length(wv);
         if (sp > 0.08) {
             vec2 dir = wv / sp;

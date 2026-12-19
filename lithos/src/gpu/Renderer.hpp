@@ -54,6 +54,7 @@ private:
     SDL_GPUGraphicsPipeline* pipeHud_ = nullptr;
 
     SDL_GPUSampler* samplerWrap_ = nullptr;
+    SDL_GPUSampler* samplerLinearWrap_ = nullptr;
     SDL_GPUSampler* samplerClamp_ = nullptr;
 
     FontAtlasData fontAtlas_{};

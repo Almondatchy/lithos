@@ -1,4 +1,5 @@
 #include "gpu/GlBackend.hpp"
+#include "core/WorldBlueprint.hpp"
 #include "gpu/GlShaders.hpp"
 
 #include <algorithm>
@@ -88,7 +89,7 @@ bool GlBackend::tryCreateContext(const char* title, int width, int height, const
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 0);
 
-    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
     window_ = SDL_CreateWindow(title, width, height, flags);
     if (!window_) {
         std::fprintf(stderr, "[Lithos][GL] SDL_CreateWindow failed (video=%s): %s\n",
@@ -281,11 +282,8 @@ PresentModePref GlBackend::setPresentMode(PresentModePref requested) {
         presentMode_ = requested;
         return requested;
     }
-    // Fallback: Mailbox (-1 adaptive) may not be supported -> try Immediate or VSync
-    if (interval == -1 && SDL_GL_SetSwapInterval(0)) {
-        presentMode_ = PresentModePref::Immediate;
-        return PresentModePref::Immediate;
-    }
+    // Prefer VSync over uncapped Immediate when adaptive Mailbox (-1) is unsupported
+    // to avoid flooding Wayland/NVIDIA flip queues or spiking GPU power.
     SDL_GL_SetSwapInterval(1);
     presentMode_ = PresentModePref::VSync;
     return PresentModePref::VSync;
@@ -378,31 +376,54 @@ bool GlBackend::compileAllPrograms() {
            progCursorSample_ && progWorld_ && progSlice_ && progHud_;
 }
 
-gl::GLuint GlBackend::createTex2D(uint32_t w, uint32_t h, gl::GLenum internalFmt, bool wrapRepeat) const {
+gl::GLuint GlBackend::createTex2D(uint32_t w, uint32_t h, gl::GLenum internalFmt, bool wrapRepeat, bool linearFilter) const {
     gl::GLuint tex = 0;
     gl_.GenTextures(1, &tex);
     gl_.BindTexture(gl::kTEXTURE_2D, tex);
     gl_.TexStorage2D(gl::kTEXTURE_2D, 1, internalFmt, gl::GLsizei(w), gl::GLsizei(h));
-    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MIN_FILTER, gl::kNEAREST);
-    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MAG_FILTER, gl::kNEAREST);
+    gl::GLint filter = linearFilter ? gl::kLINEAR : gl::kNEAREST;
+    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MIN_FILTER, filter);
+    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MAG_FILTER, filter);
     gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_WRAP_S, wrapRepeat ? gl::kREPEAT : gl::kCLAMP_TO_EDGE);
     gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_WRAP_T, gl::kCLAMP_TO_EDGE);
     return tex;
 }
 
+void GlBackend::setWorldBlueprint(const WorldBlueprint* blueprint) {
+    blueprint_ = blueprint;
+}
+
+void GlBackend::uploadBlueprintTexture() {
+    if (!blueprintTex_) {
+        blueprintTex_ = createTex2D(kBlueprintW, kBlueprintH, gl::kRGBA8, true, false);
+    }
+    if (!blueprint_ || !blueprint_->active) return;
+    if (uploadedBpVersion_ == blueprint_->version) return;
+    std::vector<uint8_t> rgba;
+    blueprint_->packRgba8(rgba);
+    gl_.BindTexture(gl::kTEXTURE_2D, blueprintTex_);
+    gl_.TexSubImage2D(gl::kTEXTURE_2D, 0, 0, 0, gl::GLsizei(kBlueprintW), gl::GLsizei(kBlueprintH),
+                      gl::kRGBA, gl::kUNSIGNED_BYTE, rgba.data());
+    uploadedBpVersion_ = blueprint_->version;
+}
+
 bool GlBackend::createSimResources() {
-    auto mkPP = [&](GlPingPong& pp, gl::GLenum fmt) {
-        pp.a = createTex2D(gridW_, gridH_, fmt, true);
-        pp.b = createTex2D(gridW_, gridH_, fmt, true);
+    auto mkPP = [&](GlPingPong& pp, gl::GLenum fmt, bool linearFilter) {
+        pp.a = createTex2D(gridW_, gridH_, fmt, true, linearFilter);
+        pp.b = createTex2D(gridW_, gridH_, fmt, true, linearFilter);
         pp.curIsA = true;
     };
-    mkPP(crust_,    gl::kRGBA32F);
-    mkPP(tectonic_, gl::kRGBA32F);
-    mkPP(mantle_,   gl::kRGBA16F);
-    mkPP(atmo_,     gl::kRGBA16F);
-    mkPP(climate_,  gl::kRGBA16F);
-    mkPP(cloud_,    gl::kRG16F);
-    normalBiome_ = createTex2D(gridW_, gridH_, gl::kRGBA16F, true);
+    // Hardware linear filtering on continuous fields (~4x faster world.frag);
+    // keep tectonic_ NEAREST so discrete plate IDs never bleed across borders.
+    mkPP(crust_,    gl::kRGBA32F, true);
+    mkPP(tectonic_, gl::kRGBA32F, false);
+    mkPP(mantle_,   gl::kRGBA16F, true);
+    mkPP(atmo_,     gl::kRGBA16F, true);
+    mkPP(climate_,  gl::kRGBA16F, true);
+    mkPP(cloud_,    gl::kRG16F,   true);
+    normalBiome_ = createTex2D(gridW_, gridH_, gl::kRGBA16F, true, true);
+    blueprintTex_ = createTex2D(kBlueprintW, kBlueprintH, gl::kRGBA8, true, false);
+    uploadedBpVersion_ = 0;
 
     gl_.GenBuffers(1, &plateSsbo_);
     gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
@@ -412,12 +433,17 @@ bool GlBackend::createSimResources() {
     gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, sliceSsbo_);
     gl_.BufferData(gl::kSHADER_STORAGE_BUFFER, gl::GLsizeiptr(kSliceSamples * sizeof(GpuSliceColumn)), nullptr, gl::kDYNAMIC_DRAW);
 
-    gl_.GenBuffers(1, &cursorSsbo_);
-    gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, cursorSsbo_);
-    gl_.BufferData(gl::kSHADER_STORAGE_BUFFER, gl::GLsizeiptr(6 * 16), nullptr, gl::kDYNAMIC_DRAW);
+    for (int i = 0; i < 2; ++i) {
+        gl_.GenBuffers(1, &cursorSsbo_[i]);
+        gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, cursorSsbo_[i]);
+        gl_.BufferData(gl::kSHADER_STORAGE_BUFFER, gl::GLsizeiptr(6 * 16), nullptr, gl::kDYNAMIC_DRAW);
+        cursorFence_[i] = nullptr;
+        cursorPending_[i] = false;
+    }
+    cursorSlot_ = 0;
 
     return crust_.a && tectonic_.a && mantle_.a && atmo_.a && climate_.a && cloud_.a &&
-           normalBiome_ && plateSsbo_ && sliceSsbo_ && cursorSsbo_;
+           normalBiome_ && blueprintTex_ && plateSsbo_ && sliceSsbo_ && cursorSsbo_[0] && cursorSsbo_[1];
 }
 
 void GlBackend::releaseSimResources() {
@@ -430,19 +456,24 @@ void GlBackend::releaseSimResources() {
     delPP(climate_);
     delPP(cloud_);
     delTex(normalBiome_);
+    delTex(blueprintTex_);
+    uploadedBpVersion_ = 0;
 
     auto delBuf = [&](gl::GLuint& b) { if (b) { gl_.DeleteBuffers(1, &b); b = 0; } };
     delBuf(plateSsbo_);
     delBuf(sliceSsbo_);
-    delBuf(cursorSsbo_);
-    cursorPending_ = false;
+    for (int i = 0; i < 2; ++i) {
+        if (cursorFence_[i] && gl_.DeleteSync) {
+            gl_.DeleteSync(cursorFence_[i]);
+        }
+        cursorFence_[i] = nullptr;
+        cursorPending_[i] = false;
+        delBuf(cursorSsbo_[i]);
+    }
 }
 
-void GlBackend::computeBarrier() const {
-    gl_.MemoryBarrier(gl::kSHADER_IMAGE_ACCESS_BARRIER_BIT |
-                      gl::kTEXTURE_FETCH_BARRIER_BIT |
-                      gl::kSHADER_STORAGE_BARRIER_BIT |
-                      gl::kBUFFER_UPDATE_BARRIER_BIT);
+void GlBackend::computeBarrier(gl::GLbitfield bits) const {
+    gl_.MemoryBarrier(bits);
 }
 
 void GlBackend::uploadSimUniforms(const SimUniforms& u) const {
@@ -505,7 +536,19 @@ bool GlBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const Clim
 }
 
 void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
-    generatePlatesCpu(seed);
+    const bool useBp = (blueprint_ != nullptr && blueprint_->active && blueprint_->numPlates() > 0);
+    if (useBp) {
+        numPlates_ = std::min(blueprint_->numPlates(), kMaxPlates);
+        plates_.assign(kMaxPlates, GpuPlate{});
+        for (uint32_t i = 0; i < numPlates_; ++i) {
+            plates_[i] = blueprint_->plates()[i];
+        }
+        gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
+        gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
+        uploadBlueprintTexture();
+    } else {
+        generatePlatesCpu(seed);
+    }
 
     SimUniforms u{};
     u.gridW = gridW_;
@@ -518,9 +561,12 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     u.seaLevelOffset = climate.seaLevelOffset;
     u.erosionRate = climate.erosionRate;
     u.tectonicScale = climate.tectonicScale;
+    u.pad0 = useBp ? 1.0f : 0.0f; // extra.y => useBlueprint
 
     uploadSimUniforms(u);
     gl_.UseProgram(progGenesis_);
+    gl_.ActiveTexture(gl::kTEXTURE0);
+    gl_.BindTexture(gl::kTEXTURE_2D, blueprintTex_);
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 0, plateSsbo_);
 
     auto runInto = [&](bool writeA) {
@@ -531,7 +577,7 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
         gl_.BindImageTexture(4, writeA ? climate_.a  : climate_.b,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
         gl_.BindImageTexture(5, writeA ? cloud_.a    : cloud_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-        computeBarrier();
+        computeBarrier(gl::kSHADER_IMAGE_ACCESS_BARRIER_BIT | gl::kTEXTURE_FETCH_BARRIER_BIT);
     };
     runInto(true);
     runInto(false);
@@ -653,11 +699,20 @@ void GlBackend::updateSliceSample(const SimUniforms& uniforms) {
     gl_.BindImageTexture(4, cloud_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRG16F);
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 1, sliceSsbo_);
     gl_.DispatchCompute(divUpGl(kSliceSamples, 64), 1, 1);
-    computeBarrier();
+    computeBarrier(gl::kSHADER_STORAGE_BARRIER_BIT);
 }
 
 void GlBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) {
     if (!simInitialized_) return;
+    // Skip overwriting a slot whose fence has not signaled yet
+    uint32_t s = cursorSlot_;
+    if (cursorPending_[s] && cursorFence_[s] && gl_.ClientWaitSync) {
+        gl::GLenum st = gl_.ClientWaitSync(cursorFence_[s], 0, 0);
+        if (st == gl::kTIMEOUT_EXPIRED) return;
+        gl_.DeleteSync(cursorFence_[s]);
+        cursorFence_[s] = nullptr;
+    }
+
     int px = int(std::min(gridW_ - 1u, uint32_t(std::clamp(u, 0.0f, 0.9999f) * float(gridW_))));
     int py = int(std::min(gridH_ - 1u, uint32_t(std::clamp(v, 0.0f, 0.9999f) * float(gridH_))));
     int32_t coord[4] = { px, py, 0, 0 };
@@ -672,40 +727,59 @@ void GlBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) {
     gl_.BindImageTexture(3, climate_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
     gl_.BindImageTexture(4, cloud_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRG16F);
     gl_.BindImageTexture(5, normalBiome_,     0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 2, cursorSsbo_);
+    gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 2, cursorSsbo_[s]);
     gl_.DispatchCompute(1, 1, 1);
     gl_.MemoryBarrier(gl::kSHADER_STORAGE_BARRIER_BIT | gl::kBUFFER_UPDATE_BARRIER_BIT);
 
-    pendingU_ = u;
-    pendingV_ = v;
-    pendingSeaLevel_ = seaLevelOffset;
-    cursorPending_ = true;
+    if (gl_.FenceSync) {
+        if (cursorFence_[s] && gl_.DeleteSync) gl_.DeleteSync(cursorFence_[s]);
+        cursorFence_[s] = gl_.FenceSync(gl::kSYNC_GPU_COMMANDS_COMPLETE, 0);
+    }
+
+    pendingU_[s] = u;
+    pendingV_[s] = v;
+    pendingSeaLevel_[s] = seaLevelOffset;
+    cursorPending_[s] = true;
+    cursorSlot_ = (s + 1u) & 1u;
 }
 
 void GlBackend::pollCursorTelemetry() {
-    if (!cursorPending_) return;
-    cursorPending_ = false;
+    // Poll oldest slot first without ever blocking the CPU or stalling the GPU pipeline
+    for (uint32_t offset = 0; offset < 2u; ++offset) {
+        uint32_t s = (cursorSlot_ + offset) & 1u;
+        if (!cursorPending_[s]) continue;
 
-    float vals[6][4]{};
-    gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, cursorSsbo_);
-    gl_.GetBufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, sizeof(vals), vals);
+        if (cursorFence_[s] && gl_.ClientWaitSync) {
+            gl::GLenum st = gl_.ClientWaitSync(cursorFence_[s], gl::kSYNC_FLUSH_COMMANDS_BIT, 0);
+            if (st != gl::kALREADY_SIGNALED && st != gl::kCONDITION_SATISFIED) {
+                continue; // GPU not done yet; try again next frame (zero stall!)
+            }
+            gl_.DeleteSync(cursorFence_[s]);
+            cursorFence_[s] = nullptr;
+        }
 
-    telemetry_.valid = true;
-    telemetry_.u = pendingU_;
-    telemetry_.v = pendingV_;
-    telemetry_.continentalKm = vals[0][0];
-    telemetry_.oceanicKm = vals[0][1];
-    telemetry_.sedimentKm = vals[0][2];
-    telemetry_.elevationKm = vals[0][3] - pendingSeaLevel_;
-    telemetry_.plateId = uint32_t(std::clamp(std::lround(vals[1][0]), 0l, long(numPlates_ - 1)));
-    telemetry_.stress = vals[1][1];
-    telemetry_.magmaFlux = vals[1][3];
-    telemetry_.windSpeed = std::hypot(vals[2][0], vals[2][1]);
-    telemetry_.tempC = vals[3][0];
-    telemetry_.precip = vals[3][1];
-    telemetry_.iceThick = vals[3][2];
-    telemetry_.cloud = std::clamp(vals[4][0] * 0.75f + vals[4][1] * 0.55f, 0.0f, 1.0f);
-    telemetry_.biomeId = uint32_t(std::clamp(std::lround(vals[5][3]), 0l, 11l));
+        cursorPending_[s] = false;
+        float vals[6][4]{};
+        gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, cursorSsbo_[s]);
+        gl_.GetBufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, sizeof(vals), vals);
+
+        telemetry_.valid = true;
+        telemetry_.u = pendingU_[s];
+        telemetry_.v = pendingV_[s];
+        telemetry_.continentalKm = vals[0][0];
+        telemetry_.oceanicKm = vals[0][1];
+        telemetry_.sedimentKm = vals[0][2];
+        telemetry_.elevationKm = vals[0][3] - pendingSeaLevel_[s];
+        telemetry_.plateId = uint32_t(std::clamp(std::lround(vals[1][0]), 0l, long(numPlates_ - 1)));
+        telemetry_.stress = vals[1][1];
+        telemetry_.magmaFlux = vals[1][3];
+        telemetry_.windSpeed = std::hypot(vals[2][0], vals[2][1]);
+        telemetry_.tempC = vals[3][0];
+        telemetry_.precip = vals[3][1];
+        telemetry_.iceThick = vals[3][2];
+        telemetry_.cloud = std::clamp(vals[4][0] * 0.75f + vals[4][1] * 0.55f, 0.0f, 1.0f);
+        telemetry_.biomeId = uint32_t(std::clamp(std::lround(vals[5][3]), 0l, 11l));
+    }
 }
 
 void GlBackend::downloadTexBytes(gl::GLuint tex, gl::GLenum format, gl::GLenum type, uint32_t bpp,
@@ -851,6 +925,12 @@ void GlBackend::renderFrame(const WorldRenderUniforms& worldU,
                             const SliceRenderUniforms& sliceU) {
     int vw = 1, vh = 1;
     drawableSize(vw, vh);
+    if (vw < 16 || vh < 16) return;
+    if (vw != lastVw_ || vh != lastVh_) {
+        if (lastVw_ != 0 && gl_.Finish) gl_.Finish();
+        lastVw_ = vw;
+        lastVh_ = vh;
+    }
     gl_.Viewport(0, 0, vw, vh);
     gl_.ClearColor(0.02f, 0.04f, 0.07f, 1.0f);
     gl_.Clear(gl::kCOLOR_BUFFER_BIT);
@@ -899,6 +979,12 @@ void GlBackend::renderFrame(const WorldRenderUniforms& worldU,
 void GlBackend::renderHudOnly() {
     int vw = 1, vh = 1;
     drawableSize(vw, vh);
+    if (vw < 16 || vh < 16) return;
+    if (vw != lastVw_ || vh != lastVh_) {
+        if (lastVw_ != 0 && gl_.Finish) gl_.Finish();
+        lastVw_ = vw;
+        lastVh_ = vh;
+    }
     gl_.Viewport(0, 0, vw, vh);
     gl_.ClearColor(0.024f, 0.043f, 0.067f, 1.0f);
     gl_.Clear(gl::kCOLOR_BUFFER_BIT);

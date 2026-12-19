@@ -15,8 +15,9 @@ bool Renderer::init(const GpuContext& gpu) {
     gpu_ = &gpu;
 
     samplerWrap_ = gpu_->createNearestWrapSampler();
+    samplerLinearWrap_ = gpu_->createLinearWrapSampler();
     samplerClamp_ = gpu_->createNearestClampSampler();
-    if (!samplerWrap_ || !samplerClamp_) return false;
+    if (!samplerWrap_ || !samplerLinearWrap_ || !samplerClamp_) return false;
 
     // Upload procedural bitmap font atlas (includes solid white texel for UI quads)
     fontAtlas_ = FontAtlasData::build();
@@ -58,8 +59,9 @@ void Renderer::shutdown() {
     if (hudTB_)       { SDL_ReleaseGPUTransferBuffer(dev, hudTB_); hudTB_ = nullptr; }
     if (hudVbo_)      { SDL_ReleaseGPUBuffer(dev, hudVbo_); hudVbo_ = nullptr; }
     if (fontTex_)     { SDL_ReleaseGPUTexture(dev, fontTex_); fontTex_ = nullptr; }
-    if (samplerWrap_) { SDL_ReleaseGPUSampler(dev, samplerWrap_); samplerWrap_ = nullptr; }
-    if (samplerClamp_){ SDL_ReleaseGPUSampler(dev, samplerClamp_); samplerClamp_ = nullptr; }
+    if (samplerWrap_)       { SDL_ReleaseGPUSampler(dev, samplerWrap_); samplerWrap_ = nullptr; }
+    if (samplerLinearWrap_) { SDL_ReleaseGPUSampler(dev, samplerLinearWrap_); samplerLinearWrap_ = nullptr; }
+    if (samplerClamp_)      { SDL_ReleaseGPUSampler(dev, samplerClamp_); samplerClamp_ = nullptr; }
 
     gpu_ = nullptr;
 }
@@ -300,18 +302,18 @@ void Renderer::renderFrame(
     // ------------------------------------------------------------------
     SDL_BindGPUGraphicsPipeline(rpass, pipeWorld_);
     SDL_GPUTextureSamplerBinding worldBindings[12]{
-        { sim.crust().prev(),    samplerWrap_ },
-        { sim.crust().curr(),    samplerWrap_ },
+        { sim.crust().prev(),    samplerLinearWrap_ },
+        { sim.crust().curr(),    samplerLinearWrap_ },
         { sim.tectonic().prev(), samplerWrap_ },
         { sim.tectonic().curr(), samplerWrap_ },
-        { sim.mantle().curr(),   samplerWrap_ },
-        { sim.atmo().prev(),     samplerWrap_ },
-        { sim.atmo().curr(),     samplerWrap_ },
-        { sim.climate().prev(),  samplerWrap_ },
-        { sim.climate().curr(),  samplerWrap_ },
-        { sim.cloud().prev(),    samplerWrap_ },
-        { sim.cloud().curr(),    samplerWrap_ },
-        { sim.normalBiome(),     samplerWrap_ }
+        { sim.mantle().curr(),   samplerLinearWrap_ },
+        { sim.atmo().prev(),     samplerLinearWrap_ },
+        { sim.atmo().curr(),     samplerLinearWrap_ },
+        { sim.climate().prev(),  samplerLinearWrap_ },
+        { sim.climate().curr(),  samplerLinearWrap_ },
+        { sim.cloud().prev(),    samplerLinearWrap_ },
+        { sim.cloud().curr(),    samplerLinearWrap_ },
+        { sim.normalBiome(),     samplerLinearWrap_ }
     };
     SDL_GPUBuffer* plateBuf = sim.plateBuffer();
     SDL_BindGPUFragmentSamplers(rpass, 0, worldBindings, 12);

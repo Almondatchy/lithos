@@ -84,6 +84,10 @@ bool Functions::loadViaSdl() {
 
     ok &= loadProc(DrawArrays,         "glDrawArrays");
 
+    loadProc(FenceSync,                "glFenceSync", false);
+    loadProc(ClientWaitSync,           "glClientWaitSync", false);
+    loadProc(DeleteSync,               "glDeleteSync", false);
+
     return ok;
 }
 

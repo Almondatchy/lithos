@@ -10,6 +10,8 @@
 
 namespace lithos {
 
+class WorldBlueprint;
+
 struct PingPongTex {
     SDL_GPUTexture* a = nullptr;
     SDL_GPUTexture* b = nullptr;
@@ -32,6 +34,7 @@ public:
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate);
     void shutdown();
 
+    void setWorldBlueprint(const WorldBlueprint* blueprint);
     void regenerate(uint32_t seed, const ClimateParams& climate);
 
     // Individual GPU passes (explicit separate compute passes for hazard-free Vulkan barriers)
@@ -100,9 +103,12 @@ private:
     PingPongTex cloud_;
     SDL_GPUTexture* normalBiome_ = nullptr;
 
-    // GPU buffers
+    // GPU buffers & blueprint input texture
     SDL_GPUBuffer* plateBuffer_ = nullptr;
     SDL_GPUBuffer* sliceBuffer_ = nullptr;
+    SDL_GPUTexture* blueprintTex_ = nullptr;
+    SDL_GPUSampler* blueprintSampler_ = nullptr;
+    const WorldBlueprint* blueprint_ = nullptr;
 
     // Async cursor readback
     SDL_GPUTransferBuffer* cursorTB_ = nullptr;

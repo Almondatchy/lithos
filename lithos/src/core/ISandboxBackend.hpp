@@ -11,6 +11,8 @@
 
 namespace lithos {
 
+class WorldBlueprint;
+
 struct HudColor {
     float r, g, b, a;
 };
@@ -67,6 +69,7 @@ public:
     virtual PresentModePref setPresentMode(PresentModePref requested) = 0;
 
     // Simulation lifecycle & stepping
+    virtual void setWorldBlueprint(const WorldBlueprint* /*blueprint*/) {}
     virtual bool initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) = 0;
     virtual bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) = 0;
     virtual void regenerate(uint32_t seed, const ClimateParams& climate) = 0;

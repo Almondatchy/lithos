@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.lithos.sandbox'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.lithos.sandbox"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0.0-lite"
+
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+
+        externalNativeBuild {
+            cmake {
+                arguments "-DLITHOS_ANDROID_LITE=ON",
+                          "-DLITHOS_ENABLE_VULKAN=OFF",
+                          "-DLITHOS_FETCH_SDL3=ON",
+                          "-DANDROID_STL=c++_shared"
+                cppFlags "-std=c++20 -O3"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    externalNativeBuild {
+        cmake {
+            path file('../../lithos/CMakeLists.txt')
+            version '3.24.0+'
+        }
+    }
+}

@@ -91,3 +91,36 @@ All configuration is handled inside the graphical interface and saved automatica
 | `Esc` | Close modal or quit |
 
 See `lithos/README.md` for architecture notes and the Linux Vulkan validation checklist.
+
+---
+
+## Windows & Android Lite Builds
+
+### Windows x64 (MSVC)
+```powershell
+cmake --preset win-msvc-release
+cmake --build --preset win-msvc-release
+.\build\win-msvc\lithos\Release\lithos.exe
+```
+
+### Windows x64 (MinGW-w64 cross-compile from Linux)
+```bash
+make win-mingw
+# or:
+cmake --preset win-mingw-release && cmake --build --preset win-mingw-release -j$(nproc)
+```
+
+### Android Lite (Gradle + NDK, CPU Thread Pool, Touch UI)
+```bash
+cd android
+gradle assembleDebug
+# Defaults to 512x256, landscape fullscreen, 2-finger pinch-zoom/pan, SDL_GetPrefPath storage
+```
+
+---
+
+## World Blueprint Editor & Sim Speed
+
+- **Pre-Generation Blueprint Editor (`DESIGN WORLD` / `BLUEPRNT`)**: Draw wraparound plate boundaries (`BORDER`), toggle continental vs. oceanic interiors (`CONT/OCN`), drag plate drift velocity arrows (`DRIFT`), and place up to 32 mantle plumes (`HOTSPOT`) before generating the planet.
+- **Simulation Speed (`0.25X`, `0.5X`, `1X`, `2X`, `4X`)**: Live multiplier button in the top bar and inside `F10` Configuration, saved as `sim_speed=` in `lithos.cfg`.
+

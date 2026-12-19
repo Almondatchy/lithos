@@ -39,6 +39,7 @@ public:
     bool setFullscreen(bool fullscreen) override;
     PresentModePref setPresentMode(PresentModePref requested) override;
 
+    void setWorldBlueprint(const WorldBlueprint* blueprint) override;
     bool initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) override;
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) override;
     void regenerate(uint32_t seed, const ClimateParams& climate) override;
@@ -84,10 +85,11 @@ private:
 
     bool createSimResources();
     void releaseSimResources();
-    gl::GLuint createTex2D(uint32_t w, uint32_t h, gl::GLenum internalFmt, bool wrapRepeat) const;
+    gl::GLuint createTex2D(uint32_t w, uint32_t h, gl::GLenum internalFmt, bool wrapRepeat, bool linearFilter = false) const;
+    void uploadBlueprintTexture();
     void generatePlatesCpu(uint32_t seed);
     void uploadSimUniforms(const SimUniforms& u) const;
-    void computeBarrier() const;
+    void computeBarrier(gl::GLbitfield bits = gl::kSHADER_IMAGE_ACCESS_BARRIER_BIT | gl::kTEXTURE_FETCH_BARRIER_BIT) const;
 
     void downloadTexBytes(gl::GLuint tex, gl::GLenum format, gl::GLenum type, uint32_t bpp,
                           std::vector<uint8_t>& outBytes) const;
@@ -100,6 +102,8 @@ private:
     gl::Functions gl_{};
     std::string driverName_ = "OpenGL 4.3";
     PresentModePref presentMode_ = PresentModePref::VSync;
+    int lastVw_ = 0;
+    int lastVh_ = 0;
 
     // Programs
     gl::GLuint progGenesis_ = 0;
@@ -145,15 +149,19 @@ private:
     GlPingPong climate_;
     GlPingPong cloud_;
     gl::GLuint normalBiome_ = 0;
+    gl::GLuint blueprintTex_ = 0;
+    const WorldBlueprint* blueprint_ = nullptr;
+    uint32_t uploadedBpVersion_ = 0;
 
     gl::GLuint plateSsbo_ = 0;
     gl::GLuint sliceSsbo_ = 0;
-    gl::GLuint cursorSsbo_ = 0;
-
-    bool cursorPending_ = false;
-    float pendingU_ = 0.5f;
-    float pendingV_ = 0.5f;
-    float pendingSeaLevel_ = 0.0f;
+    gl::GLuint cursorSsbo_[2]{ 0, 0 };
+    gl::GLsync cursorFence_[2]{ nullptr, nullptr };
+    bool cursorPending_[2]{ false, false };
+    float pendingU_[2]{ 0.5f, 0.5f };
+    float pendingV_[2]{ 0.5f, 0.5f };
+    float pendingSeaLevel_[2]{ 0.0f, 0.0f };
+    uint32_t cursorSlot_ = 0;
     CursorTelemetry telemetry_{};
 };
 

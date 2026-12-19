@@ -68,16 +68,34 @@ inline constexpr std::array<GridPreset, 4> kGridPresets{{
     { 4096, 2048, "4096x2048", 1152 }
 }};
 
+inline constexpr std::array<float, 5> kSimSpeedPresets{{ 0.25f, 0.5f, 1.0f, 2.0f, 4.0f }};
+
+inline constexpr const char* simSpeedLabel(float speed) {
+    if (speed < 0.375f) return "0.25X";
+    if (speed < 0.75f)  return "0.5X";
+    if (speed < 1.5f)   return "1X";
+    if (speed < 3.0f)   return "2X";
+    return "4X";
+}
+
 struct AppSettings {
+#if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
+    BackendPref backend = BackendPref::CPU;
+    uint32_t gridWidth = 512;
+    uint32_t gridHeight = 256;
+    bool fullscreen = true;
+#else
     BackendPref backend = BackendPref::Auto;
     uint32_t gridWidth = kDefaultGridWidth;
     uint32_t gridHeight = kDefaultGridHeight;
+    bool fullscreen = false;
+#endif
     uint32_t seed = 1337;
     std::string snapshotPath = "lithos_world.bin";
-    bool fullscreen = false;
     PresentModePref presentMode = PresentModePref::VSync;
     bool enableValidation = false;
     bool showLauncherOnStartup = true;
+    float simSpeed = 1.0f;
     int windowWidth = 1440;
     int windowHeight = 860;
 
@@ -88,6 +106,7 @@ std::string resolveConfigPath();
 bool loadAppSettings(AppSettings& outSettings);
 bool saveAppSettings(const AppSettings& settings);
 uint32_t findGridPresetIndex(uint32_t w, uint32_t h);
+uint32_t findSimSpeedIndex(float speed);
 uint32_t estimateGridVramMB(uint32_t w, uint32_t h);
 
 } // namespace lithos

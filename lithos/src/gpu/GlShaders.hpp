@@ -21,6 +21,8 @@ layout(std430, binding = 0) readonly buffer PlateBuffer {
     Plate plates[];
 } plateBuf;
 
+layout(binding = 0) uniform sampler2D texBlueprint;
+
 layout(binding = 0, rgba32f) uniform writeonly image2D outCrust;
 layout(binding = 1, rgba32f) uniform writeonly image2D outTectonic;
 layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
@@ -102,33 +104,60 @@ void main() {
     uint seed = u.gridInfo.w;
     uint numPlates = u.gridInfo.z;
 
-    float warpX = (periodicFbm(uv + vec2(0.17, 0.31), 6.0, seed + 17u) - 0.5) * 0.085;
-    float warpY = (periodicFbm(uv + vec2(0.63, 0.09), 6.0, seed + 53u) - 0.5) * 0.065;
-    vec2 wuv = vec2(fract(uv.x + warpX + 1.0), clamp(uv.y + warpY, 0.001, 0.999));
-
+    bool useBlueprint = (u.extra.y > 0.5);
     uint bestId = 0u;
     uint secondId = 0u;
     float bestDist = 1e9;
     float secondDist = 1e9;
+    float edgeDist = 0.08;
+    float boundaryMask = 0.0;
+    float hotspotBoost = 0.0;
 
-    for (uint i = 0u; i < numPlates; ++i) {
-        vec2 pSeed = plateBuf.plates[i].seedVel.xy;
-        float d = sphereWrapDist(wuv, pSeed);
-        if (d < bestDist) {
-            secondDist = bestDist;
-            secondId = bestId;
-            bestDist = d;
-            bestId = i;
-        } else if (d < secondDist) {
-            secondDist = d;
-            secondId = i;
+    if (useBlueprint) {
+        ivec2 bpSize = textureSize(texBlueprint, 0);
+        ivec2 bpC = ivec2(int(floor(uv.x * float(bpSize.x))) % bpSize.x, clamp(int(floor(uv.y * float(bpSize.y))), 0, bpSize.y - 1));
+        vec4 bp = texelFetch(texBlueprint, bpC, 0);
+        bestId = min(uint(round(bp.r * 255.0 / 8.0)), numPlates - 1u);
+        boundaryMask = (bp.g > 0.5) ? 0.92 : 0.0;
+        hotspotBoost = bp.b;
+        secondId = bestId;
+        for (int dy = -2; dy <= 2 && secondId == bestId; ++dy) {
+            int yy = clamp(bpC.y + dy, 0, bpSize.y - 1);
+            for (int dx = -2; dx <= 2; ++dx) {
+                int xx = (bpC.x + dx + bpSize.x) % bpSize.x;
+                uint nb = min(uint(round(texelFetch(texBlueprint, ivec2(xx, yy), 0).r * 255.0 / 8.0)), numPlates - 1u);
+                if (nb != bestId) {
+                    secondId = nb;
+                    boundaryMask = max(boundaryMask, clamp(1.0 - length(vec2(float(dx), float(dy))) / 3.2, 0.0, 1.0) * 0.85);
+                    break;
+                }
+            }
         }
+        edgeDist = (1.0 - boundaryMask) * 0.14;
+    } else {
+        float warpX = (periodicFbm(uv + vec2(0.17, 0.31), 6.0, seed + 17u) - 0.5) * 0.085;
+        float warpY = (periodicFbm(uv + vec2(0.63, 0.09), 6.0, seed + 53u) - 0.5) * 0.065;
+        vec2 wuv = vec2(fract(uv.x + warpX + 1.0), clamp(uv.y + warpY, 0.001, 0.999));
+
+        for (uint i = 0u; i < numPlates; ++i) {
+            vec2 pSeed = plateBuf.plates[i].seedVel.xy;
+            float d = sphereWrapDist(wuv, pSeed);
+            if (d < bestDist) {
+                secondDist = bestDist;
+                secondId = bestId;
+                bestDist = d;
+                bestId = i;
+            } else if (d < secondDist) {
+                secondDist = d;
+                secondId = i;
+            }
+        }
+        edgeDist = secondDist - bestDist;
+        boundaryMask = exp(-edgeDist * 52.0);
     }
 
     Plate pA = plateBuf.plates[bestId];
     Plate pB = plateBuf.plates[secondId];
-    float edgeDist = secondDist - bestDist;
-    float boundaryMask = exp(-edgeDist * 52.0);
 
     vec2 pAuv = pA.seedVel.xy;
     vec2 pBuv = pB.seedVel.xy;
@@ -136,7 +165,7 @@ void main() {
     du -= floor(du + 0.5);
     vec2 nAB = vec2(du * 2.0, pBuv.y - pAuv.y);
     nAB /= max(length(nAB), 1e-4);
-    float convergence = dot(pA.seedVel.zw - pB.seedVel.zw, nAB) * 40.0;
+    float convergence = (secondId == bestId) ? 0.0 : dot(pA.seedVel.zw - pB.seedVel.zw, nAB) * 40.0;
 
     float contNoise = periodicFbm(uv, 6.0, seed + 211u);
     float detailNoise = periodicFbm(uv, 24.0, seed + 409u);
@@ -144,6 +173,9 @@ void main() {
     float lat = abs(uv.y - 0.5) * 2.0;
 
     float contScore = pA.phys.y * 0.56 + contNoise * 0.52 + (detailNoise - 0.5) * 0.16 - 0.12;
+    if (useBlueprint) {
+        contScore = ((pA.colorType.w > 0.5) ? 0.72 : 0.18) + (contNoise - 0.5) * 0.28 + (detailNoise - 0.5) * 0.14;
+    }
     contScore += smoothstep(0.75, 1.0, lat) * 0.08 * (detailNoise - 0.35);
 
     float contMask = smoothstep(0.46, 0.56, contScore);
@@ -177,7 +209,12 @@ void main() {
     }
 
     float plumeField = periodicFbm(uv + vec2(0.41, 0.73), 8.0, seed + 997u);
-    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * 0.85 + magma * 0.45;
+    float mantleHeat = smoothstep(0.68, 0.88, plumeField) * (useBlueprint ? 0.35 : 0.85) + magma * 0.45 + hotspotBoost * 1.15;
+    if (hotspotBoost > 0.15) {
+        magma = clamp(magma + hotspotBoost * 0.85, 0.0, 1.4);
+        contThick += hotspotBoost * 8.0;
+        uplift += hotspotBoost * 0.35;
+    }
     float lithoTemp = clamp(0.25 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
 
     float crustAge = mix(clamp(edgeDist * 5.2 + detailNoise * 0.15, 0.02, 0.98), 0.75, contMask);
@@ -1131,14 +1168,31 @@ void main() {
     float seaLevel = u.interp.z;
     float tSec = u.interp.w;
 
-    vec4 crust   = mix(sampleWrapBilinear(texCrustPrev, uv, W, H),   sampleWrapBilinear(texCrustCurr, uv, W, H), aGeo);
+    bool blendGeo = (aGeo < 0.999);
+    bool blendWth = (aWth < 0.999);
+    bool needRelief = (u.lensW0.x > 0.005);
+    bool needTect   = (u.lensW0.y > 0.005);
+    bool needElev   = (u.lensW0.z > 0.005);
+    bool needTemp   = (u.lensW0.w > 0.005);
+    bool needRain   = (u.lensW1.x > 0.005);
+    bool needWind   = (u.lensW1.y > 0.005);
+    bool needCrust  = (u.lensW1.z > 0.005);
+    bool needMagma  = (u.lensW1.w > 0.005);
+
+    // Hardware 1-tap bilinear filtering on continuous textures (~4x less bandwidth)
+    vec4 crust   = blendGeo ? mix(texture(texCrustPrev, uv), texture(texCrustCurr, uv), aGeo) : texture(texCrustCurr, uv);
     vec4 tectN   = sampleWrapNearest(texTectCurr, uv, W, H);
-    vec4 tectS   = mix(sampleWrapBilinear(texTectPrev, uv, W, H),    sampleWrapBilinear(texTectCurr, uv, W, H), aGeo);
-    vec4 mantle  = sampleWrapBilinear(texMantle, uv, W, H);
-    vec4 atmo    = mix(sampleWrapBilinear(texAtmoPrev, uv, W, H),    sampleWrapBilinear(texAtmoCurr, uv, W, H), aWth);
-    vec4 clim    = mix(sampleWrapBilinear(texClimatePrev, uv, W, H), sampleWrapBilinear(texClimateCurr, uv, W, H), aWth);
-    vec2 cloud   = mix(sampleWrapBilinear(texCloudPrev, uv, W, H).xy,sampleWrapBilinear(texCloudCurr, uv, W, H).xy, aWth);
-    vec4 normBio = sampleWrapBilinear(texNormalBiome, uv, W, H);
+    vec4 tectS   = blendGeo ? mix(sampleWrapBilinear(texTectPrev, uv, W, H), sampleWrapBilinear(texTectCurr, uv, W, H), aGeo)
+                            : sampleWrapBilinear(texTectCurr, uv, W, H);
+    vec4 mantle  = texture(texMantle, uv);
+    vec4 atmo    = needWind ? (blendWth ? mix(texture(texAtmoPrev, uv), texture(texAtmoCurr, uv), aWth) : texture(texAtmoCurr, uv)) : vec4(0.0);
+    vec4 clim    = (needRelief || needTemp || needRain)
+                 ? (blendWth ? mix(texture(texClimatePrev, uv), texture(texClimateCurr, uv), aWth) : texture(texClimateCurr, uv))
+                 : vec4(0.0);
+    vec2 cloud   = (needRelief && u.toggles0.y > 0.5)
+                 ? (blendWth ? mix(texture(texCloudPrev, uv).xy, texture(texCloudCurr, uv).xy, aWth) : texture(texCloudCurr, uv).xy)
+                 : vec2(0.0);
+    vec4 normBio = texture(texNormalBiome, uv);
 
     float elev = crust.w - seaLevel;
     vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
@@ -1148,67 +1202,87 @@ void main() {
 
     int pid = int(clamp(round(tectN.x), 0.0, 31.0));
     float bEdge = 0.0;
-    float pxU = 1.5 / float(W);
-    float pxV = 1.5 / float(H);
-    if (int(round(sampleWrapNearest(texTectCurr, vec2(fract(uv.x + pxU), uv.y), W, H).x)) != pid ||
-        int(round(sampleWrapNearest(texTectCurr, vec2(uv.x, min(0.999, uv.y + pxV)), W, H).x)) != pid) {
-        bEdge = 1.0;
-    }
-
-    float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-    vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar) * shade;
-    if (elev < 0.0 && clim.z < 0.4) {
-        vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
-        lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
+    if (u.toggles0.w > 0.5 || needTect) {
+        float pxU = 1.5 / float(W);
+        float pxV = 1.5 / float(H);
+        if (int(round(sampleWrapNearest(texTectCurr, vec2(fract(uv.x + pxU), uv.y), W, H).x)) != pid ||
+            int(round(sampleWrapNearest(texTectCurr, vec2(uv.x, min(0.999, uv.y + pxV)), W, H).x)) != pid) {
+            bEdge = 1.0;
+        }
     }
 
     float magmaGlow = smoothstep(0.32, 1.0, tectS.w);
     vec3 lavaCol = mix(vec3(0.910, 0.365, 0.165), vec3(1.0, 0.682, 0.259), clamp(magmaGlow, 0.0, 1.0));
-    float flicker = 0.85 + 0.15 * sin(tSec * 7.0 + uv.x * 120.0 + uv.y * 80.0);
-    lRelief += lavaCol * magmaGlow * 0.42 * flicker;
+    float flicker = (magmaGlow > 0.01 || needMagma) ? (0.85 + 0.15 * sin(tSec * 7.0 + uv.x * 120.0 + uv.y * 80.0)) : 1.0;
 
-    if (u.toggles0.y > 0.5) {
-        vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
-        vec2 shCld = mix(sampleWrapBilinear(texCloudPrev, shadowUV, W, H).xy, sampleWrapBilinear(texCloudCurr, shadowUV, W, H).xy, aWth);
-        lRelief *= (1.0 - clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0) * 0.30);
-        float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55, 0.0, 0.94);
-        vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
-        lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+    vec3 color = vec3(0.0);
+    if (needRelief) {
+        float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
+        vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar) * shade;
+        if (elev < 0.0 && clim.z < 0.4) {
+            vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
+            lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
+        }
+        lRelief += lavaCol * magmaGlow * 0.42 * flicker;
+
+        if (u.toggles0.y > 0.5) {
+            vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
+            vec2 shCld = blendWth ? mix(texture(texCloudPrev, shadowUV).xy, texture(texCloudCurr, shadowUV).xy, aWth)
+                                  : texture(texCloudCurr, shadowUV).xy;
+            lRelief *= (1.0 - clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0) * 0.30);
+            float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55, 0.0, 0.94);
+            vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
+            lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+        }
+        color += lRelief * u.lensW0.x;
+    }
+    if (needTect) {
+        vec3 plateTint = plateBuf.plates[pid].colorType.rgb;
+        vec3 lTect = mix(plateTint * (0.62 + 0.42 * ndl), vec3(0.08, 0.11, 0.15), (elev < 0.0) ? 0.25 : 0.0);
+        lTect = mix(lTect, vec3(0.85, 0.22, 0.22), clamp(tectS.y * 0.85, 0.0, 1.0));
+        lTect = mix(lTect, vec3(0.96, 0.75, 0.22), clamp(bEdge * 0.85, 0.0, 1.0));
+        if (tectS.z < -0.15) lTect = mix(lTect, vec3(0.22, 0.78, 0.95), clamp(-tectS.z, 0.0, 1.0) * 0.6);
+        color += lTect * u.lensW0.y;
+    }
+    if (needElev) {
+        vec3 lElev = heatmapElev(elev) * (0.72 + 0.38 * ndl);
+        if (abs(fract(elev * 1.25) - 0.5) < 0.04) lElev *= 0.82;
+        if (abs(elev) < 0.06) lElev = vec3(0.96, 0.98, 1.0);
+        color += lElev * u.lensW0.z;
+    }
+    if (needTemp) {
+        vec3 lTemp = heatmapTemp(clim.x) * (0.78 + 0.28 * ndl);
+        if (abs(elev) < 0.05) lTemp = mix(lTemp, vec3(0.08), 0.55);
+        color += lTemp * u.lensW0.w;
+    }
+    if (needRain) {
+        vec3 lRain = heatmapRain(clim.y) * (0.76 + 0.28 * ndl);
+        if (abs(elev) < 0.05) lRain = mix(lRain, vec3(0.06, 0.12, 0.18), 0.6);
+        color += lRain * u.lensW1.x;
+    }
+    if (needWind) {
+        float wSpd = clamp(length(atmo.xy) / 1.1, 0.0, 1.0);
+        vec3 lWind = mix(vec3(0.08, 0.16, 0.28), vec3(0.18, 0.78, 0.86), wSpd);
+        lWind = mix(lWind, vec3(0.98, 0.84, 0.28), smoothstep(0.55, 0.95, wSpd));
+        if (abs(fract(atmo.z * 14.0) - 0.5) < 0.045) lWind = mix(lWind, vec3(1.0), 0.42);
+        if (abs(elev) < 0.05) lWind = mix(lWind, vec3(0.95), 0.35);
+        color += lWind * u.lensW1.y;
+    }
+    if (needCrust) {
+        vec3 lCrust = (crust.x > 4.0)
+            ? mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0))
+            : mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
+        color += lCrust * (0.76 + 0.30 * ndl) * u.lensW1.z;
+    }
+    if (needMagma) {
+        vec3 lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));
+        lMagma += lavaCol * clamp(tectS.w * 1.15, 0.0, 1.3) * flicker;
+        lMagma += vec3(0.95, 0.95, 1.0) * clamp(mantle.w, 0.0, 1.0) * 0.75;
+        color += lMagma * u.lensW1.w;
     }
 
-    vec3 plateTint = plateBuf.plates[pid].colorType.rgb;
-    vec3 lTect = mix(plateTint * (0.62 + 0.42 * ndl), vec3(0.08, 0.11, 0.15), (elev < 0.0) ? 0.25 : 0.0);
-    lTect = mix(lTect, vec3(0.85, 0.22, 0.22), clamp(tectS.y * 0.85, 0.0, 1.0));
-    lTect = mix(lTect, vec3(0.96, 0.75, 0.22), clamp(bEdge * 0.85, 0.0, 1.0));
-    if (tectS.z < -0.15) lTect = mix(lTect, vec3(0.22, 0.78, 0.95), clamp(-tectS.z, 0.0, 1.0) * 0.6);
-
-    vec3 lElev = heatmapElev(elev) * (0.72 + 0.38 * ndl);
-    if (abs(fract(elev * 1.25) - 0.5) < 0.04) lElev *= 0.82;
-    if (abs(elev) < 0.06) lElev = vec3(0.96, 0.98, 1.0);
-
-    vec3 lTemp = heatmapTemp(clim.x) * (0.78 + 0.28 * ndl);
-    if (abs(elev) < 0.05) lTemp = mix(lTemp, vec3(0.08), 0.55);
-
-    vec3 lRain = heatmapRain(clim.y) * (0.76 + 0.28 * ndl);
-    if (abs(elev) < 0.05) lRain = mix(lRain, vec3(0.06, 0.12, 0.18), 0.6);
-
-    float wSpd = clamp(length(atmo.xy) / 1.1, 0.0, 1.0);
-    vec3 lWind = mix(vec3(0.08, 0.16, 0.28), vec3(0.18, 0.78, 0.86), wSpd);
-    lWind = mix(lWind, vec3(0.98, 0.84, 0.28), smoothstep(0.55, 0.95, wSpd));
-    if (abs(fract(atmo.z * 14.0) - 0.5) < 0.045) lWind = mix(lWind, vec3(1.0), 0.42);
-    if (abs(elev) < 0.05) lWind = mix(lWind, vec3(0.95), 0.35);
-
-    vec3 lCrust = (crust.x > 4.0)
-        ? mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0))
-        : mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
-    lCrust *= (0.76 + 0.30 * ndl);
-
-    vec3 lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));
-    lMagma += lavaCol * clamp(tectS.w * 1.15, 0.0, 1.3) * flicker;
-    lMagma += vec3(0.95, 0.95, 1.0) * clamp(mantle.w, 0.0, 1.0) * 0.75;
-
     float wSum = max(0.0001, u.lensW0.x + u.lensW0.y + u.lensW0.z + u.lensW0.w + u.lensW1.x + u.lensW1.y + u.lensW1.z + u.lensW1.w);
-    vec3 color = (lRelief*u.lensW0.x + lTect*u.lensW0.y + lElev*u.lensW0.z + lTemp*u.lensW0.w + lRain*u.lensW1.x + lWind*u.lensW1.y + lCrust*u.lensW1.z + lMagma*u.lensW1.w) / wSum;
+    color /= wSum;
 
     if (u.toggles0.w > 0.5 && u.lensW0.y < 0.85) {
         color = mix(color, mix(vec3(0.85, 0.22, 0.23), vec3(0.95, 0.65, 0.22), clamp(tectS.w + 0.2, 0.0, 1.0)), bEdge * 0.58);
@@ -1221,7 +1295,8 @@ void main() {
         vec2 cellId = floor(uv * cellScale);
         vec2 cellUV = fract(uv * cellScale) - 0.5;
         vec2 cellCenter = (cellId + 0.5) / cellScale;
-        vec2 wv = mix(sampleWrapBilinear(texAtmoPrev, cellCenter, W, H).xy, sampleWrapBilinear(texAtmoCurr, cellCenter, W, H).xy, aWth);
+        vec2 wv = blendWth ? mix(texture(texAtmoPrev, cellCenter).xy, texture(texAtmoCurr, cellCenter).xy, aWth)
+                           : texture(texAtmoCurr, cellCenter).xy;
         float sp = length(wv);
         if (sp > 0.08) {
             vec2 dir = wv / sp;

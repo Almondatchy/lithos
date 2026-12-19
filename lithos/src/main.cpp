@@ -1,13 +1,18 @@
 #include "core/BackendFactory.hpp"
 #include "core/Camera.hpp"
 #include "core/Config.hpp"
+#include "core/FrameProfiler.hpp"
 #include "core/ISandboxBackend.hpp"
 #include "core/Snapshot.hpp"
 #include "core/Types.hpp"
+#include "core/WorldBlueprint.hpp"
+#include "ui/BlueprintEditor.hpp"
 #include "ui/Hud.hpp"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -80,6 +85,175 @@ void handleConfigBackspace(ConfigUiState& cfg) {
     }
 }
 
+struct TouchTracker {
+    struct Finger {
+        bool active = false;
+        SDL_FingerID id = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+    };
+    std::array<Finger, 2> fingers{};
+    float prevPinchDist = 0.0f;
+    float prevMidX = 0.0f;
+    float prevMidY = 0.0f;
+
+    int activeCount() const {
+        return (fingers[0].active ? 1 : 0) + (fingers[1].active ? 1 : 0);
+    }
+
+    int findIndex(SDL_FingerID id) const {
+        for (int i = 0; i < 2; ++i) {
+            if (fingers[i].active && fingers[i].id == id) return i;
+        }
+        return -1;
+    }
+
+    int addOrUpdate(SDL_FingerID id, float x, float y) {
+        int idx = findIndex(id);
+        if (idx >= 0) {
+            fingers[idx].x = x;
+            fingers[idx].y = y;
+            return idx;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (!fingers[i].active) {
+                fingers[i] = { true, id, x, y };
+                if (activeCount() == 2) {
+                    prevPinchDist = std::hypot(fingers[1].x - fingers[0].x, fingers[1].y - fingers[0].y);
+                    prevMidX = 0.5f * (fingers[0].x + fingers[1].x);
+                    prevMidY = 0.5f * (fingers[0].y + fingers[1].y);
+                }
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    void remove(SDL_FingerID id) {
+        int idx = findIndex(id);
+        if (idx >= 0) fingers[idx].active = false;
+        prevPinchDist = 0.0f;
+    }
+};
+
+// Runs the interactive pre-generation Blueprint Editor modal loop.
+// Returns true if the user clicked GENERATE PLANET, false on BACK/QUIT.
+bool runBlueprintEditorModal(ISandboxBackend& backend,
+                             WorldBlueprint& blueprint,
+                             BlueprintEditor& editor,
+                             uint32_t seed,
+                             std::mt19937& seedRng,
+                             bool& running) {
+    if (blueprint.numPlates() == 0) {
+        blueprint.autoSeedRandom(seed, 12);
+    }
+
+    BlueprintEditorState st{};
+    st.open = true;
+    st.seed = seed;
+
+    while (running && st.open) {
+        int viewWi = 1, viewHi = 1;
+        backend.drawableSize(viewWi, viewHi);
+        float viewW = float(viewWi);
+        float viewH = float(viewHi);
+        int winW = 1, winH = 1;
+        SDL_GetWindowSize(backend.window(), &winW, &winH);
+        float dpiScaleX = (winW > 0) ? (viewW / float(winW)) : 1.0f;
+        float dpiScaleY = (winH > 0) ? (viewH / float(winH)) : 1.0f;
+
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            switch (ev.type) {
+                case SDL_EVENT_QUIT:
+                    running = false;
+                    return false;
+                case SDL_EVENT_MOUSE_MOTION:
+                    st.mouseX = ev.motion.x * dpiScaleX;
+                    st.mouseY = ev.motion.y * dpiScaleY;
+                    break;
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                    st.mouseX = ev.button.x * dpiScaleX;
+                    st.mouseY = ev.button.y * dpiScaleY;
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        st.mouseDown = true;
+                        st.mousePressed = true;
+                    }
+                    break;
+                case SDL_EVENT_MOUSE_BUTTON_UP:
+                    if (ev.button.button == SDL_BUTTON_LEFT) {
+                        st.mouseDown = false;
+                        st.mouseReleased = true;
+                    }
+                    break;
+                case SDL_EVENT_FINGER_DOWN:
+                    st.mouseX = ev.tfinger.x * viewW;
+                    st.mouseY = ev.tfinger.y * viewH;
+                    st.mouseDown = true;
+                    st.mousePressed = true;
+                    break;
+                case SDL_EVENT_FINGER_MOTION:
+                    st.mouseX = ev.tfinger.x * viewW;
+                    st.mouseY = ev.tfinger.y * viewH;
+                    break;
+                case SDL_EVENT_FINGER_UP:
+                    st.mouseDown = false;
+                    st.mouseReleased = true;
+                    break;
+                case SDL_EVENT_KEY_DOWN:
+                    if (ev.key.key == SDLK_ESCAPE) {
+                        st.backRequested = true;
+                    } else if (ev.key.key == SDLK_Z && (ev.key.mod & SDL_KMOD_CTRL)) {
+                        st.undoRequested = true;
+                    }
+                    break;
+                default: break;
+            }
+        }
+
+        const bool* keys = SDL_GetKeyboardState(nullptr);
+        st.shiftHeld = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
+
+        editor.buildAndHandle(backend.hudCanvas(), viewW, viewH, blueprint, st);
+
+        if (st.autoSeedRequested) {
+            st.autoSeedRequested = false;
+            blueprint.pushUndo();
+            st.seed = seedRng();
+            blueprint.autoSeedRandom(st.seed, 12);
+            st.statusMsg = "GENERATED RANDOM TEMPLATE — EDIT BORDERS, DRIFT & HOTSPOTS";
+        }
+        if (st.undoRequested) {
+            st.undoRequested = false;
+            st.statusMsg = blueprint.undo() ? "UNDID LAST EDIT" : "NOTHING TO UNDO";
+        }
+        if (st.clearRequested) {
+            st.clearRequested = false;
+            blueprint.pushUndo();
+            blueprint.clear();
+            st.statusMsg = "CLEARED CANVAS — DRAW CLOSED LOOPS TO CREATE PLATES";
+        }
+        if (st.backRequested) {
+            st.open = false;
+            return false;
+        }
+        if (st.generateRequested) {
+            blueprint.active = true;
+            blueprint.bakeHotspotField();
+            st.open = false;
+            return true;
+        }
+
+        uint64_t hudStart = SDL_GetPerformanceCounter();
+        backend.renderHudOnly();
+        double hudMs = double(SDL_GetPerformanceCounter() - hudStart) * 1000.0 / double(SDL_GetPerformanceFrequency());
+        if (hudMs < 4.0) {
+            SDL_Delay(Uint32(4.0 - hudMs));
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -107,7 +281,11 @@ int main(int /*argc*/, char** /*argv*/) {
     }
 
     Hud hud;
+    BlueprintEditor bpEditor;
+    WorldBlueprint blueprint;
+    FrameProfiler profiler;
     HudState hudState{};
+    hudState.simSpeed = settings.simSpeed;
     hudState.config.gpuDriverName = backend->driverName();
     hudState.config.activeBackendLabel = std::string(backendKindShortName(backend->kind()));
     hudState.config.activeBackendKind = backend->kind();
@@ -127,6 +305,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
     bool running = true;
     bool textInputActive = false;
+    bool launchedWithBlueprint = false;
 
     auto syncTextInput = [&](bool needText) {
         if (needText && !textInputActive) {
@@ -209,6 +388,15 @@ int main(int /*argc*/, char** /*argv*/) {
                 hudState.config.defaultsRequested = false;
                 hudState.config.syncFromSettings(AppSettings::defaults());
             }
+            if (hudState.config.designWorldRequested) {
+                hudState.config.designWorldRequested = false;
+                hudState.config.commitTextFields();
+                syncTextInput(false);
+                if (runBlueprintEditorModal(*backend, blueprint, bpEditor, hudState.config.draft.seed, seedRng, running)) {
+                    launchedWithBlueprint = true;
+                    hudState.config.launchRequested = true;
+                }
+            }
             if (hudState.config.quitRequested) {
                 running = false;
             }
@@ -235,7 +423,12 @@ int main(int /*argc*/, char** /*argv*/) {
                 launched = true;
             }
 
+            uint64_t hudStart = SDL_GetPerformanceCounter();
             backend->renderHudOnly();
+            double hudMs = double(SDL_GetPerformanceCounter() - hudStart) * 1000.0 / double(SDL_GetPerformanceFrequency());
+            if (hudMs < 4.0) {
+                SDL_Delay(Uint32(4.0 - hudMs));
+            }
         }
         syncTextInput(false);
     }
@@ -248,6 +441,11 @@ int main(int /*argc*/, char** /*argv*/) {
     // ----------------------------------------------------------------------
     // Phase 2: Initialize Simulation Grid & Enter Live Sandbox
     // ----------------------------------------------------------------------
+    if (launchedWithBlueprint) {
+        backend->setWorldBlueprint(&blueprint);
+    } else {
+        backend->setWorldBlueprint(nullptr);
+    }
     if (!backend->initSim(sessionGridW, sessionGridH, settings.seed)) {
         std::fprintf(stderr, "[Lithos] Failed to initialize %s simulation backend.\n",
                      backendKindShortName(backend->kind()).data());
@@ -259,6 +457,7 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.config.isLauncher = false;
     hudState.config.focusedField = TextFieldId::None;
     hudState.config.syncFromSettings(settings);
+    hudState.simSpeed = settings.simSpeed;
     hudState.seed = settings.seed;
     hudState.gridW = sessionGridW;
     hudState.gridH = sessionGridH;
@@ -290,11 +489,14 @@ int main(int /*argc*/, char** /*argv*/) {
 
     bool panning = false;
     bool leftDown = false;
+    bool needsVisualRefresh = true;
+    float prevSeaLevel = hudState.climate.seaLevelOffset;
     float prevMouseU = 0.5f;
     float prevMouseV = 0.5f;
     float lastMouseX = 0.0f;
     float lastMouseY = 0.0f;
     float fpsSmooth = 60.0f;
+    TouchTracker touch{};
 
     uint64_t perfFreq = SDL_GetPerformanceFrequency();
     uint64_t prevCounter = SDL_GetPerformanceCounter();
@@ -317,6 +519,7 @@ int main(int /*argc*/, char** /*argv*/) {
     };
 
     while (running) {
+        FrameProfiler::ScopedStage frameScope(profiler, FrameProfiler::FrameTotal);
         uint64_t nowCounter = SDL_GetPerformanceCounter();
         float frameDt = float(double(nowCounter - prevCounter) / double(perfFreq));
         prevCounter = nowCounter;
@@ -402,6 +605,65 @@ int main(int /*argc*/, char** /*argv*/) {
                     }
                     break;
                 }
+                case SDL_EVENT_FINGER_DOWN: {
+                    float tx = ev.tfinger.x * viewW;
+                    float ty = ev.tfinger.y * viewH;
+                    touch.addOrUpdate(ev.tfinger.fingerID, tx, ty);
+                    if (touch.activeCount() == 1) {
+                        hudState.mouseX = tx;
+                        hudState.mouseY = ty;
+                        lastMouseX = tx;
+                        lastMouseY = ty;
+                        leftDown = true;
+                        hudState.mouseDown = true;
+                        hudState.mousePressed = true;
+                    } else {
+                        leftDown = false;
+                        hudState.mouseDown = false;
+                    }
+                    break;
+                }
+                case SDL_EVENT_FINGER_MOTION: {
+                    float tx = ev.tfinger.x * viewW;
+                    float ty = ev.tfinger.y * viewH;
+                    touch.addOrUpdate(ev.tfinger.fingerID, tx, ty);
+                    if (touch.activeCount() == 1) {
+                        hudState.mouseX = tx;
+                        hudState.mouseY = ty;
+                        lastMouseX = tx;
+                        lastMouseY = ty;
+                    } else if (touch.activeCount() == 2 && !hudState.config.open) {
+                        float dist = std::hypot(touch.fingers[1].x - touch.fingers[0].x,
+                                                touch.fingers[1].y - touch.fingers[0].y);
+                        float midX = 0.5f * (touch.fingers[0].x + touch.fingers[1].x);
+                        float midY = 0.5f * (touch.fingers[0].y + touch.fingers[1].y);
+                        if (touch.prevPinchDist > 8.0f && dist > 8.0f) {
+                            float anchorU = 0.5f, anchorV = 0.5f;
+                            cam.screenToUV(midX, midY, viewW, viewH, anchorU, anchorV);
+                            cam.zoomBy(dist / touch.prevPinchDist, anchorU, std::clamp(anchorV, 0.0f, 1.0f));
+                        }
+                        float dx = midX - touch.prevMidX;
+                        float dy = midY - touch.prevMidY;
+                        float aspect = viewW / viewH;
+                        float spanU = 1.0f / cam.zoom;
+                        float spanV = spanU * (2.0f / aspect);
+                        cam.pan(-dx / viewW * spanU, -dy / viewH * spanV);
+                        touch.prevPinchDist = dist;
+                        touch.prevMidX = midX;
+                        touch.prevMidY = midY;
+                    }
+                    break;
+                }
+                case SDL_EVENT_FINGER_UP: {
+                    touch.remove(ev.tfinger.fingerID);
+                    if (touch.activeCount() == 0) {
+                        leftDown = false;
+                        hudState.mouseDown = false;
+                        hudState.mouseReleased = true;
+                        slice.draggingEndpoint = -1;
+                    }
+                    break;
+                }
                 case SDL_EVENT_TEXT_INPUT:
                     if (hudState.config.open) {
                         handleConfigTextInput(hudState.config, ev.text.text);
@@ -462,7 +724,10 @@ int main(int /*argc*/, char** /*argv*/) {
         hudState.sliceLengthKm = computeSliceLengthKm(slice);
 
         bool wasMousePressed = hudState.mousePressed;
-        backend->pollCursorTelemetry();
+        {
+            FrameProfiler::ScopedStage telScope(profiler, FrameProfiler::Telemetry);
+            backend->pollCursorTelemetry();
+        }
         hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState, backend->telemetry());
         syncTextInput(hudState.config.open && hudState.config.focusedField != TextFieldId::None);
 
@@ -487,6 +752,28 @@ int main(int /*argc*/, char** /*argv*/) {
             hudState.config.focusedField = TextFieldId::None;
             syncTextInput(false);
         }
+        if (hudState.cycleSimSpeedRequested) {
+            hudState.cycleSimSpeedRequested = false;
+            int idx = (findSimSpeedIndex(settings.simSpeed) + 1) % int(kSimSpeedPresets.size());
+            settings.simSpeed = kSimSpeedPresets[size_t(idx)];
+            hudState.simSpeed = settings.simSpeed;
+            saveAppSettings(settings);
+            hudState.showToast(std::string("Sim Speed: ") + simSpeedLabel(settings.simSpeed));
+        }
+        if (hudState.openBlueprintRequested || hudState.config.designWorldRequested) {
+            hudState.openBlueprintRequested = false;
+            hudState.config.designWorldRequested = false;
+            hudState.config.open = false;
+            hudState.config.focusedField = TextFieldId::None;
+            syncTextInput(false);
+            if (runBlueprintEditorModal(*backend, blueprint, bpEditor, hudState.seed, seedRng, running)) {
+                timeMa = 0.0f;
+                backend->setWorldBlueprint(&blueprint);
+                backend->regenerate(hudState.seed, hudState.climate);
+                needsVisualRefresh = true;
+                hudState.showToast("Generated Planet from Custom Blueprint");
+            }
+        }
         if (hudState.config.applyRequested) {
             hudState.config.applyRequested = false;
             hudState.config.commitTextFields();
@@ -495,6 +782,7 @@ int main(int /*argc*/, char** /*argv*/) {
             uint32_t prevSessionW = sessionGridW;
             uint32_t prevSessionH = sessionGridH;
             settings = hudState.config.draft;
+            hudState.simSpeed = settings.simSpeed;
             sessionGridW = settings.gridWidth;
             sessionGridH = settings.gridHeight;
 
@@ -530,6 +818,7 @@ int main(int /*argc*/, char** /*argv*/) {
                     hudState.gridW = sessionGridW;
                     hudState.gridH = sessionGridH;
                     hudState.seed = settings.seed;
+                    needsVisualRefresh = true;
                     hudState.showToast("Resized Grid to " + std::to_string(sessionGridW) + "x" +
                                        std::to_string(sessionGridH));
                 } else {
@@ -538,7 +827,10 @@ int main(int /*argc*/, char** /*argv*/) {
             } else if (seedChanged) {
                 timeMa = 0.0f;
                 hudState.seed = settings.seed;
+                backend->setWorldBlueprint(nullptr);
+                blueprint.active = false;
                 backend->regenerate(settings.seed, hudState.climate);
+                needsVisualRefresh = true;
                 hudState.showToast("Regenerated Seed #" + std::to_string(settings.seed));
             } else if (settings.backend != hudState.config.startupBackendPref) {
                 hudState.showToast("Saved — Restart to Switch Backend", 3.4f);
@@ -562,7 +854,10 @@ int main(int /*argc*/, char** /*argv*/) {
             settings.seed = hudState.seed;
             saveAppSettings(settings);
             timeMa = 0.0f;
+            backend->setWorldBlueprint(nullptr);
+            blueprint.active = false;
             backend->regenerate(hudState.seed, hudState.climate);
+            needsVisualRefresh = true;
             hudState.showToast("Generated Planet Seed #" + std::to_string(hudState.seed));
         }
         if (hudState.saveRequested) {
@@ -672,10 +967,10 @@ int main(int /*argc*/, char** /*argv*/) {
         }
 
         // ------------------------------------------------------------------
-        // Dual-Timescale Simulation Stepping
+        // Dual-Timescale Simulation Stepping (scaled by global simSpeed)
         // ------------------------------------------------------------------
         float geoRate = 0.0f, weatherRate = 0.0f, seasonRate = 0.0f;
-        regimeRates(hudState.regime, hudState.timeWarp, geoRate, weatherRate, seasonRate);
+        regimeRates(hudState.regime, hudState.timeWarp * settings.simSpeed, geoRate, weatherRate, seasonRate);
 
         bool didAnyStep = false;
         if ((!hudState.paused && !hudState.config.open) || hudState.stepOnceRequested) {
@@ -687,6 +982,7 @@ int main(int /*argc*/, char** /*argv*/) {
             if (weatherAccum >= weatherStepInterval || hudState.stepOnceRequested) {
                 simU.dtGeo = 0.0f;
                 simU.dtWeather = float(std::min(weatherStepInterval * 1.5, weatherAccum)) * weatherRate;
+                FrameProfiler::ScopedStage wScope(profiler, FrameProfiler::SimWeather);
                 backend->stepWeatherPass(simU);
                 weatherAccum = std::fmod(weatherAccum, weatherStepInterval);
                 didAnyStep = true;
@@ -696,6 +992,7 @@ int main(int /*argc*/, char** /*argv*/) {
                 if (dtGeoStep > 1e-6f) {
                     simU.dtGeo = dtGeoStep;
                     simU.dtWeather = 0.0f;
+                    FrameProfiler::ScopedStage gScope(profiler, FrameProfiler::SimGeo);
                     backend->stepGeoPass(simU);
                     timeMa += dtGeoStep * 0.25f;
                     didAnyStep = true;
@@ -705,10 +1002,15 @@ int main(int /*argc*/, char** /*argv*/) {
             hudState.stepOnceRequested = false;
         }
 
-        if (didAnyStep || sculpting || (frameIndex % 15 == 0)) {
+        bool seaLevelChanged = std::fabs(hudState.climate.seaLevelOffset - prevSeaLevel) > 1e-4f;
+        if (didAnyStep || sculpting || seaLevelChanged || needsVisualRefresh) {
+            FrameProfiler::ScopedStage vScope(profiler, FrameProfiler::VisualCache);
             backend->refreshVisualCache(simU);
+            needsVisualRefresh = false;
+            prevSeaLevel = hudState.climate.seaLevelOffset;
         }
-        if (slice.active && (didAnyStep || sculpting || sliceChanged || frameIndex % 6 == 0)) {
+        if (slice.active && (didAnyStep || sculpting || sliceChanged || seaLevelChanged)) {
+            FrameProfiler::ScopedStage sScope(profiler, FrameProfiler::SliceSample);
             backend->updateSliceSample(simU);
         }
 
@@ -770,7 +1072,19 @@ int main(int /*argc*/, char** /*argv*/) {
         sliceU.viewportH = viewH;
         sliceU.numSamples = float(kSliceSamples);
 
-        backend->renderFrame(worldU, slice.active, sliceRect, sliceU);
+        {
+            FrameProfiler::ScopedStage rScope(profiler, FrameProfiler::Render);
+            backend->renderFrame(worldU, slice.active, sliceRect, sliceU);
+        }
+        profiler.endFrame(backendKindShortName(backend->kind()).data());
+
+        // Guard against drivers where SwapBuffers returns immediately without blocking
+        if (settings.presentMode != PresentModePref::Immediate) {
+            double workMs = double(SDL_GetPerformanceCounter() - nowCounter) * 1000.0 / double(perfFreq);
+            if (workMs < 4.0) {
+                SDL_Delay(Uint32(4.0 - workMs));
+            }
+        }
 
         prevMouseU = mouseU;
         prevMouseV = mouseV;

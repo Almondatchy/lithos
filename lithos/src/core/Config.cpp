@@ -1,5 +1,6 @@
 #include "core/Config.hpp"
 
+#include <SDL3/SDL_filesystem.h>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -29,13 +30,34 @@ bool parseBool(const std::string& v, bool fallback) {
 
 std::string resolveConfigPath() {
     std::filesystem::path dir;
+#if defined(_WIN32)
+    if (const char* appdata = std::getenv("APPDATA"); appdata && appdata[0] != '\0') {
+        dir = std::filesystem::path(appdata) / "Lithos";
+    } else if (char* pref = SDL_GetPrefPath("lithos", "Lithos"); pref != nullptr) {
+        dir = std::filesystem::path(pref);
+        SDL_free(pref);
+    } else {
+        return "lithos.cfg";
+    }
+#elif defined(__ANDROID__)
+    if (char* pref = SDL_GetPrefPath("lithos", "Lithos"); pref != nullptr) {
+        dir = std::filesystem::path(pref);
+        SDL_free(pref);
+    } else {
+        return "lithos.cfg";
+    }
+#else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0] != '\0') {
         dir = std::filesystem::path(xdg) / "lithos";
     } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
         dir = std::filesystem::path(home) / ".config" / "lithos";
+    } else if (char* pref = SDL_GetPrefPath("lithos", "Lithos"); pref != nullptr) {
+        dir = std::filesystem::path(pref);
+        SDL_free(pref);
     } else {
         return "lithos.cfg";
     }
+#endif
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) {
@@ -48,7 +70,24 @@ uint32_t findGridPresetIndex(uint32_t w, uint32_t h) {
     for (uint32_t i = 0; i < uint32_t(kGridPresets.size()); ++i) {
         if (kGridPresets[i].width == w && kGridPresets[i].height == h) return i;
     }
-    return 2; // default 2048x1024
+#if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
+    return 0; // default 512x256 on Android Lite
+#else
+    return 2; // default 2048x1024 on desktop
+#endif
+}
+
+uint32_t findSimSpeedIndex(float speed) {
+    uint32_t best = 2; // 1.0x
+    float bestDist = 1e9f;
+    for (uint32_t i = 0; i < uint32_t(kSimSpeedPresets.size()); ++i) {
+        float d = std::fabs(kSimSpeedPresets[i] - speed);
+        if (d < bestDist) {
+            bestDist = d;
+            best = i;
+        }
+    }
+    return best;
 }
 
 uint32_t estimateGridVramMB(uint32_t w, uint32_t h) {
@@ -103,6 +142,11 @@ bool loadAppSettings(AppSettings& outSettings) {
             s.enableValidation = parseBool(val, s.enableValidation);
         } else if (key == "show_launcher") {
             s.showLauncherOnStartup = parseBool(val, s.showLauncherOnStartup);
+        } else if (key == "sim_speed") {
+            float v = std::strtof(val.c_str(), nullptr);
+            if (std::isfinite(v)) {
+                s.simSpeed = std::clamp(v, 0.25f, 4.0f);
+            }
         } else if (key == "window_width") {
             int v = std::atoi(val.c_str());
             if (v >= 800 && v <= 7680) s.windowWidth = v;
@@ -138,6 +182,7 @@ bool saveAppSettings(const AppSettings& s) {
       << "present_mode=" << pMode << "\n"
       << "vulkan_validation=" << (s.enableValidation ? 1 : 0) << "\n"
       << "show_launcher=" << (s.showLauncherOnStartup ? 1 : 0) << "\n"
+      << "sim_speed=" << s.simSpeed << "\n"
       << "window_width=" << s.windowWidth << "\n"
       << "window_height=" << s.windowHeight << "\n";
 

@@ -20,6 +20,8 @@ using GLbitfield = uint32_t;
 using GLfloat    = float;
 using GLintptr   = std::ptrdiff_t;
 using GLsizeiptr = std::ptrdiff_t;
+using GLuint64   = uint64_t;
+using GLsync     = struct __GLsync*;
 
 // Standard OpenGL 4.3 Core constants (matching Khronos glcorearb.h)
 inline constexpr GLboolean  kFALSE                           = 0;
@@ -94,6 +96,13 @@ inline constexpr GLbitfield kSHADER_IMAGE_ACCESS_BARRIER_BIT = 0x00000020;
 inline constexpr GLbitfield kBUFFER_UPDATE_BARRIER_BIT       = 0x00000200;
 inline constexpr GLbitfield kSHADER_STORAGE_BARRIER_BIT      = 0x00002000;
 
+// GL 3.2+ Core fence sync constants (for stall-free async SSBO readback)
+inline constexpr GLenum     kSYNC_GPU_COMMANDS_COMPLETE      = 0x9117;
+inline constexpr GLenum     kALREADY_SIGNALED                = 0x911A;
+inline constexpr GLenum     kTIMEOUT_EXPIRED                 = 0x911B;
+inline constexpr GLenum     kCONDITION_SATISFIED             = 0x911C;
+inline constexpr GLbitfield kSYNC_FLUSH_COMMANDS_BIT         = 0x00000001;
+
 struct Functions {
     // State / info
     GLenum (*GetError)() = nullptr;
@@ -161,6 +170,11 @@ struct Functions {
 
     // Draw
     void (*DrawArrays)(GLenum mode, GLint first, GLsizei count) = nullptr;
+
+    // Optional fence sync (Core in GL 3.2 / 4.3; enables stall-free async telemetry)
+    GLsync (*FenceSync)(GLenum condition, GLbitfield flags) = nullptr;
+    GLenum (*ClientWaitSync)(GLsync sync, GLbitfield flags, GLuint64 timeout) = nullptr;
+    void (*DeleteSync)(GLsync sync) = nullptr;
 
     bool loadViaSdl();
     bool hasComputeSupport() const;

@@ -1,7 +1,11 @@
 #include "core/BackendFactory.hpp"
 #include "cpu/CpuBackend.hpp"
+#if !defined(LITHOS_ANDROID_LITE)
 #include "gpu/GlBackend.hpp"
+#endif
+#if !defined(LITHOS_DISABLE_VULKAN)
 #include "gpu/VulkanBackend.hpp"
+#endif
 
 #include <cstdio>
 #include <string>
@@ -13,16 +17,31 @@ std::unique_ptr<ISandboxBackend> createAndInitBackend(const char* title, const A
     std::vector<BackendKind> order;
     switch (settings.backend) {
         case BackendPref::Auto:
-            order = { BackendKind::Vulkan, BackendKind::OpenGL, BackendKind::CPU };
+#if !defined(LITHOS_DISABLE_VULKAN)
+            order.push_back(BackendKind::Vulkan);
+#endif
+#if !defined(LITHOS_ANDROID_LITE)
+            order.push_back(BackendKind::OpenGL);
+#endif
+            order.push_back(BackendKind::CPU);
             break;
         case BackendPref::Vulkan:
-            order = { BackendKind::Vulkan, BackendKind::OpenGL, BackendKind::CPU };
+#if !defined(LITHOS_DISABLE_VULKAN)
+            order.push_back(BackendKind::Vulkan);
+#endif
+#if !defined(LITHOS_ANDROID_LITE)
+            order.push_back(BackendKind::OpenGL);
+#endif
+            order.push_back(BackendKind::CPU);
             break;
         case BackendPref::OpenGL:
-            order = { BackendKind::OpenGL, BackendKind::CPU };
+#if !defined(LITHOS_ANDROID_LITE)
+            order.push_back(BackendKind::OpenGL);
+#endif
+            order.push_back(BackendKind::CPU);
             break;
         case BackendPref::CPU:
-            order = { BackendKind::CPU };
+            order.push_back(BackendKind::CPU);
             break;
     }
 
@@ -31,9 +50,14 @@ std::unique_ptr<ISandboxBackend> createAndInitBackend(const char* title, const A
         BackendKind kind = order[i];
         std::unique_ptr<ISandboxBackend> candidate;
         switch (kind) {
+#if !defined(LITHOS_DISABLE_VULKAN)
             case BackendKind::Vulkan: candidate = std::make_unique<VulkanBackend>(); break;
+#endif
+#if !defined(LITHOS_ANDROID_LITE)
             case BackendKind::OpenGL: candidate = std::make_unique<GlBackend>(); break;
+#endif
             case BackendKind::CPU:    candidate = std::make_unique<CpuBackend>(); break;
+            default: continue;
         }
 
         std::printf("[Lithos] Trying backend: %s\n", backendKindShortName(kind).data());
@@ -58,7 +82,7 @@ std::unique_ptr<ISandboxBackend> createAndInitBackend(const char* title, const A
         candidate->shutdown();
     }
 
-    std::fprintf(stderr, "[Lithos] All backends (Vulkan, OpenGL 4.3, CPU) failed to initialize.\n");
+    std::fprintf(stderr, "[Lithos] All enabled backends failed to initialize.\n");
     return nullptr;
 }
 

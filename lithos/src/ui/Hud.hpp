@@ -28,6 +28,7 @@ struct ConfigUiState {
     bool applyRequested = false;
     bool cancelRequested = false;
     bool launchRequested = false;
+    bool designWorldRequested = false;
     bool quitRequested = false;
     bool randomizeSeedRequested = false;
     bool defaultsRequested = false;
@@ -66,9 +67,12 @@ struct HudState {
     bool saveRequested = false;
     bool loadRequested = false;
     bool openConfigRequested = false;
+    bool openBlueprintRequested = false;
+    bool cycleSimSpeedRequested = false;
 
     TimeRegime regime = TimeRegime::Seasons;
     float timeWarp = 0.50f;     // 0.05..2.0 multiplier within active regime
+    float simSpeed = 1.0f;      // Global speed multiplier (0.25x..4x)
 
     ViewLens activeLens = ViewLens::Relief;
     BrushTool activeBrush = BrushTool::Inspect;

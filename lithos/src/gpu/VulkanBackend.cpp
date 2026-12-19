@@ -45,6 +45,10 @@ bool VulkanBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const 
     return simInitialized_ && sim_.resize(gridW, gridH, seed, climate);
 }
 
+void VulkanBackend::setWorldBlueprint(const WorldBlueprint* blueprint) {
+    sim_.setWorldBlueprint(blueprint);
+}
+
 void VulkanBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     if (simInitialized_) sim_.regenerate(seed, climate);
 }

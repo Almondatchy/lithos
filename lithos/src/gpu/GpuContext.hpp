@@ -59,6 +59,7 @@ public:
     SDL_GPUBuffer* createBuffer(uint32_t size, SDL_GPUBufferUsageFlags usage) const;
     SDL_GPUTransferBuffer* createTransferBuffer(uint32_t size, SDL_GPUTransferBufferUsage usage) const;
     SDL_GPUSampler* createNearestWrapSampler() const;
+    SDL_GPUSampler* createLinearWrapSampler() const;
     SDL_GPUSampler* createNearestClampSampler() const;
 
     bool uploadBuffer(SDL_GPUBuffer* dst, const void* data, uint32_t byteSize) const;

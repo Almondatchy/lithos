@@ -1,0 +1,181 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures 0..5
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inAtmo;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inFlora;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inHazard;
+
+// Set 1: Read-write storage textures 0..1
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outFlora;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D outHazard;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra; // y = autoDisasters, z = disasterSeed
+} u;
+
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+vec2 wrapSphereUV(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+    if (v < 0.0) { v = min(0.9999, -v); u += 0.5; }
+    else if (v > 1.0) { v = max(0.0001, 2.0 - v); u += 0.5; }
+    u = fract(u + 10.0);
+    return vec2(u, v);
+}
+
+vec4 sampleFlora(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inFlora, wrapSphere(i0, W, H)), imageLoad(inFlora, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inFlora, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inFlora, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
+        f.y
+    );
+}
+
+vec4 sampleHazard(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inHazard, wrapSphere(i0, W, H)), imageLoad(inHazard, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inHazard, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inHazard, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
+        f.y
+    );
+}
+
+float hashU(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return float(x & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float dtW = u.timeInfo.y;
+    float seaLevel = u.climate0.w;
+    float co2 = u.climate0.z;
+    float sLat = (uv.y - 0.5) * PI;
+    float absLat = abs(sLat);
+    float invCosLat = 1.0 / max(0.22, cos(sLat));
+
+    vec4 crust = imageLoad(inCrust, gid);
+    vec4 tect  = imageLoad(inTectonic, gid);
+    vec4 atmo  = imageLoad(inAtmo, gid);
+    vec4 clim  = imageLoad(inClimate, gid);
+    vec4 fC = imageLoad(inFlora, gid);
+    vec4 hC = imageLoad(inHazard, gid);
+
+    float elev = crust.w - seaLevel;
+    bool isOcean = (elev < 0.0);
+
+    float adv = dtW * 0.014;
+    vec2 srcUV = wrapSphereUV(vec2(uv.x - atmo.x * adv * invCosLat, uv.y - atmo.y * adv));
+    vec4 fAdv = sampleFlora(srcUV, W, H);
+    vec4 hAdv = sampleHazard(srcUV, W, H);
+
+    vec4 hL = imageLoad(inHazard, wrapSphere(gid + ivec2(-1, 0), W, H));
+    vec4 hR = imageLoad(inHazard, wrapSphere(gid + ivec2(1, 0), W, H));
+    vec4 hD = imageLoad(inHazard, wrapSphere(gid + ivec2(0, -1), W, H));
+    vec4 hU = imageLoad(inHazard, wrapSphere(gid + ivec2(0, 1), W, H));
+
+    // Seismic wave ring propagation & decay
+    float seisAvg = 0.25 * (hL.x + hR.x + hD.x + hU.x);
+    float nextSeis = max(hC.x * exp(-dtW * 1.15), seisAvg * exp(-dtW * 0.55));
+
+    // Shallow-water tsunami & storm surge
+    float nextWave = 0.0;
+    if (elev < 0.35) {
+        float depth = clamp(-elev / 6.0, 0.08, 1.0);
+        float waveAvg = 0.25 * (hL.y + hR.y + hD.y + hU.y);
+        float shoal = (elev > -1.2 && elev < 0.25) ? 1.18 : 1.0;
+        nextWave = mix(hC.y, waveAvg * shoal, clamp(0.32 + depth * 0.38, 0.2, 0.72));
+        nextWave *= exp(-dtW * (elev < 0.0 ? 0.22 : 1.10));
+        if (hC.z > 0.25 && elev > -1.6 && elev < 0.25) {
+            nextWave += hC.z * dtW * 0.45;
+        }
+        nextWave = clamp(nextWave, -1.0, 1.5);
+    }
+
+    // Cyclone vortex advection, warm-ocean fueling, land/cold decay
+    float cycDiff = 0.25 * (hL.z + hR.z + hD.z + hU.z);
+    float nextCyc = mix(hAdv.z, cycDiff, 0.14);
+    if (isOcean && clim.x > 22.0 && absLat > 0.09 && absLat < 0.62) {
+        nextCyc *= (1.0 + dtW * 0.08 * smoothstep(22.0, 30.0, clim.x));
+    } else {
+        nextCyc *= exp(-dtW * (isOcean ? 0.25 : 0.72));
+    }
+    nextCyc = clamp(nextCyc, 0.0, 1.25);
+
+    // Volcanic eruption column decay
+    float nextErupt = hC.w * exp(-dtW * 0.45);
+
+    // Autonomous natural disasters gated by physical state
+    if (u.extra.y > 0.5 && dtW > 1e-4) {
+        uint frameIdx = floatBitsToUint(u.climate1.w);
+        uint cellHash = uint(gid.x) * 747796405u + uint(gid.y) * 2891336453u + frameIdx * 1013904223u + u.gridInfo.w;
+        float r = hashU(cellHash);
+        if (tect.w > 0.65 && r > 0.99992) {
+            nextErupt = max(nextErupt, 0.92);
+            nextSeis = max(nextSeis, 0.48);
+        } else if (tect.y > 0.85 && r > 0.99990) {
+            nextSeis = max(nextSeis, 1.05);
+            if (elev < -0.15) nextWave = max(nextWave, 0.88);
+        } else if (isOcean && clim.x > 26.5 && absLat > 0.12 && absLat < 0.52 && atmo.z < 0.42 && r > 0.99996) {
+            nextCyc = max(nextCyc, 0.86);
+        }
+    }
+
+    // Dynamic greenery, ash fallout & burn scar
+    float co2Fert = clamp(0.85 + 0.22 * log(max(0.25, co2)), 0.55, 1.35);
+    float nextAsh = clamp(fAdv.z * exp(-dtW * (0.14 + clim.y * 0.55)) + nextErupt * dtW * 0.85, 0.0, 1.0);
+    float nextScar = clamp(fC.w * exp(-dtW * 0.10) + ((nextErupt > 0.25) ? dtW * 0.35 : 0.0) + ((nextSeis > 0.55) ? dtW * 0.08 : 0.0), 0.0, 1.0);
+    float nextBio = 0.0;
+    float nextHealth = 0.0;
+    if (!isOcean) {
+        float tempFit = smoothstep(-4.0, 10.0, clim.x) * (1.0 - smoothstep(38.0, 52.0, clim.x));
+        float moistFit = smoothstep(0.08, 0.65, clim.y + clim.w * 0.25);
+        float elevFit = 1.0 - smoothstep(2.2, 4.2, elev);
+        float targetBio = clamp(tempFit * moistFit * elevFit * co2Fert * (1.0 - clim.z) * (1.0 - clamp(tect.w, 0.0, 0.9)), 0.0, 1.0);
+        targetBio *= (1.0 - nextAsh * 0.68) * (1.0 - nextScar * 0.55);
+        float gRate = clamp(dtW * 0.24, 0.0, 0.35);
+        nextBio = mix(fC.x, targetBio, gRate);
+        nextHealth = mix(fC.y, clamp(moistFit * 0.82 + tempFit * 0.18 - nextAsh * 0.4, 0.0, 1.0), gRate * 1.4);
+    }
+
+    imageStore(outFlora, gid, vec4(nextBio, nextHealth, nextAsh, nextScar));
+    imageStore(outHazard, gid, vec4(nextSeis, nextWave, nextCyc, nextErupt));
+}

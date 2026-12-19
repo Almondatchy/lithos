@@ -203,8 +203,18 @@ void BlueprintEditor::drawBlueprintMap(IHudCanvas& r, float mx, float my, float 
 void BlueprintEditor::buildAndHandle(IHudCanvas& r, float viewW, float viewH,
                                      WorldBlueprint& bp, BlueprintEditorState& st) {
     bool wantCapture = false;
+    st.tooltipText.clear();
     r.beginHudFrame();
     r.pushRect(0.0f, 0.0f, viewW, viewH, kBgDeep);
+
+    float origMX = st.mouseX;
+    float origMY = st.mouseY;
+    bool origPressed = st.mousePressed;
+    if (st.help.open) {
+        st.mouseX = -9999.0f;
+        st.mouseY = -9999.0f;
+        st.mousePressed = false;
+    }
 
     // Top Header Bar
     r.pushRect(0.0f, 0.0f, viewW, kTopH, kBgHeader);
@@ -222,10 +232,21 @@ void BlueprintEditor::buildAndHandle(IHudCanvas& r, float viewW, float viewH,
     float btnY = (kTopH - kBtnH) * 0.5f;
     float bx = viewW - 12.0f;
     const char* toolNames[4] = { "BORDER", "CONT/OCN", "DRIFT", "HOTSPOT" };
+    const char* toolTips[4] = {
+        "Draw closed fault loops to split tectonic plates (Shift or ERASE removes).",
+        "Click inside any plate to toggle continental land vs oceanic basin.",
+        "Drag inside a plate to paint its drift velocity direction & speed.",
+        "Click to place or remove mantle hotspots that spawn islands & rifts."
+    };
     float toolWs[4] = { 76.0f, 90.0f, 70.0f, 84.0f };
     for (int i = 3; i >= 0; --i) {
         bx -= toolWs[i];
         BlueprintTool bt = BlueprintTool(i);
+        if (hit(st.mouseX, st.mouseY, bx, btnY, toolWs[i], kBtnH)) {
+            st.tooltipText = toolTips[i];
+            st.tooltipAnchorX = bx;
+            st.tooltipAnchorY = btnY + kBtnH + 6.0f;
+        }
         if (button(r, st, bx, btnY, toolWs[i], kBtnH, toolNames[i],
                    st.tool == bt, i != 3, 1.08f, wantCapture)) {
             st.tool = bt;
@@ -350,16 +371,30 @@ void BlueprintEditor::buildAndHandle(IHudCanvas& r, float viewW, float viewH,
     // Status message centered if room allows
     float rxGen = viewW - 12.0f - 172.0f;
     float rxBack = rxGen - 8.0f - 82.0f;
+    float rxHelp = rxBack - 8.0f - 66.0f;
     float statusX = lx + 92.0f;
-    if (rxBack - statusX > 220.0f) {
+    if (rxHelp - statusX > 200.0f) {
         r.pushText(statusX, fy + (kBtnH - 8.0f) * 0.5f, 0.96f, kTextMuted, st.statusMsg);
     }
 
+    if (button(r, st, rxHelp, fy, 66.0f, kBtnH, "HELP", st.help.open, true, 1.08f, wantCapture)) {
+        st.help.open = !st.help.open;
+        st.help.tab = HelpTab::Blueprint;
+    }
     if (button(r, st, rxBack, fy, 82.0f, kBtnH, "BACK", false, true, 1.12f, wantCapture)) {
         st.backRequested = true;
     }
     if (button(r, st, rxGen, fy, 172.0f, kBtnH, "GENERATE PLANET", true, false, 1.18f, wantCapture)) {
         st.generateRequested = true;
+    }
+
+    if (st.help.open) {
+        st.mouseX = origMX;
+        st.mouseY = origMY;
+        st.mousePressed = origPressed;
+        Hud::drawHelpModal(r, viewW, viewH, st.help, origMX, origMY, origPressed, wantCapture);
+    } else if (!st.tooltipText.empty()) {
+        Hud::drawTooltip(r, viewW, viewH, st.tooltipAnchorX, st.tooltipAnchorY, st.tooltipText);
     }
 
     // Reset edge-trigger flags

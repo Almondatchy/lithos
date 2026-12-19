@@ -16,6 +16,19 @@ enum class TextFieldId : int {
     SnapshotPath = 2
 };
 
+enum class HelpTab : uint32_t {
+    Controls = 0,
+    Tools = 1,
+    Lenses = 2,
+    Blueprint = 3,
+    Science = 4
+};
+
+struct HelpModalState {
+    bool open = false;
+    HelpTab tab = HelpTab::Controls;
+};
+
 struct ConfigUiState {
     bool open = false;
     bool isLauncher = false;
@@ -69,6 +82,7 @@ struct HudState {
     bool openConfigRequested = false;
     bool openBlueprintRequested = false;
     bool cycleSimSpeedRequested = false;
+    bool toggleGlobeRequested = false;
 
     TimeRegime regime = TimeRegime::Seasons;
     float timeWarp = 0.50f;     // 0.05..2.0 multiplier within active regime
@@ -100,16 +114,38 @@ struct HudState {
     bool wantCaptureMouse = false;
     int activeSliderId = -1;
 
+    // Quick hover/tap tooltip state (rendered last on top of HUD)
+    std::string tooltipText;
+    float tooltipAnchorX = 0.0f;
+    float tooltipAnchorY = 0.0f;
+
     // Configuration UI state (Startup Launcher + F10 Settings modal)
     ConfigUiState config{};
+
+    // In-game Documentation / Help modal (F1 or HELP button)
+    HelpModalState help{};
 
     // Toast feedback
     std::string toastMsg;
     float toastTimer = 0.0f;
 
+    // Clickable Disaster Event alert toast
+    bool hasEventToast = false;
+    DisasterEvent activeEvent{};
+    float eventToastTimer = 0.0f;
+    bool jumpToEventRequested = false;
+    float jumpToU = 0.5f;
+    float jumpToV = 0.5f;
+
     void showToast(const std::string& msg, float seconds = 2.6f) {
         toastMsg = msg;
         toastTimer = seconds;
+    }
+
+    void showDisasterAlert(const DisasterEvent& ev, float seconds = 6.0f) {
+        hasEventToast = true;
+        activeEvent = ev;
+        eventToastTimer = seconds;
     }
 };
 
@@ -119,12 +155,23 @@ public:
     void buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel);
     void buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st);
 
+    // Shared help modal & quick tooltip helpers (reused by BlueprintEditor)
+    static void drawHelpModal(IHudCanvas& r, float viewW, float viewH,
+                              HelpModalState& help, float mouseX, float mouseY,
+                              bool mousePressed, bool& wantCapture);
+    static void drawTooltip(IHudCanvas& r, float viewW, float viewH,
+                            float anchorX, float anchorY, const std::string& text);
+
 private:
     bool hit(float mx, float my, float x, float y, float w, float h) const;
     bool button(IHudCanvas& r, HudState& st, float x, float y, float w, float h,
-                const char* label, bool active, bool accentCyan = false, float textScale = 1.25f);
+                const char* label, bool active, bool accentCyan = false, float textScale = 1.25f,
+                const char* tooltip = nullptr);
+    bool helpChip(IHudCanvas& r, HudState& st, float x, float y, float w, float h,
+                  const char* tooltip);
     void slider(IHudCanvas& r, HudState& st, int id, float x, float y, float w,
-                const char* label, float& value, float minV, float maxV, const char* fmtStr);
+                const char* label, float& value, float minV, float maxV, const char* fmtStr,
+                const char* tooltip = nullptr);
     void textField(IHudCanvas& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
                    std::string& value, const char* placeholder);
     void drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, bool isLauncher);

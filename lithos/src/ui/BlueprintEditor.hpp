@@ -2,6 +2,7 @@
 
 #include "core/ISandboxBackend.hpp"
 #include "core/WorldBlueprint.hpp"
+#include "ui/Hud.hpp"
 
 #include <cstdint>
 #include <string>
@@ -20,6 +21,10 @@ struct BlueprintEditorState {
     BlueprintTool tool = BlueprintTool::Border;
     int brushRadiusPx = 3;
     bool eraseBorders = false;
+    HelpModalState help{};
+    std::string tooltipText;
+    float tooltipAnchorX = 0.0f;
+    float tooltipAnchorY = 0.0f;
 
     // Pointer / drag state (in drawable pixel coordinates)
     float mouseX = 0.0f;

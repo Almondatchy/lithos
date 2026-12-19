@@ -65,6 +65,8 @@ public:
     const PingPongTex& atmo() const { return atmo_; }
     const PingPongTex& climate() const { return climate_; }
     const PingPongTex& cloud() const { return cloud_; }
+    const PingPongTex& flora() const { return flora_; }
+    const PingPongTex& hazard() const { return hazard_; }
     SDL_GPUTexture* normalBiome() const { return normalBiome_; }
     SDL_GPUBuffer* plateBuffer() const { return plateBuffer_; }
     SDL_GPUBuffer* sliceBuffer() const { return sliceBuffer_; }
@@ -88,9 +90,11 @@ private:
     SDL_GPUComputePipeline* pipeGenesis_ = nullptr;
     SDL_GPUComputePipeline* pipeBrush_ = nullptr;
     SDL_GPUComputePipeline* pipeTectonics_ = nullptr;
+    SDL_GPUComputePipeline* pipePlateHeal_ = nullptr;
     SDL_GPUComputePipeline* pipeIsostasy_ = nullptr;
     SDL_GPUComputePipeline* pipeWeather_ = nullptr;
     SDL_GPUComputePipeline* pipeErosion_ = nullptr;
+    SDL_GPUComputePipeline* pipeBioHazard_ = nullptr;
     SDL_GPUComputePipeline* pipeBiome_ = nullptr;
     SDL_GPUComputePipeline* pipeSlice_ = nullptr;
 
@@ -101,6 +105,9 @@ private:
     PingPongTex atmo_;
     PingPongTex climate_;
     PingPongTex cloud_;
+    PingPongTex flora_;
+    PingPongTex hazard_;
+    SDL_GPUTexture* plateScratch_ = nullptr;
     SDL_GPUTexture* normalBiome_ = nullptr;
 
     // GPU buffers & blueprint input texture

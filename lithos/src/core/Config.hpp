@@ -96,6 +96,8 @@ struct AppSettings {
     bool enableValidation = false;
     bool showLauncherOnStartup = true;
     float simSpeed = 1.0f;
+    bool globeView = false;
+    bool autoDisasters = true;
     int windowWidth = 1440;
     int windowHeight = 860;
 

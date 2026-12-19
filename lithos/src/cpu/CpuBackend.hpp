@@ -80,6 +80,7 @@ public:
     void requestCursorTelemetry(float u, float v, float seaLevelOffset) override;
     void pollCursorTelemetry() override;
     const CursorTelemetry& telemetry() const override { return telemetry_; }
+    bool consumeDisasterEvent(DisasterEvent& outEvent) override;
 
     uint32_t gridW() const override { return gridW_; }
     uint32_t gridH() const override { return gridH_; }
@@ -107,8 +108,10 @@ private:
     struct LatLutRow {
         float sLat = 0.0f;
         float absLat = 0.0f;
+        float cosLat = 1.0f;
         float corSign = 1.0f;
         float polarThin = 1.0f;
+        float poleFade = 1.0f;
     };
 
     void startThreadPool(uint32_t numThreads);
@@ -120,6 +123,8 @@ private:
     void buildStaticLuts();
     void rebuildLatLut();
     float sampleStormLut(float u, float v, float t) const;
+    void seedFloraFromClimate(float seaLevelOffset);
+    void pushDisasterEvent(DisasterKind kind, float u, float v, float magnitude, const char* label);
 
     void allocateSim();
     void generatePlates(uint32_t seed);
@@ -175,12 +180,17 @@ private:
 
     CpuPingPong crust_;
     CpuPingPong tectonic_;
+    std::vector<Vec4f> plateScratch_; // Extra RAM scratch buffer for rift-healing & majority vote
     CpuPingPong mantle_;
     CpuPingPong atmo_;
     CpuPingPong climate_;
     CpuPingPong cloud_;
+    CpuPingPong flora_;               // R=biomass, G=health, B=ash, A=scar
+    CpuPingPong hazard_;              // R=seismic, G=tsunami, B=cyclone, A=eruption
     std::vector<Vec4f> normalBiome_;
 
+    float naturalEventCooldown_ = 4.0f;
+    std::vector<DisasterEvent> eventQueue_;
     CursorTelemetry telemetry_{};
 };
 

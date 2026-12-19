@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <array>
+#include <string>
 #include <string_view>
 
 namespace lithos {
@@ -12,20 +13,29 @@ inline constexpr uint32_t kDefaultGridWidth = 2048;
 inline constexpr uint32_t kDefaultGridHeight = 1024;
 
 // ------------------------------------------------------------------------------
-// View lenses (0..7)
+// Camera projection mode
 // ------------------------------------------------------------------------------
-enum class ViewLens : uint32_t {
-    Relief = 0,     // Shaded topographic relief + biomes + clouds (default)
-    Tectonics = 1,  // Plate IDs, boundaries, fault stress, subduction arcs
-    Elevation = 2,  // Bathymetry / hypsometric elevation ramp
-    Temperature = 3,// Surface temperature (°C)
-    Moisture = 4,   // Precipitation & atmospheric moisture
-    Wind = 5,       // Wind speed, direction & surface pressure
-    Crust = 6,      // Continental vs oceanic thickness & crust age
-    Volcanism = 7   // Mantle plumes, magma flux & seismic pulses
+enum class ProjectionMode : uint32_t {
+    Flat2D = 0,  // Equirectangular wraparound map
+    Globe3D = 1  // Analytic raycasted 3D sphere
 };
 
-inline constexpr uint32_t kLensCount = 8;
+// ------------------------------------------------------------------------------
+// View lenses (0..8)
+// ------------------------------------------------------------------------------
+enum class ViewLens : uint32_t {
+    Relief = 0,      // Shaded topographic relief + biomes + foliage + clouds (default)
+    Tectonics = 1,   // Plate IDs, boundaries, fault stress, subduction arcs
+    Elevation = 2,   // Bathymetry / hypsometric elevation ramp
+    Temperature = 3, // Surface temperature (°C)
+    Moisture = 4,    // Precipitation & atmospheric moisture
+    Wind = 5,        // Wind speed, direction & surface pressure
+    Crust = 6,       // Continental vs oceanic thickness & crust age
+    Volcanism = 7,   // Mantle plumes, magma flux & seismic pulses
+    Flora = 8        // Dynamic vegetation biomass, moisture health & ash fallout
+};
+
+inline constexpr uint32_t kLensCount = 9;
 
 inline constexpr std::string_view lensName(ViewLens lens) {
     switch (lens) {
@@ -37,15 +47,16 @@ inline constexpr std::string_view lensName(ViewLens lens) {
         case ViewLens::Wind:        return "WIND";
         case ViewLens::Crust:       return "CRUST";
         case ViewLens::Volcanism:   return "MAGMA";
+        case ViewLens::Flora:       return "FLORA";
     }
     return "RELIEF";
 }
 
 // ------------------------------------------------------------------------------
-// God-mode brush tools
+// God-mode brush & disaster trigger tools (0..12)
 // ------------------------------------------------------------------------------
 enum class BrushTool : uint32_t {
-    Inspect = 0,     // Read / pan only (or drag slice endpoints)
+    Inspect = 0,     // Read / pan / orbit (or drag slice endpoints)
     RaiseCrust = 1,  // Thicken continental crust / raise elevation
     LowerTrench = 2, // Carve ocean basin / trench
     SeedCraton = 3,  // Stamp dense stable continental shield
@@ -53,10 +64,15 @@ enum class BrushTool : uint32_t {
     Moisture = 5,    // Spawn humid storm cell / rain
     Heat = 6,        // Thermal anomaly (positive or negative with Shift)
     Ice = 7,         // Paint glacial ice / snowpack
-    PlatePush = 8    // Nudge plate velocity vector
+    PlatePush = 8,   // Nudge plate velocity vector
+    Eruption = 9,    // Trigger volcanic eruption & downwind ash plume
+    Quake = 10,      // Trigger fault rupture & radial seismic shockwave
+    Tsunami = 11,    // Inject sea-surface tsunami & coastal surge wave
+    Cyclone = 12     // Spawn rotating hurricane / cyclone vortex
 };
 
-inline constexpr uint32_t kBrushCount = 9;
+inline constexpr uint32_t kBrushCount = 13;
+inline constexpr uint32_t kTerrainBrushCount = 9; // 0..8
 
 inline constexpr std::string_view brushName(BrushTool tool) {
     switch (tool) {
@@ -69,8 +85,17 @@ inline constexpr std::string_view brushName(BrushTool tool) {
         case BrushTool::Heat:        return "HEAT/COOL";
         case BrushTool::Ice:         return "GLACIER";
         case BrushTool::PlatePush:   return "PLATE PUSH";
+        case BrushTool::Eruption:    return "ERUPTION";
+        case BrushTool::Quake:       return "QUAKE";
+        case BrushTool::Tsunami:     return "TSUNAMI";
+        case BrushTool::Cyclone:     return "CYCLONE";
     }
     return "INSPECT";
+}
+
+inline constexpr bool isDisasterTool(BrushTool tool) {
+    return tool == BrushTool::Eruption || tool == BrushTool::Quake ||
+           tool == BrushTool::Tsunami  || tool == BrushTool::Cyclone;
 }
 
 // ------------------------------------------------------------------------------
@@ -94,6 +119,25 @@ inline constexpr std::string_view regimeName(TimeRegime r) {
 }
 
 // ------------------------------------------------------------------------------
+// Disaster event alert metadata
+// ------------------------------------------------------------------------------
+enum class DisasterKind : uint8_t {
+    Eruption = 0,
+    Quake = 1,
+    Tsunami = 2,
+    Cyclone = 3
+};
+
+struct DisasterEvent {
+    DisasterKind kind = DisasterKind::Quake;
+    float u = 0.5f;
+    float v = 0.5f;
+    float magnitude = 0.0f;
+    float ageSec = 0.0f;
+    std::string label;
+};
+
+// ------------------------------------------------------------------------------
 // Global sandbox parameters (CPU side)
 // ------------------------------------------------------------------------------
 struct ClimateParams {
@@ -103,6 +147,7 @@ struct ClimateParams {
     float seaLevelOffset = 0.00f;  // -1.5..+1.5 (in km normalized units)
     float erosionRate = 1.00f;     // 0.0..3.0
     float tectonicScale = 1.00f;   // 0.0..3.0
+    bool autoDisasters = true;     // Autonomous natural eruptions, quakes, tsunamis, cyclones
 };
 
 struct LayerToggles {
@@ -112,6 +157,7 @@ struct LayerToggles {
     bool gridLines = false;
     bool sliceOpen = true;
     bool climatePanelOpen = false;
+    bool globeView = false;
 };
 
 struct SliceState {
@@ -194,7 +240,7 @@ struct alignas(16) SimUniforms {
     float simTimeSec = 0.0f;
     uint32_t frameIndex = 0;
 
-    // Brush state
+    // Brush / disaster trigger state
     float brushU = 0.5f;
     float brushV = 0.5f;
     float brushRadius = 0.04f;
@@ -212,13 +258,13 @@ struct alignas(16) SimUniforms {
     float sliceEndV = 0.56f;
 
     float shiftHeld = 0.0f;
-    float pad0 = 0.0f;
-    float pad1 = 0.0f;
-    float pad2 = 0.0f;
+    float autoDisasters = 1.0f;    // 1.0 enabled, 0.0 disabled
+    float disasterSeed = 0.0f;     // frame-varying hash perturbation
+    float isGlobe = 0.0f;          // 1.0 globe mode active
 };
 static_assert(sizeof(SimUniforms) == 128, "SimUniforms must be 128 bytes for std140 alignment");
 
-// World fragment shader uniform block (Set 3, binding 0) — 128 bytes
+// World fragment shader uniform block (Set 3, binding 0) — 192 bytes (12 x vec4)
 struct alignas(16) WorldRenderUniforms {
     float camCenterU = 0.5f;
     float camCenterV = 0.5f;
@@ -253,13 +299,19 @@ struct alignas(16) WorldRenderUniforms {
     float brushRadius = 0.04f;
     float brushVisible = 0.0f;
     float brushActive = 0.0f;
-    float pad0 = 0.0f;
+    float isGlobe = 0.0f;
 
     // Cross-faded diagnostic lens weights (sum normalized in shader)
     std::array<float, 4> lensW0{1.0f, 0.0f, 0.0f, 0.0f}; // Relief, Tectonics, Elevation, Temp
     std::array<float, 4> lensW1{0.0f, 0.0f, 0.0f, 0.0f}; // Moisture, Wind, Crust, Volcanism
+    std::array<float, 4> lensW2{0.0f, 0.0f, 0.0f, 0.0f}; // x=Flora, y=globeDist, z=pad, w=pad
+
+    // Orthonormal 3D globe camera basis (planet-space unit vectors)
+    std::array<float, 4> globeRight{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> globeUp{0.0f, 1.0f, 0.0f, 0.0f};
+    std::array<float, 4> globeFwd{0.0f, 0.0f, 1.0f, 0.0f};
 };
-static_assert(sizeof(WorldRenderUniforms) == 144, "WorldRenderUniforms must match GLSL std140 (144 bytes)");
+static_assert(sizeof(WorldRenderUniforms) == 208, "WorldRenderUniforms must match GLSL std140 (208 bytes)");
 
 // Cross-section slice fragment uniform block (Set 3, binding 0) — 48 bytes
 struct alignas(16) SliceRenderUniforms {
@@ -319,6 +371,11 @@ struct CursorTelemetry {
     float iceThick = 0.0f;
     float cloud = 0.0f;
     uint32_t biomeId = 0;
+    float flora = 0.0f;
+    float ash = 0.0f;
+    float waveHeight = 0.0f;
+    float seismic = 0.0f;
+    float cyclone = 0.0f;
 };
 
 inline constexpr std::string_view biomeName(uint32_t id) {

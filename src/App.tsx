@@ -164,16 +164,46 @@ const OPTIMIZATIONS = [
 ];
 
 const CONTROLS = [
-  { input: 'WASD / Arrows / Right-Drag', action: 'Pan world map (east–west wraparound)' },
+  { input: 'G / FLAT–GLOBE', action: 'Toggle switchable 2D Flat map and analytic 3D Globe view' },
+  { input: 'WASD / Arrows / Right-Drag', action: 'Pan flat map or gimbal-free orbit 3D globe over poles' },
+  { input: 'Left-Drag (Globe + Inspect)', action: 'Orbit 3D planet smoothly with 1-finger or left-mouse drag' },
   { input: 'Mouse Wheel / + / - / 2-Finger Pinch', action: 'Zoom smoothly toward cursor or pinch midpoint' },
-  { input: 'Left-Drag / 1-Finger Drag', action: 'Sculpt active brush, draw blueprint borders, or drag slice A/B' },
+  { input: 'Left-Drag / 1-Finger Drag', action: 'Sculpt active brush, trigger disaster, or drag slice A/B' },
   { input: 'Shift + Left-Drag', action: 'Invert brush or erase blueprint fault boundaries' },
-  { input: '1 – 8', action: 'Cross-fade diagnostic lenses (Relief, Plates, Elev, Temp, Rain, Wind, Crust, Magma)' },
+  { input: '1 – 9', action: 'Cross-fade diagnostic lenses (Relief, Plates, Elev, Temp, Rain, Wind, Crust, Magma, Flora)' },
   { input: 'Space', action: 'Pause / Resume simulation stepping' },
   { input: 'Tab', action: 'Toggle live Crust Cross-Section slice drawer' },
-  { input: 'C', action: 'Toggle Climate Forcing controls' },
-  { input: 'F10', action: 'Open / Close Configuration modal (backend, grid, sim speed, seed)' },
-  { input: 'R / F5 / F9', action: 'Regenerate seed / Quick Save / Quick Load cross-backend snapshot' },
+  { input: 'C', action: 'Toggle Climate Forcing & Auto Disasters controls' },
+  { input: 'F1 / ? Chips', action: 'Open tabbed Field Guide modal & quick hover/tap tooltips' },
+  { input: 'F10', action: 'Open / Close Configuration modal (backend, grid, sim speed, view, hazards)' },
+  { input: 'R / F5 / F9', action: 'Regenerate seed / Quick Save / Quick Load v1/v2 cross-backend snapshot' },
+];
+
+const NEW_SYSTEMS = [
+  {
+    title: '3D Globe & Rift-Healing',
+    tag: 'Spherical Geometry',
+    accent: 'text-[#06B6D4]',
+    desc: 'Analytic raycasted unit sphere with Fresnel atmospheric limb, cross-polar reflection wraparound, cos(lat) metric scaling, and a 3×3 majority-vote plate healing pass that fills diverging gaps with smooth young oceanic crust instead of border stripes.',
+  },
+  {
+    title: 'Dynamic Greenery',
+    tag: 'FLORA Lens (9)',
+    accent: 'text-[#22C55E]',
+    desc: 'Dedicated RGBA16F biosphere layer tracking biomass, moisture health, volcanic ash fallout, and burn scars. Driven by temperature, rain, rivers, elevation, ice cover, and CO2 fertilization — shaded live on Relief and isolated under the FLORA lens.',
+  },
+  {
+    title: 'Disaster Simulations',
+    tag: 'Auto & Manual',
+    accent: 'text-[#F59E0B]',
+    desc: 'Volcanic eruptions & downwind ash plumes, radial seismic fault ruptures, shallow-water tsunamis with coastal shoaling, and Coriolis-curved cyclones. Trigger naturally via Auto Disasters or manually from the sidebar with clickable alert banners.',
+  },
+  {
+    title: 'In-Game Field Guide',
+    tag: 'F1 + ? Tooltips',
+    accent: 'text-slate-200',
+    desc: 'Tabbed documentation modal (Controls, Tools, Lenses, Blueprint, Science) available in the Launcher, Blueprint Editor, and live sandbox alongside quick ? tooltips next to every brush, lens, climate slider, and toggle.',
+  },
 ];
 
 function CopyButton({ text }: { text: string }) {
@@ -240,7 +270,8 @@ export function App() {
               Lithos is a native C++20 simulation built directly on SDL3 with zero external UI or GL-loader dependencies.
               It automatically selects <strong className="text-white">Vulkan</strong>, falls back to{' '}
               <strong className="text-white">OpenGL 4.3 Compute</strong>, or runs on a persistent{' '}
-              <strong className="text-white">CPU thread pool</strong> — now across Linux, Windows, and Android Lite.
+              <strong className="text-white">CPU thread pool</strong> — featuring switchable 2D/3D Globe views,
+              rift-healing tectonics, dynamic greenery, four natural/manual disasters, and an in-game Field Guide.
             </p>
 
             <div className="grid grid-cols-2 gap-px border border-[#1E293B] bg-[#1E293B] sm:grid-cols-4">
@@ -331,11 +362,11 @@ export function App() {
               </div>
               <h3 className="text-lg font-semibold text-white">Vulkan (SDL3 GPU)</h3>
               <p className="text-sm leading-relaxed text-slate-300">
-                8 SPIR-V compute passes with ping-pong FP32/FP16 storage textures, hardware linear filtering,
-                blueprint texture genesis, and an embedded bitmap HUD rendered straight to the swapchain.
+                10 SPIR-V compute passes (including plate healing &amp; bio/hazard) with ping-pong FP32/FP16 storage textures,
+                hardware linear filtering, analytic 3D Globe raycasting, and an embedded bitmap HUD.
               </p>
               <div className="border-t border-[#1E293B] pt-2.5 font-mono text-[11px] text-slate-400">
-                Default: 2048×1024 · ~290 MB VRAM
+                Default: 2048×1024 · ~352 MB VRAM
               </div>
             </div>
 
@@ -368,6 +399,18 @@ export function App() {
                 Default: 512×256 (GPU cfg preserved)
               </div>
             </div>
+          </div>
+
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {NEW_SYSTEMS.map((sys) => (
+              <div key={sys.title} className="border border-[#1E293B] bg-[#0F1622] p-4 space-y-2">
+                <div className={`font-mono text-[10px] uppercase tracking-wider ${sys.accent}`}>
+                  {sys.tag}
+                </div>
+                <h3 className="text-base font-semibold text-white">{sys.title}</h3>
+                <p className="text-xs leading-relaxed text-slate-300">{sys.desc}</p>
+              </div>
+            ))}
           </div>
         </section>
 

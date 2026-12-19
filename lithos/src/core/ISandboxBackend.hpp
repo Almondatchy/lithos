@@ -84,6 +84,7 @@ public:
     virtual void requestCursorTelemetry(float u, float v, float seaLevelOffset) = 0;
     virtual void pollCursorTelemetry() = 0;
     virtual const CursorTelemetry& telemetry() const = 0;
+    virtual bool consumeDisasterEvent(DisasterEvent& /*outEvent*/) { return false; }
 
     // Simulation dimensions
     virtual uint32_t gridW() const = 0;

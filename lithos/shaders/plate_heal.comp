@@ -1,0 +1,91 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inScratchT;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
+
+// Set 1: Read-write storage textures
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outCrust;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) {
+        y = min(H - 1, -1 - y);
+        x += W / 2;
+    } else if (y >= H) {
+        y = max(0, 2 * H - 1 - y);
+        x += W / 2;
+    }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec4 tc = imageLoad(inScratchT, gid);
+    vec4 cc = imageLoad(inCrust, gid);
+    vec4 mc = imageLoad(inMantle, gid);
+    int maxPid = int(u.gridInfo.z) - 1;
+    int myPid = clamp(int(round(tc.x)), 0, maxPid);
+
+    int ids[8];
+    int sameCount = 0;
+    int k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 nc = wrapSphere(gid + ivec2(dx, dy), W, H);
+            int nb = clamp(int(round(imageLoad(inScratchT, nc).x)), 0, maxPid);
+            ids[k++] = nb;
+            if (nb == myPid) ++sameCount;
+        }
+    }
+
+    if (sameCount <= 2) {
+        int bestId = myPid;
+        int bestCnt = 0;
+        for (int a = 0; a < 8; ++a) {
+            int cnt = 1;
+            for (int b = a + 1; b < 8; ++b) {
+                if (ids[b] == ids[a]) ++cnt;
+            }
+            if (cnt > bestCnt) {
+                bestCnt = cnt;
+                bestId = ids[a];
+            }
+        }
+        if (bestCnt >= 4 && bestId != myPid) {
+            tc.x = float(bestId);
+            cc.x = mix(cc.x, 0.0, 0.25);
+            cc.y = mix(cc.y, 5.0, 0.35);
+            mc.z = mix(mc.z, 0.04, 0.35);
+        }
+    }
+
+    imageStore(outTectonic, gid, tc);
+    imageStore(outCrust, gid, cc);
+    imageStore(outMantle, gid, mc);
+}

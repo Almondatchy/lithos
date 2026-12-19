@@ -71,7 +71,7 @@ bool Renderer::createWorldPipeline() {
         "world.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0, 0, 0
     });
     SDL_GPUShader* fs = gpu_->createGraphicsShader({
-        "world.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 12, 0, 1, 1
+        "world.frag", SDL_GPU_SHADERSTAGE_FRAGMENT, 14, 0, 1, 1
     });
     if (!vs || !fs) return false;
 
@@ -301,7 +301,7 @@ void Renderer::renderFrame(
     // Layer A & B: Fullscreen wraparound world map + relief + clouds + decals
     // ------------------------------------------------------------------
     SDL_BindGPUGraphicsPipeline(rpass, pipeWorld_);
-    SDL_GPUTextureSamplerBinding worldBindings[12]{
+    SDL_GPUTextureSamplerBinding worldBindings[14]{
         { sim.crust().prev(),    samplerLinearWrap_ },
         { sim.crust().curr(),    samplerLinearWrap_ },
         { sim.tectonic().prev(), samplerWrap_ },
@@ -313,10 +313,12 @@ void Renderer::renderFrame(
         { sim.climate().curr(),  samplerLinearWrap_ },
         { sim.cloud().prev(),    samplerLinearWrap_ },
         { sim.cloud().curr(),    samplerLinearWrap_ },
-        { sim.normalBiome(),     samplerLinearWrap_ }
+        { sim.normalBiome(),     samplerLinearWrap_ },
+        { sim.flora().curr(),    samplerLinearWrap_ },
+        { sim.hazard().curr(),   samplerLinearWrap_ }
     };
     SDL_GPUBuffer* plateBuf = sim.plateBuffer();
-    SDL_BindGPUFragmentSamplers(rpass, 0, worldBindings, 12);
+    SDL_BindGPUFragmentSamplers(rpass, 0, worldBindings, 14);
     SDL_BindGPUFragmentStorageBuffers(rpass, 0, &plateBuf, 1);
     SDL_PushGPUFragmentUniformData(cmd, 0, &worldU, sizeof(worldU));
     SDL_DrawGPUPrimitives(rpass, 3, 1, 0, 0);

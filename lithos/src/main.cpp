@@ -201,9 +201,13 @@ bool runBlueprintEditorModal(ISandboxBackend& backend,
                     st.mouseReleased = true;
                     break;
                 case SDL_EVENT_KEY_DOWN:
-                    if (ev.key.key == SDLK_ESCAPE) {
-                        st.backRequested = true;
-                    } else if (ev.key.key == SDLK_Z && (ev.key.mod & SDL_KMOD_CTRL)) {
+                    if (ev.key.key == SDLK_F1) {
+                        st.help.open = !st.help.open;
+                        if (st.help.open) st.help.tab = HelpTab::Blueprint;
+                    } else if (ev.key.key == SDLK_ESCAPE) {
+                        if (st.help.open) st.help.open = false;
+                        else st.backRequested = true;
+                    } else if (!st.help.open && ev.key.key == SDLK_Z && (ev.key.mod & SDL_KMOD_CTRL)) {
                         st.undoRequested = true;
                     }
                     break;
@@ -286,6 +290,8 @@ int main(int /*argc*/, char** /*argv*/) {
     FrameProfiler profiler;
     HudState hudState{};
     hudState.simSpeed = settings.simSpeed;
+    hudState.toggles.globeView = settings.globeView;
+    hudState.climate.autoDisasters = settings.autoDisasters;
     hudState.config.gpuDriverName = backend->driverName();
     hudState.config.activeBackendLabel = std::string(backendKindShortName(backend->kind()));
     hudState.config.activeBackendKind = backend->kind();
@@ -360,14 +366,19 @@ int main(int /*argc*/, char** /*argv*/) {
                         }
                         break;
                     case SDL_EVENT_TEXT_INPUT:
-                        handleConfigTextInput(hudState.config, ev.text.text);
+                        if (!hudState.help.open) {
+                            handleConfigTextInput(hudState.config, ev.text.text);
+                        }
                         break;
                     case SDL_EVENT_KEY_DOWN:
-                        if (ev.key.key == SDLK_ESCAPE) {
-                            running = false;
-                        } else if (ev.key.key == SDLK_BACKSPACE) {
+                        if (ev.key.key == SDLK_F1) {
+                            hudState.help.open = !hudState.help.open;
+                        } else if (ev.key.key == SDLK_ESCAPE) {
+                            if (hudState.help.open) hudState.help.open = false;
+                            else running = false;
+                        } else if (!hudState.help.open && ev.key.key == SDLK_BACKSPACE) {
                             handleConfigBackspace(hudState.config);
-                        } else if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) {
+                        } else if (!hudState.help.open && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER)) {
                             hudState.config.launchRequested = true;
                         }
                         break;
@@ -376,7 +387,7 @@ int main(int /*argc*/, char** /*argv*/) {
             }
 
             hud.buildLauncher(backend->hudCanvas(), viewW, viewH, hudState);
-            syncTextInput(hudState.config.focusedField != TextFieldId::None);
+            syncTextInput(!hudState.help.open && hudState.config.focusedField != TextFieldId::None);
 
             if (hudState.config.randomizeSeedRequested) {
                 hudState.config.randomizeSeedRequested = false;
@@ -458,6 +469,8 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.config.focusedField = TextFieldId::None;
     hudState.config.syncFromSettings(settings);
     hudState.simSpeed = settings.simSpeed;
+    hudState.toggles.globeView = settings.globeView;
+    hudState.climate.autoDisasters = settings.autoDisasters;
     hudState.seed = settings.seed;
     hudState.gridW = sessionGridW;
     hudState.gridH = sessionGridH;
@@ -465,17 +478,18 @@ int main(int /*argc*/, char** /*argv*/) {
     if (backend->isFallback()) {
         hudState.showToast(backend->fallbackReason() + "  |  " +
                            std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH) +
-                           "  |  F10 Config", 5.0f);
+                           "  |  F1 Help  F10 Config", 5.0f);
     } else {
         hudState.showToast(std::string(backendKindShortName(backend->kind())) + " Ready  |  " +
                            std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH) +
-                           " Grid  |  F10 Config", 3.5f);
+                           " Grid  |  F1 Help  F10 Config", 3.5f);
     }
 
     Camera cam{};
+    cam.setMode(settings.globeView ? ProjectionMode::Globe3D : ProjectionMode::Flat2D);
     SliceState slice{};
 
-    float lensWeights[kLensCount]{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    float lensWeights[kLensCount]{ 1, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     double geoAccum = 0.0;
     double weatherAccum = 0.0;
@@ -518,6 +532,19 @@ int main(int /*argc*/, char** /*argv*/) {
         }
     };
 
+    auto toggleGlobeMode = [&]() {
+        ProjectionMode next = (cam.mode == ProjectionMode::Globe3D)
+                                  ? ProjectionMode::Flat2D
+                                  : ProjectionMode::Globe3D;
+        cam.setMode(next);
+        hudState.toggles.globeView = (next == ProjectionMode::Globe3D);
+        settings.globeView = hudState.toggles.globeView;
+        slice.draggingEndpoint = -1;
+        saveAppSettings(settings);
+        hudState.showToast(hudState.toggles.globeView ? "View: 3D Globe (G to flatten)"
+                                                      : "View: 2D Flat Map (G for globe)");
+    };
+
     while (running) {
         FrameProfiler::ScopedStage frameScope(profiler, FrameProfiler::FrameTotal);
         uint64_t nowCounter = SDL_GetPerformanceCounter();
@@ -529,6 +556,12 @@ int main(int /*argc*/, char** /*argv*/) {
 
         if (hudState.toastTimer > 0.0f) {
             hudState.toastTimer = std::max(0.0f, hudState.toastTimer - frameDt);
+        }
+        if (hudState.eventToastTimer > 0.0f) {
+            hudState.eventToastTimer = std::max(0.0f, hudState.eventToastTimer - frameDt);
+            if (hudState.eventToastTimer <= 0.0f) {
+                hudState.hasEventToast = false;
+            }
         }
 
         int viewWi = 1, viewHi = 1;
@@ -556,7 +589,10 @@ int main(int /*argc*/, char** /*argv*/) {
                     hudState.mouseX = mx;
                     hudState.mouseY = my;
 
-                    if (panning && !hudState.config.open) {
+                    bool dragOrbit = (cam.mode == ProjectionMode::Globe3D && leftDown &&
+                                      hudState.activeBrush == BrushTool::Inspect &&
+                                      slice.draggingEndpoint < 0 && !hudState.wantCaptureMouse);
+                    if ((panning || dragOrbit) && !hudState.config.open && !hudState.help.open) {
                         float dx = mx - lastMouseX;
                         float dy = my - lastMouseY;
                         float aspect = viewW / viewH;
@@ -580,7 +616,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         hudState.mouseDown = true;
                         hudState.mousePressed = true;
                     } else if ((ev.button.button == SDL_BUTTON_RIGHT || ev.button.button == SDL_BUTTON_MIDDLE) &&
-                               !hudState.config.open) {
+                               !hudState.config.open && !hudState.help.open) {
                         panning = true;
                     }
                     break;
@@ -597,9 +633,12 @@ int main(int /*argc*/, char** /*argv*/) {
                     break;
                 }
                 case SDL_EVENT_MOUSE_WHEEL: {
-                    if (!hudState.wantCaptureMouse && !hudState.config.open) {
-                        float anchorU = 0.5f, anchorV = 0.5f;
-                        cam.screenToUV(hudState.mouseX, hudState.mouseY, viewW, viewH, anchorU, anchorV);
+                    if (!hudState.wantCaptureMouse && !hudState.config.open && !hudState.help.open) {
+                        float anchorU = cam.centerU, anchorV = cam.centerV;
+                        if (!cam.screenToUVPick(hudState.mouseX, hudState.mouseY, viewW, viewH, anchorU, anchorV)) {
+                            anchorU = cam.centerU;
+                            anchorV = cam.centerV;
+                        }
                         float factor = (ev.wheel.y > 0) ? 1.18f : (1.0f / 1.18f);
                         cam.zoomBy(factor, anchorU, std::clamp(anchorV, 0.0f, 1.0f));
                     }
@@ -610,6 +649,18 @@ int main(int /*argc*/, char** /*argv*/) {
                     float ty = ev.tfinger.y * viewH;
                     touch.addOrUpdate(ev.tfinger.fingerID, tx, ty);
                     if (touch.activeCount() == 1) {
+                        bool touchOrbit = (cam.mode == ProjectionMode::Globe3D &&
+                                           hudState.activeBrush == BrushTool::Inspect &&
+                                           slice.draggingEndpoint < 0 && !hudState.config.open &&
+                                           !hudState.help.open && !hudState.wantCaptureMouse);
+                        if (touchOrbit) {
+                            float dx = tx - lastMouseX;
+                            float dy = ty - lastMouseY;
+                            float aspect = viewW / viewH;
+                            float spanU = 1.0f / cam.zoom;
+                            float spanV = spanU * (2.0f / aspect);
+                            cam.pan(-dx / viewW * spanU, -dy / viewH * spanV);
+                        }
                         hudState.mouseX = tx;
                         hudState.mouseY = ty;
                         lastMouseX = tx;
@@ -632,14 +683,17 @@ int main(int /*argc*/, char** /*argv*/) {
                         hudState.mouseY = ty;
                         lastMouseX = tx;
                         lastMouseY = ty;
-                    } else if (touch.activeCount() == 2 && !hudState.config.open) {
+                    } else if (touch.activeCount() == 2 && !hudState.config.open && !hudState.help.open) {
                         float dist = std::hypot(touch.fingers[1].x - touch.fingers[0].x,
                                                 touch.fingers[1].y - touch.fingers[0].y);
                         float midX = 0.5f * (touch.fingers[0].x + touch.fingers[1].x);
                         float midY = 0.5f * (touch.fingers[0].y + touch.fingers[1].y);
                         if (touch.prevPinchDist > 8.0f && dist > 8.0f) {
-                            float anchorU = 0.5f, anchorV = 0.5f;
-                            cam.screenToUV(midX, midY, viewW, viewH, anchorU, anchorV);
+                            float anchorU = cam.centerU, anchorV = cam.centerV;
+                            if (!cam.screenToUVPick(midX, midY, viewW, viewH, anchorU, anchorV)) {
+                                anchorU = cam.centerU;
+                                anchorV = cam.centerV;
+                            }
                             cam.zoomBy(dist / touch.prevPinchDist, anchorU, std::clamp(anchorV, 0.0f, 1.0f));
                         }
                         float dx = midX - touch.prevMidX;
@@ -665,14 +719,25 @@ int main(int /*argc*/, char** /*argv*/) {
                     break;
                 }
                 case SDL_EVENT_TEXT_INPUT:
-                    if (hudState.config.open) {
+                    if (hudState.config.open && !hudState.help.open) {
                         handleConfigTextInput(hudState.config, ev.text.text);
                     }
                     break;
                 case SDL_EVENT_KEY_DOWN: {
                     SDL_Keycode k = ev.key.key;
-                    if (k == SDLK_F10) {
+                    if (k == SDLK_F1) {
+                        hudState.help.open = !hudState.help.open;
+                        if (hudState.help.open) {
+                            panning = false;
+                            leftDown = false;
+                        }
+                    } else if (k == SDLK_F10) {
+                        hudState.help.open = false;
                         toggleConfigModal();
+                    } else if (hudState.help.open) {
+                        if (k == SDLK_ESCAPE) {
+                            hudState.help.open = false;
+                        }
                     } else if (hudState.config.open) {
                         if (k == SDLK_ESCAPE) {
                             hudState.config.cancelRequested = true;
@@ -684,6 +749,7 @@ int main(int /*argc*/, char** /*argv*/) {
                     } else {
                         if (k == SDLK_ESCAPE) running = false;
                         else if (k == SDLK_SPACE) hudState.paused = !hudState.paused;
+                        else if (k == SDLK_G) toggleGlobeMode();
                         else if (k == SDLK_TAB) hudState.toggles.sliceOpen = !hudState.toggles.sliceOpen;
                         else if (k == SDLK_C) hudState.toggles.climatePanelOpen = !hudState.toggles.climatePanelOpen;
                         else if (k == SDLK_R) hudState.regenerateRequested = true;
@@ -691,7 +757,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         else if (k == SDLK_F9) hudState.loadRequested = true;
                         else if (k == SDLK_EQUALS || k == SDLK_PLUS) cam.zoomBy(1.22f, cam.centerU, cam.centerV);
                         else if (k == SDLK_MINUS) cam.zoomBy(1.0f / 1.22f, cam.centerU, cam.centerV);
-                        else if (k >= SDLK_1 && k <= SDLK_8) {
+                        else if (k >= SDLK_1 && k <= SDLK_9) {
                             hudState.activeLens = ViewLens(uint32_t(k - SDLK_1));
                         }
                     }
@@ -703,7 +769,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
         const bool* keys = SDL_GetKeyboardState(nullptr);
         bool shiftHeld = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
-        if (!hudState.config.open) {
+        if (!hudState.config.open && !hudState.help.open) {
             float panSpeed = (0.45f / cam.zoom) * frameDt;
             if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  cam.pan(-panSpeed, 0.0f);
             if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) cam.pan(panSpeed, 0.0f);
@@ -711,9 +777,9 @@ int main(int /*argc*/, char** /*argv*/) {
             if (keys[SDL_SCANCODE_S] || keys[SDL_SCANCODE_DOWN])  cam.pan(0.0f, panSpeed);
         }
 
-        float mouseU = 0.5f, mouseV = 0.5f;
-        cam.screenToUV(hudState.mouseX, hudState.mouseY, viewW, viewH, mouseU, mouseV);
-        bool pointerOnMap = !hudState.config.open && !hudState.wantCaptureMouse && mouseV >= 0.0f && mouseV <= 1.0f;
+        float mouseU = cam.centerU, mouseV = cam.centerV;
+        bool hitSphere = cam.screenToUVPick(hudState.mouseX, hudState.mouseY, viewW, viewH, mouseU, mouseV);
+        bool pointerOnMap = !hudState.config.open && !hudState.help.open && !hudState.wantCaptureMouse && hitSphere;
 
         // ------------------------------------------------------------------
         // HUD Build & Control Handling
@@ -729,11 +795,21 @@ int main(int /*argc*/, char** /*argv*/) {
             backend->pollCursorTelemetry();
         }
         hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState, backend->telemetry());
-        syncTextInput(hudState.config.open && hudState.config.focusedField != TextFieldId::None);
+        syncTextInput(hudState.config.open && !hudState.help.open && hudState.config.focusedField != TextFieldId::None);
+
+        if (hudState.toggleGlobeRequested) {
+            hudState.toggleGlobeRequested = false;
+            toggleGlobeMode();
+        }
+        if (hudState.jumpToEventRequested) {
+            hudState.jumpToEventRequested = false;
+            cam.focusUV(hudState.jumpToU, hudState.jumpToV);
+        }
 
         // Handle Config Modal Actions
         if (hudState.openConfigRequested) {
             hudState.openConfigRequested = false;
+            hudState.help.open = false;
             toggleConfigModal();
         }
         if (hudState.config.randomizeSeedRequested) {
@@ -783,6 +859,11 @@ int main(int /*argc*/, char** /*argv*/) {
             uint32_t prevSessionH = sessionGridH;
             settings = hudState.config.draft;
             hudState.simSpeed = settings.simSpeed;
+            hudState.climate.autoDisasters = settings.autoDisasters;
+            if (settings.globeView != prev.globeView) {
+                cam.setMode(settings.globeView ? ProjectionMode::Globe3D : ProjectionMode::Flat2D);
+                hudState.toggles.globeView = settings.globeView;
+            }
             sessionGridW = settings.gridWidth;
             sessionGridH = settings.gridHeight;
 
@@ -905,7 +986,8 @@ int main(int /*argc*/, char** /*argv*/) {
         // ------------------------------------------------------------------
         bool sliceChanged = false;
         slice.active = hudState.toggles.sliceOpen;
-        if (slice.active && !hudState.config.open && !hudState.wantCaptureMouse && hudState.activeSliderId < 0) {
+        if (slice.active && hitSphere && !hudState.config.open && !hudState.help.open &&
+            !hudState.wantCaptureMouse && hudState.activeSliderId < 0) {
             float dA = std::hypot(Camera::signedDeltaU(mouseU, slice.startU) * 2.0f, mouseV - slice.startV);
             float dB = std::hypot(Camera::signedDeltaU(mouseU, slice.endU) * 2.0f, mouseV - slice.endV);
             float pickR = std::max(0.015f, 0.025f / cam.zoom);
@@ -952,6 +1034,9 @@ int main(int /*argc*/, char** /*argv*/) {
         simU.brushDeltaU = Camera::signedDeltaU(mouseU, prevMouseU);
         simU.brushDeltaV = mouseV - prevMouseV;
         simU.shiftHeld = shiftHeld ? 1.0f : 0.0f;
+        simU.autoDisasters = hudState.climate.autoDisasters ? 1.0f : 0.0f;
+        simU.disasterSeed = float(frameIndex & 0xFFFFu);
+        simU.isGlobe = (cam.mode == ProjectionMode::Globe3D) ? 1.0f : 0.0f;
 
         simU.sliceStartU = slice.startU;
         simU.sliceStartV = slice.startV;
@@ -964,6 +1049,20 @@ int main(int /*argc*/, char** /*argv*/) {
             simU.brushActive = 1u;
             backend->applyBrushPass(simU);
             sliceChanged = true;
+            if (isDisasterTool(hudState.activeBrush) && wasMousePressed) {
+                DisasterEvent ev{};
+                ev.u = mouseU;
+                ev.v = std::clamp(mouseV, 0.0f, 1.0f);
+                ev.magnitude = hudState.brushStrength;
+                switch (hudState.activeBrush) {
+                    case BrushTool::Eruption: ev.kind = DisasterKind::Eruption; ev.label = "VOLCANIC ERUPTION"; break;
+                    case BrushTool::Quake:    ev.kind = DisasterKind::Quake;    ev.label = "SEISMIC RUPTURE";   break;
+                    case BrushTool::Tsunami:  ev.kind = DisasterKind::Tsunami;  ev.label = "TSUNAMI SURGE";     break;
+                    case BrushTool::Cyclone:  ev.kind = DisasterKind::Cyclone;  ev.label = "TROPICAL CYCLONE";  break;
+                    default: break;
+                }
+                hudState.showDisasterAlert(ev, 5.0f);
+            }
         }
 
         // ------------------------------------------------------------------
@@ -973,7 +1072,7 @@ int main(int /*argc*/, char** /*argv*/) {
         regimeRates(hudState.regime, hudState.timeWarp * settings.simSpeed, geoRate, weatherRate, seasonRate);
 
         bool didAnyStep = false;
-        if ((!hudState.paused && !hudState.config.open) || hudState.stepOnceRequested) {
+        if ((!hudState.paused && !hudState.config.open && !hudState.help.open) || hudState.stepOnceRequested) {
             float dtEff = hudState.stepOnceRequested ? float(geoStepInterval) : frameDt;
             geoAccum += double(dtEff);
             weatherAccum += double(dtEff);
@@ -1002,6 +1101,13 @@ int main(int /*argc*/, char** /*argv*/) {
             hudState.stepOnceRequested = false;
         }
 
+        {
+            DisasterEvent dev{};
+            while (backend->consumeDisasterEvent(dev)) {
+                hudState.showDisasterAlert(dev, 6.0f);
+            }
+        }
+
         bool seaLevelChanged = std::fabs(hudState.climate.seaLevelOffset - prevSeaLevel) > 1e-4f;
         if (didAnyStep || sculpting || seaLevelChanged || needsVisualRefresh) {
             FrameProfiler::ScopedStage vScope(profiler, FrameProfiler::VisualCache);
@@ -1024,8 +1130,8 @@ int main(int /*argc*/, char** /*argv*/) {
             lensWeights[i] += (target - lensWeights[i]) * blendRate;
         }
 
-        float geoAlpha = (hudState.paused || hudState.config.open) ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
-        float weatherAlpha = (hudState.paused || hudState.config.open) ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
+        float geoAlpha = (hudState.paused || hudState.config.open || hudState.help.open) ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
+        float weatherAlpha = (hudState.paused || hudState.config.open || hudState.help.open) ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
 
         WorldRenderUniforms worldU{};
         worldU.camCenterU = cam.centerU;
@@ -1057,6 +1163,8 @@ int main(int /*argc*/, char** /*argv*/) {
         worldU.brushActive = sculpting ? 1.0f : 0.0f;
         worldU.lensW0 = { lensWeights[0], lensWeights[1], lensWeights[2], lensWeights[3] };
         worldU.lensW1 = { lensWeights[4], lensWeights[5], lensWeights[6], lensWeights[7] };
+        worldU.lensW2 = { lensWeights[8], 0.0f, 0.0f, 0.0f };
+        cam.writeGlobeUniforms(worldU);
 
         SliceDrawerRect sliceRect = hud.computeSliceRect(viewW, viewH, hudState.toggles);
         SliceRenderUniforms sliceU{};

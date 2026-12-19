@@ -91,9 +91,11 @@ if(LITHOS_ENABLE_VULKAN)
         genesis.comp
         brush.comp
         tectonics.comp
+        plate_heal.comp
         isostasy_volcanism.comp
         weather_climate.comp
         erosion_hydro.comp
+        bio_hazard.comp
         biome_relief.comp
         slice_sample.comp
         world.vert

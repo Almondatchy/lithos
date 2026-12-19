@@ -109,9 +109,11 @@ private:
     gl::GLuint progGenesis_ = 0;
     gl::GLuint progBrush_ = 0;
     gl::GLuint progTectonics_ = 0;
+    gl::GLuint progPlateHeal_ = 0;
     gl::GLuint progIsostasy_ = 0;
     gl::GLuint progWeather_ = 0;
     gl::GLuint progErosion_ = 0;
+    gl::GLuint progBioHazard_ = 0;
     gl::GLuint progBiome_ = 0;
     gl::GLuint progSliceSample_ = 0;
     gl::GLuint progCursorSample_ = 0;
@@ -144,10 +146,13 @@ private:
 
     GlPingPong crust_;
     GlPingPong tectonic_;
+    gl::GLuint plateScratch_ = 0;
     GlPingPong mantle_;
     GlPingPong atmo_;
     GlPingPong climate_;
     GlPingPong cloud_;
+    GlPingPong flora_;
+    GlPingPong hazard_;
     gl::GLuint normalBiome_ = 0;
     gl::GLuint blueprintTex_ = 0;
     const WorldBlueprint* blueprint_ = nullptr;

@@ -33,10 +33,13 @@ layout(set = 2, binding = 0, std140) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    int y = clamp(p.y, 0, H - 1);
     return ivec2(x, y);
 }
 
@@ -48,13 +51,12 @@ void main() {
     int H = int(u.gridInfo.y);
 
     float t = float(idx) / 255.0;
-    // Shortest wraparound longitude path between slice endpoints
     float du = u.sliceInfo.z - u.sliceInfo.x;
     du -= floor(du + 0.5);
     float su = fract(u.sliceInfo.x + du * t + 1.0);
     float sv = clamp(mix(u.sliceInfo.y, u.sliceInfo.w, t), 0.001, 0.999);
 
-    ivec2 coord = wrapCoord(ivec2(floor(vec2(su * float(W), sv * float(H)))), W, H);
+    ivec2 coord = wrapSphere(ivec2(floor(vec2(su * float(W), sv * float(H)))), W, H);
     vec4 crust = imageLoad(inCrust, coord);
     vec4 tect  = imageLoad(inTectonic, coord);
     vec4 mant  = imageLoad(inMantle, coord);

@@ -23,10 +23,13 @@ layout(set = 2, binding = 0, std140) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    int y = clamp(p.y, 0, H - 1);
     return ivec2(x, y);
 }
 
@@ -42,46 +45,36 @@ void main() {
 
     float dtGeo = u.timeInfo.x;
 
-    // Gentle Laplacian diffusion for magma & crust smoothness
-    vec4 cL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H));
-    vec4 cR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H));
-    vec4 cD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H));
-    vec4 cU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H));
-    vec4 cAvg = 0.25 * (cL + cR + cD + cU);
+    vec4 cAvg = 0.25 * (
+        imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H))
+    );
 
     if (dtGeo > 1e-6) {
-        // Thermal relaxation of crust thickness
         float relax = clamp(dtGeo * 0.14, 0.0, 0.15);
         crust.x = mix(crust.x, cAvg.x, relax);
         crust.y = mix(crust.y, cAvg.y, relax);
 
-        // Mantle plume melts base and builds volcanic shield/island chain
         if (mant.x > 0.65) {
             float plumeDrive = (mant.x - 0.65) * dtGeo * 0.55;
             tect.w = clamp(tect.w + plumeDrive, 0.0, 1.4);
             crust.x = clamp(crust.x + plumeDrive * 1.4, 0.0, 72.0);
         }
 
-        // Isostatic buoyancy target elevation
         float rhoM = 3.32;
         float rhoC = 2.72;
         float contMask = smoothstep(2.0, 14.0, crust.x);
         float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.4 + crust.z * 0.45;
         float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
-        float targetElev = mix(oElev, cElev, contMask);
-
-        // Buoyancy boost from hot mantle / active volcanic flux
-        targetElev += (mant.x - 0.35) * 0.75 + tect.w * 0.85;
-        // Subduction trench depression
+        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.75 + tect.w * 0.85;
         if (tect.z < -0.15 && contMask < 0.4) {
             targetElev += tect.z * 3.2;
         }
 
         crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.32, 0.0, 0.35));
-
-        // Magma solidifies slowly into fresh rock
-        float cool = exp(-dtGeo * 0.25);
-        tect.w *= cool;
+        tect.w *= exp(-dtGeo * 0.25);
     }
 
     imageStore(outCrust, gid, crust);

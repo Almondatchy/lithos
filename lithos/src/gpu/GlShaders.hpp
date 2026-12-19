@@ -5,7 +5,8 @@ namespace lithos::gl::shaders {
 // ==============================================================================
 // 1. genesis.comp (GLSL 430 core)
 //    SSBO binding=0: PlateBuffer (readonly)
-//    Images 0..5: outCrust, outTectonic, outMantle, outAtmosphere, outClimate, outCloud
+//    Sampler binding=0: texBlueprint
+//    Images 0..7: outCrust, outTectonic, outMantle, outAtmosphere, outClimate, outCloud, outFlora, outHazard
 //    UBO binding=0: SimUniforms (128B)
 // ==============================================================================
 inline constexpr const char* kGenesisComp = R"GLSL(#version 430 core
@@ -29,6 +30,8 @@ layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
 layout(binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
 layout(binding = 4, rgba16f) uniform writeonly image2D outClimate;
 layout(binding = 5, rg16f)   uniform writeonly image2D outCloud;
+layout(binding = 6, rgba16f) uniform writeonly image2D outFlora;
+layout(binding = 7, rgba16f) uniform writeonly image2D outHazard;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -38,7 +41,7 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 brush0;
     vec4 brush1;
     vec4 sliceInfo;
-    vec4 extra;
+    vec4 extra; // x=shiftHeld, y=useBlueprint (in genesis)
 } u;
 
 const float PI = 3.14159265359;
@@ -246,20 +249,33 @@ void main() {
     float lowCloud = clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0);
     float highCloud = clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0);
 
+    // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar)
+    vec4 flora = vec4(0.0);
+    float relElev = elev - u.climate0.w;
+    if (relElev > 0.02 && ice <= 0.45) {
+        float tempFit = smoothstep(-4.0, 10.0, surfTemp) * (1.0 - smoothstep(38.0, 52.0, surfTemp));
+        float moistFit = smoothstep(0.08, 0.65, precip);
+        float elevFit = 1.0 - smoothstep(2.2, 4.2, relElev);
+        float bio = clamp(tempFit * moistFit * elevFit * (1.0 - ice), 0.0, 1.0);
+        float health = clamp(moistFit * 0.8 + tempFit * 0.2, 0.0, 1.0);
+        flora = vec4(bio, health, 0.0, 0.0);
+    }
+
     imageStore(outCrust, gid, vec4(contThick, oceanThick, sediment, elev));
     imageStore(outTectonic, gid, vec4(float(bestId), stress, uplift, magma));
     imageStore(outMantle, gid, vec4(mantleHeat, lithoTemp, crustAge, 0.0));
     imageStore(outAtmosphere, gid, vec4(windU, windV, pressure, moisture));
     imageStore(outClimate, gid, vec4(surfTemp, precip, ice, 0.0));
     imageStore(outCloud, gid, vec4(lowCloud, highCloud, 0.0, 0.0));
+    imageStore(outFlora, gid, flora);
+    imageStore(outHazard, gid, vec4(0.0));
 }
 )GLSL";
 
 // ==============================================================================
 // 2. brush.comp (GLSL 430 core)
-//    Samplers 0..4: inCrust, inTectonic, inMantle, inAtmosphere, inClimate
-//    Images 0..4:   outCrust, outTectonic, outMantle, outAtmosphere, outClimate
-//    (Uses sampler2D inputs to stay within OpenGL 4.3's 8-image-unit guarantee)
+//    Samplers 0..7: inCrust..inHazard
+//    Images 0..7:   outCrust..outHazard (exact GL 4.3 8-image-unit limit)
 // ==============================================================================
 inline constexpr const char* kBrushComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -269,12 +285,18 @@ layout(binding = 1) uniform sampler2D inTectonic;
 layout(binding = 2) uniform sampler2D inMantle;
 layout(binding = 3) uniform sampler2D inAtmosphere;
 layout(binding = 4) uniform sampler2D inClimate;
+layout(binding = 5) uniform sampler2D inCloud;
+layout(binding = 6) uniform sampler2D inFlora;
+layout(binding = 7) uniform sampler2D inHazard;
 
 layout(binding = 0, rgba32f) uniform writeonly image2D outCrust;
 layout(binding = 1, rgba32f) uniform writeonly image2D outTectonic;
 layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
 layout(binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
 layout(binding = 4, rgba16f) uniform writeonly image2D outClimate;
+layout(binding = 5, rg16f)   uniform writeonly image2D outCloud;
+layout(binding = 6, rgba16f) uniform writeonly image2D outFlora;
+layout(binding = 7, rgba16f) uniform writeonly image2D outHazard;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -287,6 +309,18 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 extra;
 } u;
 
+const float PI = 3.14159265359;
+
+float sphereWrapDist(vec2 a, vec2 b) {
+    float du = abs(a.x - b.x);
+    du = min(du, 1.0 - du);
+    float midLat = (0.5 * (a.y + b.y) - 0.5) * PI;
+    float latScale = max(0.28, cos(midLat));
+    float dx = du * 2.0 * latScale;
+    float dy = (a.y - b.y);
+    return sqrt(dx * dx + dy * dy);
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -298,16 +332,17 @@ void main() {
     vec4 mant  = texelFetch(inMantle, gid, 0);
     vec4 atmo  = texelFetch(inAtmosphere, gid, 0);
     vec4 clim  = texelFetch(inClimate, gid, 0);
+    vec4 cld   = texelFetch(inCloud, gid, 0);
+    vec4 flora = texelFetch(inFlora, gid, 0);
+    vec4 haz   = texelFetch(inHazard, gid, 0);
 
     uint brushActive = floatBitsToUint(u.brush1.y);
     uint tool = floatBitsToUint(u.brush1.x);
 
     if (brushActive != 0u && tool != 0u) {
         vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
-        float du = uv.x - u.brush0.x;
-        du -= floor(du + 0.5);
-        float dv = uv.y - u.brush0.y;
-        float dist = sqrt((du * 2.0) * (du * 2.0) + dv * dv);
+        vec2 bp = u.brush0.xy;
+        float dist = sphereWrapDist(uv, bp);
         float r = max(0.005, u.brush0.z);
 
         if (dist < r) {
@@ -315,6 +350,7 @@ void main() {
             float falloff = t * t * (3.0 - 2.0 * t);
             float str = u.brush0.w * falloff;
             float signDir = (u.extra.x > 0.5) ? -1.0 : 1.0;
+            float corSign = (uv.y >= 0.5) ? -1.0 : 1.0;
 
             if (tool == 1u) {
                 crust.x = clamp(crust.x + str * 2.8 * signDir, 0.0, 72.0);
@@ -325,6 +361,7 @@ void main() {
                 crust.y = clamp(crust.y + str * 0.6, 2.0, 10.0);
                 crust.w = clamp(crust.w - str * 0.72, -10.8, 9.0);
                 tect.z = clamp(tect.z - str * 0.4, -1.0, 1.0);
+                flora.x *= (1.0 - str * 0.5);
             } else if (tool == 3u) {
                 crust.x = mix(crust.x, 42.0, str * 0.35);
                 crust.z = max(crust.z, 0.5 * falloff);
@@ -346,10 +383,52 @@ void main() {
             } else if (tool == 7u) {
                 clim.z = clamp(clim.z + str * 0.45 * signDir, 0.0, 1.0);
                 clim.x = clamp(clim.x - str * 4.5 * signDir, -65.0, 60.0);
+                if (signDir > 0.0) flora.x *= (1.0 - str * 0.35);
             } else if (tool == 8u) {
                 atmo.x = clamp(atmo.x + u.brush1.z * str * 14.0, -1.2, 1.2);
                 atmo.y = clamp(atmo.y + u.brush1.w * str * 14.0, -1.2, 1.2);
                 tect.y = clamp(tect.y + str * 0.22, 0.0, 1.2);
+            } else if (tool == 9u) {
+                // Volcanic eruption + ash plume
+                haz.w = clamp(haz.w + str * 0.95, 0.0, 1.25);
+                haz.x = clamp(haz.x + str * 0.42, 0.0, 1.5);
+                tect.w = clamp(tect.w + str * 0.78, 0.0, 1.5);
+                mant.x = clamp(mant.x + str * 0.38, 0.0, 1.5);
+                flora.z = clamp(flora.z + str * 0.65, 0.0, 1.0);
+                flora.w = clamp(flora.w + str * 0.50, 0.0, 1.0);
+                flora.x *= (1.0 - str * 0.45);
+            } else if (tool == 10u) {
+                // Earthquake + fault rupture (+ tsunami offshore)
+                haz.x = clamp(haz.x + str * 1.15, 0.0, 1.5);
+                mant.w = clamp(mant.w + str * 0.95, 0.0, 1.3);
+                tect.y = clamp(tect.y + str * 0.40, 0.0, 1.4);
+                flora.w = clamp(flora.w + str * 0.18, 0.0, 1.0);
+                if (crust.w - u.climate0.w < -0.15) {
+                    haz.y = clamp(haz.y + str * 0.85, -1.0, 1.5);
+                }
+            } else if (tool == 11u) {
+                // Tsunami / coastal surge wave
+                if (crust.w - u.climate0.w < 0.35) {
+                    haz.y = clamp(haz.y + str * 1.15, -1.0, 1.5);
+                }
+            } else if (tool == 12u) {
+                // Rotating hurricane / cyclone vortex
+                float du = uv.x - bp.x; du -= floor(du + 0.5);
+                float rx = du * 2.0 * max(0.22, cos(uv.y * PI - PI * 0.5));
+                float ry = uv.y - bp.y;
+                float rl = max(0.002, length(vec2(rx, ry)));
+                float tx = -ry / rl * corSign;
+                float ty =  rx / rl * corSign;
+                haz.z = clamp(haz.z + str * 0.92, 0.0, 1.25);
+                atmo.x = clamp(mix(atmo.x, tx * 1.15, str * 0.65), -1.4, 1.4);
+                atmo.y = clamp(mix(atmo.y, ty * 1.15, str * 0.65), -1.4, 1.4);
+                atmo.z = clamp(atmo.z - str * 0.30, 0.06, 0.9);
+                atmo.w = clamp(atmo.w + str * 0.55, 0.0, 1.5);
+                cld.x = clamp(cld.x + str * 0.72, 0.0, 1.0);
+                cld.y = clamp(cld.y + str * 0.58, 0.0, 1.0);
+                if (crust.w - u.climate0.w < 0.25) {
+                    haz.y = clamp(haz.y + str * 0.28, -1.0, 1.5);
+                }
             }
         }
     }
@@ -359,11 +438,17 @@ void main() {
     imageStore(outMantle, gid, mant);
     imageStore(outAtmosphere, gid, atmo);
     imageStore(outClimate, gid, clim);
+    imageStore(outCloud, gid, vec4(cld.xy, 0.0, 0.0));
+    imageStore(outFlora, gid, flora);
+    imageStore(outHazard, gid, haz);
 }
 )GLSL";
 
 // ==============================================================================
 // 3. tectonics.comp (GLSL 430 core)
+//    Cross-polar spherical wraparound, cos(lat) metric scaling, CFL cap,
+//    and divergence-aware plate-ID guard writing candidate tectonic to plateScratch_
+//    Images 0..5: inCrust, inTectonic, inMantle, outCrust, outTectonic(scratch), outMantle
 // ==============================================================================
 inline constexpr const char* kTectonicsComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -397,10 +482,35 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) {
+        y = min(H - 1, -1 - y);
+        x += W / 2;
+    } else if (y >= H) {
+        y = max(0, 2 * H - 1 - y);
+        x += W / 2;
+    }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
+}
+
+vec2 wrapSphereUV(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+    if (v < 0.0) {
+        v = min(0.9999, -v);
+        u += 0.5;
+    } else if (v > 1.0) {
+        v = max(0.0001, 2.0 - v);
+        u += 0.5;
+    }
+    u = fract(u + 10.0);
+    return vec2(u, v);
 }
 
 vec4 fetchBilinearCrust(vec2 uv, int W, int H) {
@@ -408,8 +518,8 @@ vec4 fetchBilinearCrust(vec2 uv, int W, int H) {
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
     return mix(
-        mix(imageLoad(inCrust, wrapCoord(i0, W, H)), imageLoad(inCrust, wrapCoord(i0 + ivec2(1, 0), W, H)), f.x),
-        mix(imageLoad(inCrust, wrapCoord(i0 + ivec2(0, 1), W, H)), imageLoad(inCrust, wrapCoord(i0 + ivec2(1, 1), W, H)), f.x),
+        mix(imageLoad(inCrust, wrapSphere(i0, W, H)), imageLoad(inCrust, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inCrust, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inCrust, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
         f.y
     );
 }
@@ -419,8 +529,8 @@ vec4 fetchBilinearMantle(vec2 uv, int W, int H) {
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
     return mix(
-        mix(imageLoad(inMantle, wrapCoord(i0, W, H)), imageLoad(inMantle, wrapCoord(i0 + ivec2(1, 0), W, H)), f.x),
-        mix(imageLoad(inMantle, wrapCoord(i0 + ivec2(0, 1), W, H)), imageLoad(inMantle, wrapCoord(i0 + ivec2(1, 1), W, H)), f.x),
+        mix(imageLoad(inMantle, wrapSphere(i0, W, H)), imageLoad(inMantle, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inMantle, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inMantle, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
         f.y
     );
 }
@@ -439,36 +549,59 @@ void main() {
 
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     float dtGeo = u.timeInfo.x * u.climate1.y;
+    float sLat = (uv.y - 0.5) * PI;
+    float cosLat = max(0.22, cos(sLat));
+    float invCosLat = 1.0 / cosLat;
+    float poleFade = smoothstep(0.0, 0.055, uv.y) * smoothstep(1.0, 0.945, uv.y);
+    float maxStepUV = 0.85 / float(max(64, H));
 
     vec4 tectC = imageLoad(inTectonic, gid);
     uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
     Plate myPlate = plateBuf.plates[pid];
 
     vec2 vel = myPlate.seedVel.zw;
-    vec2 srcUV = vec2(fract(uv.x - vel.x * dtGeo * 0.25 + 1.0), clamp(uv.y - vel.y * dtGeo * 0.25, 0.001, 0.999));
+    float dispU = clamp(vel.x * dtGeo * 0.25 * invCosLat * poleFade, -maxStepUV * 2.0, maxStepUV * 2.0);
+    float dispV = clamp(vel.y * dtGeo * 0.25 * poleFade, -maxStepUV, maxStepUV);
+    vec2 srcUV = wrapSphereUV(vec2(uv.x - dispU, uv.y - dispV));
 
     vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : imageLoad(inCrust, gid);
     vec4 mant  = (dtGeo > 1e-6) ? fetchBilinearMantle(srcUV, W, H) : imageLoad(inMantle, gid);
 
-    ivec2 srcCoord = wrapCoord(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H);
-    float newPidF = imageLoad(inTectonic, srcCoord).x;
-    uint newPid = uint(clamp(round(newPidF), 0.0, float(u.gridInfo.z - 1u)));
+    ivec2 srcCoord = wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H);
+    float srcPidF = imageLoad(inTectonic, srcCoord).x;
+    uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
+    float newPidF = tectC.x;
+    uint newPid = pid;
+    bool riftGap = false;
+    if (dtGeo > 1e-6 && srcPid != pid) {
+        Plate pS = plateBuf.plates[srcPid];
+        vec2 back = vec2(-dispU * cosLat * 2.0, -dispV);
+        float bl = length(back);
+        vec2 bDir = (bl > 1e-6) ? (back / bl) : vec2(0.0);
+        float sepVel = dot(pS.seedVel.zw - myPlate.seedVel.zw, bDir);
+        if (sepVel < -0.002) {
+            riftGap = true;
+        } else {
+            newPidF = srcPidF;
+            newPid = srcPid;
+        }
+    }
     Plate pA = plateBuf.plates[newPid];
 
     float maxConv = 0.0, maxDiv = 0.0, maxShear = 0.0;
     bool isBoundary = false, subductingHere = false, bothContinental = false;
     const ivec2 offs[8] = ivec2[8](
-        ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3),
+        ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2),
         ivec2(2, 2), ivec2(-2, 2), ivec2(2, -2), ivec2(-2, -2)
     );
 
     for (int i = 0; i < 8; ++i) {
-        ivec2 nb = wrapCoord(gid + offs[i], W, H);
+        ivec2 nb = wrapSphere(gid + offs[i], W, H);
         uint nbPid = uint(clamp(round(imageLoad(inTectonic, nb).x), 0.0, float(u.gridInfo.z - 1u)));
         if (nbPid != newPid) {
             isBoundary = true;
             Plate pB = plateBuf.plates[nbPid];
-            vec2 dir = normalize(vec2(float(offs[i].x) * 2.0, float(offs[i].y)));
+            vec2 dir = normalize(vec2(float(offs[i].x) * 2.0 * cosLat, float(offs[i].y)));
             vec2 dv = pA.seedVel.zw - pB.seedVel.zw;
             float conv = dot(dv, dir) * 42.0;
             float shear = abs(dv.x * (-dir.y) + dv.y * dir.x) * 42.0;
@@ -489,6 +622,20 @@ void main() {
         mant.z = clamp(mant.z + dtGeo * 0.008, 0.0, 1.0);
         mant.x = max(0.0, mant.x - dtGeo * 0.012);
         mant.y = mix(mant.y, 0.25 + 0.55 * mant.x, clamp(dtGeo * 0.15, 0.0, 1.0));
+
+        if (riftGap) {
+            float heal = clamp(dtGeo * 1.4 + 0.10, 0.05, 0.45);
+            crust.x = mix(crust.x, 0.0, heal * 0.65);
+            crust.y = clamp(mix(crust.y, 5.0, heal), 3.0, 9.5);
+            crust.z = mix(crust.z, 0.02, heal * 0.5);
+            float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
+            crust.w = mix(crust.w, ridgeTarget, heal * 0.42);
+            mant.z = mix(mant.z, 0.02, heal);
+            mant.x = clamp(mant.x + 0.08 * dtGeo, 0.0, 1.2);
+            magma = clamp(magma + 0.18 * dtGeo, 0.0, 1.15);
+            uplift = mix(uplift, 0.12, 0.2);
+        }
+
         if (isBoundary) {
             float targetStress = clamp((maxConv + maxDiv + maxShear * 0.8) * 0.55, 0.0, 1.3);
             stress = clamp(stress + (targetStress - stress) * clamp(dtGeo * 2.5, 0.0, 1.0) + maxShear * dtGeo * 0.25, 0.0, 1.4);
@@ -511,11 +658,11 @@ void main() {
             if (maxDiv > 0.04) {
                 if (crust.x > 4.0) crust.x = max(0.0, crust.x - maxDiv * dtGeo * 1.4);
                 else {
-                    crust.y = clamp(mix(crust.y, 4.5, clamp(dtGeo * 1.2, 0.0, 1.0)), 2.5, 10.0);
+                    crust.y = clamp(mix(crust.y, 4.8, clamp(dtGeo * 1.2, 0.0, 1.0)), 2.5, 10.0);
                     mant.z *= exp(-dtGeo * 2.5);
                 }
-                magma = clamp(magma + maxDiv * dtGeo * 0.75, 0.0, 1.3);
-                mant.x = clamp(mant.x + maxDiv * dtGeo * 0.18, 0.0, 1.3);
+                magma = clamp(magma + maxDiv * dtGeo * 0.65, 0.0, 1.25);
+                mant.x = clamp(mant.x + maxDiv * dtGeo * 0.16, 0.0, 1.25);
                 uplift = mix(uplift, clamp(maxDiv * 0.2, 0.0, 1.0), 0.25);
             }
             uint frameIdx = floatBitsToUint(u.climate1.w);
@@ -533,6 +680,100 @@ void main() {
     imageStore(outCrust, gid, crust);
     imageStore(outTectonic, gid, vec4(newPidF, stress, uplift, magma));
     imageStore(outMantle, gid, vec4(mant.x, mant.y, mant.z, seismic));
+}
+)GLSL";
+
+// ==============================================================================
+// 3B. plate_heal.comp (GLSL 430 core)
+//     Dedicated 3x3 majority-vote plate-ID heal & young basaltic seam smoothing.
+//     Images 0..5: inScratchT, inCrust, inMantle, outTectonic, outCrust, outMantle
+// ==============================================================================
+inline constexpr const char* kPlateHealComp = R"GLSL(#version 430 core
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, rgba32f) uniform readonly image2D inScratchT;
+layout(binding = 1, rgba32f) uniform readonly image2D inCrust;
+layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
+
+layout(binding = 3, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 4, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 5, rgba16f) uniform writeonly image2D outMantle;
+
+layout(std140, binding = 0) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) {
+        y = min(H - 1, -1 - y);
+        x += W / 2;
+    } else if (y >= H) {
+        y = max(0, 2 * H - 1 - y);
+        x += W / 2;
+    }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec4 tc = imageLoad(inScratchT, gid);
+    vec4 cc = imageLoad(inCrust, gid);
+    vec4 mc = imageLoad(inMantle, gid);
+    int maxPid = int(u.gridInfo.z) - 1;
+    int myPid = clamp(int(round(tc.x)), 0, maxPid);
+
+    int ids[8];
+    int sameCount = 0;
+    int k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 nc = wrapSphere(gid + ivec2(dx, dy), W, H);
+            int nb = clamp(int(round(imageLoad(inScratchT, nc).x)), 0, maxPid);
+            ids[k++] = nb;
+            if (nb == myPid) ++sameCount;
+        }
+    }
+
+    if (sameCount <= 2) {
+        int bestId = myPid;
+        int bestCnt = 0;
+        for (int a = 0; a < 8; ++a) {
+            int cnt = 1;
+            for (int b = a + 1; b < 8; ++b) {
+                if (ids[b] == ids[a]) ++cnt;
+            }
+            if (cnt > bestCnt) {
+                bestCnt = cnt;
+                bestId = ids[a];
+            }
+        }
+        if (bestCnt >= 4 && bestId != myPid) {
+            tc.x = float(bestId);
+            cc.x = mix(cc.x, 0.0, 0.25);
+            cc.y = mix(cc.y, 5.0, 0.35);
+            mc.z = mix(mc.z, 0.04, 0.35);
+        }
+    }
+
+    imageStore(outTectonic, gid, tc);
+    imageStore(outCrust, gid, cc);
+    imageStore(outMantle, gid, mc);
 }
 )GLSL";
 
@@ -560,10 +801,14 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
 }
 
 void main() {
@@ -578,10 +823,10 @@ void main() {
     float dtGeo = u.timeInfo.x;
 
     vec4 cAvg = 0.25 * (
-        imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)) +
-        imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)) +
-        imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)) +
-        imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H))
+        imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H))
     );
 
     if (dtGeo > 1e-6) {
@@ -614,9 +859,15 @@ void main() {
 
 // ==============================================================================
 // 5. weather_climate.comp (GLSL 430 core)
+//    Cross-polar wraparound, cos(lat) wind advection, coupled ash cooling & cyclones
+//    Samplers 0..1: inFlora, inHazard (keeps image units strictly 0..7)
+//    Images 0..7:   inCrust, inTectonic, inAtmosphere, inClimate, inCloud, outAtmo, outClimate, outCloud
 // ==============================================================================
 inline constexpr const char* kWeatherComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D texFlora;
+layout(binding = 1) uniform sampler2D texHazard;
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
@@ -641,10 +892,23 @@ layout(std140, binding = 0) uniform SimUniforms {
 
 const float PI = 3.14159265359;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
+}
+
+vec2 wrapSphereUV(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+    if (v < 0.0) { v = min(0.9999, -v); u += 0.5; }
+    else if (v > 1.0) { v = max(0.0001, 2.0 - v); u += 0.5; }
+    u = fract(u + 10.0);
+    return vec2(u, v);
 }
 
 vec4 sampleAtmo(vec2 uv, int W, int H) {
@@ -652,8 +916,8 @@ vec4 sampleAtmo(vec2 uv, int W, int H) {
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
     return mix(
-        mix(imageLoad(inAtmosphere, wrapCoord(i0, W, H)), imageLoad(inAtmosphere, wrapCoord(i0 + ivec2(1, 0), W, H)), f.x),
-        mix(imageLoad(inAtmosphere, wrapCoord(i0 + ivec2(0, 1), W, H)), imageLoad(inAtmosphere, wrapCoord(i0 + ivec2(1, 1), W, H)), f.x),
+        mix(imageLoad(inAtmosphere, wrapSphere(i0, W, H)), imageLoad(inAtmosphere, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inAtmosphere, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inAtmosphere, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
         f.y
     );
 }
@@ -663,8 +927,8 @@ vec2 sampleCloud(vec2 uv, int W, int H) {
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
     return mix(
-        mix(imageLoad(inCloud, wrapCoord(i0, W, H)).xy, imageLoad(inCloud, wrapCoord(i0 + ivec2(1, 0), W, H)).xy, f.x),
-        mix(imageLoad(inCloud, wrapCoord(i0 + ivec2(0, 1), W, H)).xy, imageLoad(inCloud, wrapCoord(i0 + ivec2(1, 1), W, H)).xy, f.x),
+        mix(imageLoad(inCloud, wrapSphere(i0, W, H)).xy, imageLoad(inCloud, wrapSphere(i0 + ivec2(1, 0), W, H)).xy, f.x),
+        mix(imageLoad(inCloud, wrapSphere(i0 + ivec2(0, 1), W, H)).xy, imageLoad(inCloud, wrapSphere(i0 + ivec2(1, 1), W, H)).xy, f.x),
         f.y
     );
 }
@@ -705,51 +969,67 @@ void main() {
     vec4 tect  = imageLoad(inTectonic, gid);
     vec4 atmoC = imageLoad(inAtmosphere, gid);
     vec4 climC = imageLoad(inClimate, gid);
+    vec4 flora = texelFetch(texFlora, gid, 0);
+    vec4 haz   = texelFetch(texHazard, gid, 0);
 
     float elev = crust.w - seaLevel;
     bool isOcean = (elev < 0.0);
 
-    vec2 wind = atmoC.xy;
-    float advScale = dtW * 0.014;
-    vec2 srcUV = vec2(fract(uv.x - wind.x * advScale + 1.0), clamp(uv.y - wind.y * advScale, 0.001, 0.999));
-    vec4 atmoAdv = sampleAtmo(srcUV, W, H);
-    vec2 cloudAdv = sampleCloud(vec2(fract(uv.x - wind.x * advScale * 1.15 + 1.0), clamp(uv.y - wind.y * advScale * 1.15, 0.001, 0.999)), W, H);
-
     float signedLat = (uv.y - 0.5) * PI;
+    float cosLat = max(0.22, cos(signedLat));
+    float invCosLat = 1.0 / cosLat;
     float subsolarLat = sin(season) * tilt;
     float effLat = clamp(signedLat - subsolarLat, -PI * 0.5, PI * 0.5);
     float absLat = abs(signedLat);
+    float coriolisSign = (signedLat >= 0.0) ? -1.0 : 1.0;
+
+    vec2 wind = atmoC.xy;
+    float advScale = dtW * 0.014;
+    vec2 srcUV = wrapSphereUV(vec2(uv.x - wind.x * advScale * invCosLat, uv.y - wind.y * advScale));
+    vec4 atmoAdv = sampleAtmo(srcUV, W, H);
+    vec2 cloudUV = wrapSphereUV(vec2(uv.x - wind.x * advScale * 1.15 * invCosLat, uv.y - wind.y * advScale * 1.15));
+    vec2 cloudAdv = sampleCloud(cloudUV, W, H);
 
     float insolation = solar * max(0.05, cos(effLat));
     float co2Boost = 9.5 * log(max(0.15, co2));
     float iceAlbedo = climC.z * (isOcean ? 7.5 : 10.5);
+    float ashCool = flora.z * 4.5;
     float thermalInertia = isOcean ? 0.55 : 1.0;
-    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2, -65.0, 58.0);
+    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 - ashCool, -65.0, 58.0);
     float surfTemp = mix(climC.x, targetTemp, clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6));
 
-    float pL = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(-2, 0), W, H)).z;
-    float pR = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(2, 0), W, H)).z;
-    float pD = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(0, -2), W, H)).z;
-    float pU = imageLoad(inAtmosphere, wrapCoord(gid + ivec2(0, 2), W, H)).z;
+    float pL = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(-2, 0), W, H)).z;
+    float pR = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(2, 0), W, H)).z;
+    float pD = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(0, -2), W, H)).z;
+    float pU = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(0, 2), W, H)).z;
     vec2 gradP = vec2(pR - pL, pU - pD);
 
     float shiftedAbsLat = abs(signedLat - subsolarLat * 0.6);
     float beltPressure = 0.5 - 0.17 * cos(shiftedAbsLat * 6.0);
     float thermalP = -(surfTemp - 10.0) * 0.0028 * (isOcean ? 0.45 : 1.0);
     float waveP = (stormNoise(uv, u.climate1.z) - 0.5) * 0.14;
-    float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP + waveP, 0.1, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
+    float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP + waveP - haz.z * 0.28, 0.06, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
 
     float targetWindU = -cos(shiftedAbsLat * 3.0) * 0.58;
     float targetWindV = -sin((signedLat - subsolarLat * 0.5) * 6.0) * 0.22;
-    float coriolisSign = (signedLat >= 0.0) ? -1.0 : 1.0;
     vec2 geostrophic = vec2(-gradP.y, gradP.x) * coriolisSign * 2.2 - gradP * 0.9;
     vec2 newWind = mix(atmoAdv.xy, vec2(targetWindU, targetWindV) + geostrophic, clamp(dtW * 0.42, 0.0, 0.6));
-    newWind = clamp(newWind * (1.0 - smoothstep(0.5, 6.0, elev) * 0.32), vec2(-1.2), vec2(1.2));
+    newWind = clamp(newWind * (1.0 - smoothstep(0.5, 6.0, elev) * 0.32), vec2(-1.35), vec2(1.35));
 
-    float eL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)).w;
-    float eR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)).w;
-    float eD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)).w;
-    float eU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H)).w;
+    // Cyclone curl coupling
+    if (haz.z > 0.15) {
+        float hL = texelFetch(texHazard, wrapSphere(gid + ivec2(-1, 0), W, H), 0).z;
+        float hR = texelFetch(texHazard, wrapSphere(gid + ivec2(1, 0), W, H), 0).z;
+        float hD = texelFetch(texHazard, wrapSphere(gid + ivec2(0, -1), W, H), 0).z;
+        float hU = texelFetch(texHazard, wrapSphere(gid + ivec2(0, 1), W, H), 0).z;
+        vec2 curl = vec2((hU - hD), -(hR - hL)) * coriolisSign * 3.2;
+        newWind = clamp(newWind + curl * haz.z, vec2(-1.45), vec2(1.45));
+    }
+
+    float eL = imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)).w;
+    float eR = imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)).w;
+    float eD = imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)).w;
+    float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w;
     vec2 gradElev = vec2((eR - eL) * 0.5, (eU - eD) * 0.5);
     float orographicLift = max(0.0, dot(newWind, gradElev)) * 2.2;
     float rainShadow = max(0.0, -dot(newWind, gradElev)) * 1.1;
@@ -758,14 +1038,14 @@ void main() {
     if (isOcean && climC.z < 0.7) evap = (0.14 + 0.55 * smoothstep(-5.0, 32.0, surfTemp)) * dtW * 0.35;
     else if (!isOcean && climC.w > 0.05) evap = min(0.15, climC.w * 0.12) * dtW * 0.25;
 
-    float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22;
-    float moisture = atmoAdv.w + evap;
+    float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22 + haz.z * 0.85;
+    float moisture = atmoAdv.w + evap + haz.z * dtW * 0.18;
     float precipRate = clamp(moisture * (0.28 + convLift + orographicLift - rainShadow * 0.55), 0.0, 1.0);
     moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 
-    float targetLow = clamp(precip * 0.95 + max(0.0, moisture - 0.35) * 0.65 - rainShadow * 0.3, 0.0, 1.0);
-    float targetHigh = clamp(smoothstep(0.42, 0.78, stormNoise(uv + vec2(0.19, 0.43), u.climate1.z * 0.7)) * (0.25 + 0.75 * clamp(moisture, 0.0, 1.0)) + convLift * 0.35, 0.0, 1.0);
+    float targetLow = clamp(precip * 0.95 + max(0.0, moisture - 0.35) * 0.65 - rainShadow * 0.3 + haz.z * 0.85, 0.0, 1.0);
+    float targetHigh = clamp(smoothstep(0.42, 0.78, stormNoise(uv + vec2(0.19, 0.43), u.climate1.z * 0.7)) * (0.25 + 0.75 * clamp(moisture, 0.0, 1.0)) + convLift * 0.35 + haz.z * 0.65, 0.0, 1.0);
     vec2 newCloud = mix(cloudAdv, vec2(targetLow, targetHigh), clamp(dtW * 0.38, 0.0, 0.5));
     newCloud *= mix(1.0, 0.72, smoothstep(1.1, 1.5, absLat));
 
@@ -798,10 +1078,14 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
 }
 
 void main() {
@@ -818,20 +1102,20 @@ void main() {
     float erosionRate = u.climate1.x;
 
     float elev = crust.w - seaLevel;
-    float eL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)).w;
-    float eR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)).w;
-    float eD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)).w;
-    float eU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H)).w;
+    float eL = imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)).w;
+    float eR = imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)).w;
+    float eD = imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)).w;
+    float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w;
     float avgN = 0.25 * (eL + eR + eD + eU);
     float maxHigher = max(max(eL, eR), max(eD, eU)) - crust.w;
     float slope = max(0.0, length(vec2(eR - eL, eU - eD)) * 0.5);
 
     float inflow = 0.0;
     if (elev > 0.0) {
-        if (eL > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(-1, 0), W, H)).w * 0.35;
-        if (eR > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(1, 0), W, H)).w * 0.35;
-        if (eD > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(0, -1), W, H)).w * 0.35;
-        if (eU > crust.w + 0.005) inflow += imageLoad(inClimate, wrapCoord(gid + ivec2(0, 1), W, H)).w * 0.35;
+        if (eL > crust.w + 0.005) inflow += imageLoad(inClimate, wrapSphere(gid + ivec2(-1, 0), W, H)).w * 0.35;
+        if (eR > crust.w + 0.005) inflow += imageLoad(inClimate, wrapSphere(gid + ivec2(1, 0), W, H)).w * 0.35;
+        if (eD > crust.w + 0.005) inflow += imageLoad(inClimate, wrapSphere(gid + ivec2(0, -1), W, H)).w * 0.35;
+        if (eU > crust.w + 0.005) inflow += imageLoad(inClimate, wrapSphere(gid + ivec2(0, 1), W, H)).w * 0.35;
     }
 
     float targetRiver = (elev > 0.0) ? clamp(clim.y * 0.28 + inflow * 0.88, 0.0, 1.5) : 0.0;
@@ -868,6 +1152,192 @@ void main() {
 )GLSL";
 
 // ==============================================================================
+// 6B. bio_hazard.comp (GLSL 430 core)
+//     Dynamic greenery (R=biomass, G=health, B=ash, A=scar) &
+//     disaster propagation (R=seismic, G=tsunami, B=cyclone, A=eruption).
+//     Samplers 0..3: texCrust, texTectonic, texAtmo, texClimate
+//     Images 0..3:   inFlora, inHazard, outFlora, outHazard (only 4 image units!)
+// ==============================================================================
+inline constexpr const char* kBioHazardComp = R"GLSL(#version 430 core
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D texCrust;
+layout(binding = 1) uniform sampler2D texTectonic;
+layout(binding = 2) uniform sampler2D texAtmo;
+layout(binding = 3) uniform sampler2D texClimate;
+
+layout(binding = 0, rgba16f) uniform readonly image2D inFlora;
+layout(binding = 1, rgba16f) uniform readonly image2D inHazard;
+layout(binding = 2, rgba16f) uniform writeonly image2D outFlora;
+layout(binding = 3, rgba16f) uniform writeonly image2D outHazard;
+
+layout(std140, binding = 0) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra; // y = autoDisasters, z = disasterSeed
+} u;
+
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+vec2 wrapSphereUV(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+    if (v < 0.0) { v = min(0.9999, -v); u += 0.5; }
+    else if (v > 1.0) { v = max(0.0001, 2.0 - v); u += 0.5; }
+    u = fract(u + 10.0);
+    return vec2(u, v);
+}
+
+vec4 sampleFlora(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inFlora, wrapSphere(i0, W, H)), imageLoad(inFlora, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inFlora, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inFlora, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
+        f.y
+    );
+}
+
+vec4 sampleHazard(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inHazard, wrapSphere(i0, W, H)), imageLoad(inHazard, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inHazard, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inHazard, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
+        f.y
+    );
+}
+
+float hashU(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return float(x & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float dtW = u.timeInfo.y;
+    float seaLevel = u.climate0.w;
+    float co2 = u.climate0.z;
+    float sLat = (uv.y - 0.5) * PI;
+    float absLat = abs(sLat);
+    float invCosLat = 1.0 / max(0.22, cos(sLat));
+
+    vec4 crust = texelFetch(texCrust, gid, 0);
+    vec4 tect  = texelFetch(texTectonic, gid, 0);
+    vec4 atmo  = texelFetch(texAtmo, gid, 0);
+    vec4 clim  = texelFetch(texClimate, gid, 0);
+    vec4 fC = imageLoad(inFlora, gid);
+    vec4 hC = imageLoad(inHazard, gid);
+
+    float elev = crust.w - seaLevel;
+    bool isOcean = (elev < 0.0);
+
+    float adv = dtW * 0.014;
+    vec2 srcUV = wrapSphereUV(vec2(uv.x - atmo.x * adv * invCosLat, uv.y - atmo.y * adv));
+    vec4 fAdv = sampleFlora(srcUV, W, H);
+    vec4 hAdv = sampleHazard(srcUV, W, H);
+
+    vec4 hL = imageLoad(inHazard, wrapSphere(gid + ivec2(-1, 0), W, H));
+    vec4 hR = imageLoad(inHazard, wrapSphere(gid + ivec2(1, 0), W, H));
+    vec4 hD = imageLoad(inHazard, wrapSphere(gid + ivec2(0, -1), W, H));
+    vec4 hU = imageLoad(inHazard, wrapSphere(gid + ivec2(0, 1), W, H));
+
+    // Seismic wave ring propagation & decay
+    float seisAvg = 0.25 * (hL.x + hR.x + hD.x + hU.x);
+    float nextSeis = max(hC.x * exp(-dtW * 1.15), seisAvg * exp(-dtW * 0.55));
+
+    // Shallow-water tsunami & storm surge
+    float nextWave = 0.0;
+    if (elev < 0.35) {
+        float depth = clamp(-elev / 6.0, 0.08, 1.0);
+        float waveAvg = 0.25 * (hL.y + hR.y + hD.y + hU.y);
+        float shoal = (elev > -1.2 && elev < 0.25) ? 1.18 : 1.0;
+        nextWave = mix(hC.y, waveAvg * shoal, clamp(0.32 + depth * 0.38, 0.2, 0.72));
+        nextWave *= exp(-dtW * (elev < 0.0 ? 0.22 : 1.10));
+        if (hC.z > 0.25 && elev > -1.6 && elev < 0.25) {
+            nextWave += hC.z * dtW * 0.45;
+        }
+        nextWave = clamp(nextWave, -1.0, 1.5);
+    }
+
+    // Cyclone vortex advection, warm-ocean fueling, land/cold decay
+    float cycDiff = 0.25 * (hL.z + hR.z + hD.z + hU.z);
+    float nextCyc = mix(hAdv.z, cycDiff, 0.14);
+    if (isOcean && clim.x > 22.0 && absLat > 0.09 && absLat < 0.62) {
+        nextCyc *= (1.0 + dtW * 0.08 * smoothstep(22.0, 30.0, clim.x));
+    } else {
+        nextCyc *= exp(-dtW * (isOcean ? 0.25 : 0.72));
+    }
+    nextCyc = clamp(nextCyc, 0.0, 1.25);
+
+    // Volcanic eruption column decay
+    float nextErupt = hC.w * exp(-dtW * 0.45);
+
+    // Autonomous natural disasters gated by physical state
+    if (u.extra.y > 0.5 && dtW > 1e-4) {
+        uint frameIdx = floatBitsToUint(u.climate1.w);
+        uint cellHash = uint(gid.x) * 747796405u + uint(gid.y) * 2891336453u + frameIdx * 1013904223u + u.gridInfo.w;
+        float r = hashU(cellHash);
+        if (tect.w > 0.65 && r > 0.99992) {
+            nextErupt = max(nextErupt, 0.92);
+            nextSeis = max(nextSeis, 0.48);
+        } else if (tect.y > 0.85 && r > 0.99990) {
+            nextSeis = max(nextSeis, 1.05);
+            if (elev < -0.15) nextWave = max(nextWave, 0.88);
+        } else if (isOcean && clim.x > 26.5 && absLat > 0.12 && absLat < 0.52 && atmo.z < 0.42 && r > 0.99996) {
+            nextCyc = max(nextCyc, 0.86);
+        }
+    }
+
+    // Dynamic greenery, ash fallout & burn scar
+    float co2Fert = clamp(0.85 + 0.22 * log(max(0.25, co2)), 0.55, 1.35);
+    float nextAsh = clamp(fAdv.z * exp(-dtW * (0.14 + clim.y * 0.55)) + nextErupt * dtW * 0.85, 0.0, 1.0);
+    float nextScar = clamp(fC.w * exp(-dtW * 0.10) + ((nextErupt > 0.25) ? dtW * 0.35 : 0.0) + ((nextSeis > 0.55) ? dtW * 0.08 : 0.0), 0.0, 1.0);
+    float nextBio = 0.0;
+    float nextHealth = 0.0;
+    if (!isOcean) {
+        float tempFit = smoothstep(-4.0, 10.0, clim.x) * (1.0 - smoothstep(38.0, 52.0, clim.x));
+        float moistFit = smoothstep(0.08, 0.65, clim.y + clim.w * 0.25);
+        float elevFit = 1.0 - smoothstep(2.2, 4.2, elev);
+        float targetBio = clamp(tempFit * moistFit * elevFit * co2Fert * (1.0 - clim.z) * (1.0 - clamp(tect.w, 0.0, 0.9)), 0.0, 1.0);
+        targetBio *= (1.0 - nextAsh * 0.68) * (1.0 - nextScar * 0.55);
+        float gRate = clamp(dtW * 0.24, 0.0, 0.35);
+        nextBio = mix(fC.x, targetBio, gRate);
+        nextHealth = mix(fC.y, clamp(moistFit * 0.82 + tempFit * 0.18 - nextAsh * 0.4, 0.0, 1.0), gRate * 1.4);
+    }
+
+    imageStore(outFlora, gid, vec4(nextBio, nextHealth, nextAsh, nextScar));
+    imageStore(outHazard, gid, vec4(nextSeis, nextWave, nextCyc, nextErupt));
+}
+)GLSL";
+
+// ==============================================================================
 // 7. biome_relief.comp (GLSL 430 core)
 // ==============================================================================
 inline constexpr const char* kBiomeComp = R"GLSL(#version 430 core
@@ -888,10 +1358,14 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
 }
 
 float classifyBiome(float elev, float temp, float precip, float ice) {
@@ -919,10 +1393,10 @@ void main() {
     if (gid.x >= W || gid.y >= H) return;
 
     float seaLevel = u.climate0.w;
-    float eL = imageLoad(inCrust, wrapCoord(gid + ivec2(-1, 0), W, H)).w - seaLevel;
-    float eR = imageLoad(inCrust, wrapCoord(gid + ivec2(1, 0), W, H)).w - seaLevel;
-    float eD = imageLoad(inCrust, wrapCoord(gid + ivec2(0, -1), W, H)).w - seaLevel;
-    float eU = imageLoad(inCrust, wrapCoord(gid + ivec2(0, 1), W, H)).w - seaLevel;
+    float eL = imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)).w - seaLevel;
+    float eR = imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)).w - seaLevel;
+    float eD = imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)).w - seaLevel;
+    float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w - seaLevel;
 
     vec3 n = normalize(vec3(-(eR - eL) * 1.15, -(eU - eD) * 1.15, 1.0));
     float elev = imageLoad(inCrust, gid).w - seaLevel;
@@ -965,10 +1439,14 @@ layout(std140, binding = 0) uniform SimUniforms {
     vec4 extra;
 } u;
 
-ivec2 wrapCoord(ivec2 p, int W, int H) {
-    int x = p.x % W;
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
 }
 
 void main() {
@@ -983,7 +1461,7 @@ void main() {
     float su = fract(u.sliceInfo.x + du * t + 1.0);
     float sv = clamp(mix(u.sliceInfo.y, u.sliceInfo.w, t), 0.001, 0.999);
 
-    ivec2 coord = wrapCoord(ivec2(floor(vec2(su * float(W), sv * float(H)))), W, H);
+    ivec2 coord = wrapSphere(ivec2(floor(vec2(su * float(W), sv * float(H)))), W, H);
     vec4 crust = imageLoad(inCrust, coord);
     vec4 tect  = imageLoad(inTectonic, coord);
     vec4 mant  = imageLoad(inMantle, coord);
@@ -1001,6 +1479,8 @@ void main() {
 
 // ==============================================================================
 // 9. World vertex + fragment (GLSL 430 core)
+//    Supports Flat2D & analytic raycasted Globe3D, 9 lenses incl. FLORA,
+//    canopy/ash/scar shading, live disaster overlays, and coherent fault guard.
 // ==============================================================================
 inline constexpr const char* kWorldVert = R"GLSL(#version 430 core
 layout(location = 0) out vec2 vScreenUV;
@@ -1035,6 +1515,8 @@ layout(binding = 8)  uniform sampler2D texClimateCurr;
 layout(binding = 9)  uniform sampler2D texCloudPrev;
 layout(binding = 10) uniform sampler2D texCloudCurr;
 layout(binding = 11) uniform sampler2D texNormalBiome;
+layout(binding = 12) uniform sampler2D texFlora;
+layout(binding = 13) uniform sampler2D texHazard;
 
 layout(std430, binding = 0) readonly buffer PlateBuffer {
     Plate plates[];
@@ -1047,15 +1529,25 @@ layout(std140, binding = 0) uniform WorldUniforms {
     vec4 toggles0;
     vec4 toggles1;
     vec4 sliceBrush;
-    vec4 brushMeta;
-    vec4 lensW0;
-    vec4 lensW1;
+    vec4 brushMeta;  // x=radius, y=visible, z=active, w=isGlobe
+    vec4 lensW0;     // Relief, Tectonics, Elevation, Temp
+    vec4 lensW1;     // Moisture, Wind, Crust, Volcanism
+    vec4 lensW2;     // x=Flora, y=globeDist, z=pad, w=pad
+    vec4 globeRight;
+    vec4 globeUp;
+    vec4 globeFwd;
 } u;
 
-ivec2 wrapTex(ivec2 p, int W, int H) {
-    int x = p.x % W;
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
     if (x < 0) x += W;
-    return ivec2(x, clamp(p.y, 0, H - 1));
+    return ivec2(x, y);
 }
 
 vec4 sampleWrapBilinear(sampler2D tex, vec2 uv, int W, int H) {
@@ -1063,17 +1555,34 @@ vec4 sampleWrapBilinear(sampler2D tex, vec2 uv, int W, int H) {
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
     return mix(
-        mix(texelFetch(tex, wrapTex(i0, W, H), 0), texelFetch(tex, wrapTex(i0 + ivec2(1, 0), W, H), 0), f.x),
-        mix(texelFetch(tex, wrapTex(i0 + ivec2(0, 1), W, H), 0), texelFetch(tex, wrapTex(i0 + ivec2(1, 1), W, H), 0), f.x),
+        mix(texelFetch(tex, wrapSphere(i0, W, H), 0), texelFetch(tex, wrapSphere(i0 + ivec2(1, 0), W, H), 0), f.x),
+        mix(texelFetch(tex, wrapSphere(i0 + ivec2(0, 1), W, H), 0), texelFetch(tex, wrapSphere(i0 + ivec2(1, 1), W, H), 0), f.x),
         f.y
     );
 }
 
 vec4 sampleWrapNearest(sampler2D tex, vec2 uv, int W, int H) {
-    return texelFetch(tex, wrapTex(ivec2(floor(vec2(uv.x * float(W), uv.y * float(H)))), W, H), 0);
+    return texelFetch(tex, wrapSphere(ivec2(floor(vec2(uv.x * float(W), uv.y * float(H)))), W, H), 0);
 }
 
-vec3 biomeColor(float elev, float temp, float precip, float ice, float river, float seedVar) {
+float signedDeltaU(float a, float b) {
+    float d = a - b;
+    d -= floor(d + 0.5);
+    return d;
+}
+
+float sphereWrapDist(vec2 a, vec2 b) {
+    float du = abs(a.x - b.x);
+    du = min(du, 1.0 - du);
+    float midLat = (0.5 * (a.y + b.y) - 0.5) * PI;
+    float latScale = max(0.28, cos(midLat));
+    float dx = du * 2.0 * latScale;
+    float dy = (a.y - b.y);
+    return sqrt(dx * dx + dy * dy);
+}
+
+vec3 biomeColor(float elev, float temp, float precip, float ice, float river, float seedVar,
+                float floraBio, float floraHealth, float ash, float scar) {
     if (elev < 0.0) {
         float depth = clamp(-elev / 8.0, 0.0, 1.0);
         vec3 shallow = vec3(0.235, 0.561, 0.639);
@@ -1082,6 +1591,7 @@ vec3 biomeColor(float elev, float temp, float precip, float ice, float river, fl
         vec3 c = (depth < 0.22) ? mix(shallow, shelf, depth / 0.22) : mix(shelf, abyss, pow((depth - 0.22) / 0.78, 0.72));
         c = mix(vec3(0.42, 0.74, 0.79), c, smoothstep(0.0, 0.14, -elev));
         if (ice > 0.35) c = mix(c, vec3(0.84, 0.91, 0.95), smoothstep(0.35, 0.78, ice));
+        if (ash > 0.08) c = mix(c, vec3(0.26, 0.25, 0.26), clamp(ash * 0.48, 0.0, 0.55));
         return c;
     }
     vec3 coastalOlive = vec3(0.365, 0.478, 0.278);
@@ -1102,10 +1612,18 @@ vec3 biomeColor(float elev, float temp, float precip, float ice, float river, fl
     vec3 col = mix(cold, mid, smoothstep(3.0, 12.0, temp));
     col = mix(col, warm, smoothstep(16.0, 26.0, temp));
     col = mix(coastalOlive * 0.9 + col * 0.1, col, smoothstep(0.0, 0.35, elev));
+
+    // Blend dynamic living canopy tint driven by flora field
+    if (floraBio > 0.04) {
+        vec3 lush = mix(vec3(0.32, 0.48, 0.20), vec3(0.09, 0.32, 0.14), clamp(floraHealth, 0.0, 1.0));
+        col = mix(col, lush, clamp(floraBio * 0.62, 0.0, 0.62));
+    }
     col *= (0.94 + 0.12 * seedVar);
     col = mix(col, alpine, smoothstep(2.4, 4.1, elev));
     float snowMask = max(smoothstep(0.25, 0.75, ice), smoothstep(3.6, 5.4, elev) * smoothstep(6.0, -4.0, temp));
     col = mix(col, snow, snowMask);
+    if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
+    if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
     if (river > 0.22) col = mix(col, vec3(0.18, 0.47, 0.64), smoothstep(0.22, 0.65, river) * (1.0 - snowMask * 0.75));
     return col;
 }
@@ -1133,10 +1651,14 @@ vec3 heatmapElev(float elev) {
     return mix(vec3(0.55, 0.34, 0.22), vec3(0.95, 0.96, 0.98), (h - 0.60) / 0.40);
 }
 
-float signedDeltaU(float a, float b) {
-    float d = a - b;
-    d -= floor(d + 0.5);
-    return d;
+vec3 heatmapFlora(float bio, float health, float ash, float scar) {
+    vec3 bare = vec3(0.42, 0.35, 0.25);
+    vec3 grass = vec3(0.54, 0.66, 0.22);
+    vec3 canopy = mix(vec3(0.16, 0.48, 0.22), vec3(0.06, 0.34, 0.16), clamp(health, 0.0, 1.0));
+    vec3 col = (bio < 0.42) ? mix(bare, grass, bio / 0.42) : mix(grass, canopy, (bio - 0.42) / 0.58);
+    if (scar > 0.06) col = mix(col, vec3(0.28, 0.14, 0.10), clamp(scar * 0.75, 0.0, 0.75));
+    if (ash > 0.06)  col = mix(col, vec3(0.52, 0.50, 0.52), clamp(ash * 0.72, 0.0, 0.75));
+    return col;
 }
 
 float distToSegmentWrap(vec2 p, vec2 a, vec2 b) {
@@ -1150,16 +1672,54 @@ void main() {
     int W = int(u.sunGrid.w);
     int H = int(u.toggles0.x);
     float aspect = max(0.1, u.cam.w);
-    float spanU = 1.0 / u.cam.z;
-    float spanV = spanU * (2.0 / aspect);
+    bool isGlobe = (u.brushMeta.w > 0.5);
     vec2 ndc = vScreenUV * 2.0 - 1.0;
-    float mapU = fract(u.cam.x + ndc.x * 0.5 * spanU + 1.0);
-    float mapV = u.cam.y + ndc.y * 0.5 * spanV;
 
-    if (mapV < 0.0 || mapV > 1.0) {
-        float poleEdge = min(abs(mapV), abs(mapV - 1.0));
-        fragColor = vec4(mix(vec3(0.055, 0.095, 0.145), vec3(0.015, 0.025, 0.042), smoothstep(0.0, 0.18, poleEdge)), 1.0);
-        return;
+    float mapU = 0.5;
+    float mapV = 0.5;
+    float globeLimb = 0.0;
+    float globeSunShade = 1.0;
+    vec3 sunDir = normalize(u.sunGrid.xyz);
+
+    if (isGlobe) {
+        float dist = max(1.08, u.lensW2.y);
+        vec3 gRight = u.globeRight.xyz;
+        vec3 gUp    = u.globeUp.xyz;
+        vec3 gFwd   = u.globeFwd.xyz;
+        vec3 ro = gFwd * dist;
+        float fovTan = 0.44;
+        float rpx = ndc.x * aspect * fovTan;
+        float rpy = -ndc.y * fovTan;
+        vec3 rd = normalize(gRight * rpx + gUp * rpy - gFwd);
+        float b = dot(ro, rd);
+        float c = dot(ro, ro) - 1.0;
+        float disc = b * b - c;
+        if (disc < 0.0) {
+            float minDist = sqrt(max(0.0, c - b * b));
+            float halo = exp(-max(0.0, minDist - 1.0) * 14.0);
+            vec3 space = vec3(0.012, 0.020, 0.036) + vec3(0.18, 0.52, 0.85) * halo * 0.55;
+            fragColor = vec4(clamp(space, 0.0, 1.0), 1.0);
+            return;
+        }
+        float tHit = -b - sqrt(disc);
+        vec3 hit = ro + rd * tHit;
+        float lon = atan(hit.x, hit.z);
+        float lat = asin(clamp(hit.y, -1.0, 1.0));
+        mapU = fract(lon / (2.0 * PI) + 0.5);
+        mapV = clamp(0.5 - lat / PI, 0.0005, 0.9995);
+        float ndv = clamp(-dot(hit, rd), 0.0, 1.0);
+        globeLimb = pow(1.0 - ndv, 3.0);
+        globeSunShade = 0.72 + 0.36 * clamp(dot(hit, normalize(gFwd * 0.65 + sunDir * 0.55)), 0.0, 1.0);
+    } else {
+        float spanU = 1.0 / u.cam.z;
+        float spanV = spanU * (2.0 / aspect);
+        mapU = fract(u.cam.x + ndc.x * 0.5 * spanU + 1.0);
+        mapV = u.cam.y + ndc.y * 0.5 * spanV;
+        if (mapV < 0.0 || mapV > 1.0) {
+            float poleEdge = min(abs(mapV), abs(mapV - 1.0));
+            fragColor = vec4(mix(vec3(0.055, 0.095, 0.145), vec3(0.015, 0.025, 0.042), smoothstep(0.0, 0.18, poleEdge)), 1.0);
+            return;
+        }
     }
 
     vec2 uv = vec2(mapU, mapV);
@@ -1178,13 +1738,15 @@ void main() {
     bool needWind   = (u.lensW1.y > 0.005);
     bool needCrust  = (u.lensW1.z > 0.005);
     bool needMagma  = (u.lensW1.w > 0.005);
+    bool needFlora  = (u.lensW2.x > 0.005);
 
-    // Hardware 1-tap bilinear filtering on continuous textures (~4x less bandwidth)
     vec4 crust   = blendGeo ? mix(texture(texCrustPrev, uv), texture(texCrustCurr, uv), aGeo) : texture(texCrustCurr, uv);
     vec4 tectN   = sampleWrapNearest(texTectCurr, uv, W, H);
     vec4 tectS   = blendGeo ? mix(sampleWrapBilinear(texTectPrev, uv, W, H), sampleWrapBilinear(texTectCurr, uv, W, H), aGeo)
                             : sampleWrapBilinear(texTectCurr, uv, W, H);
     vec4 mantle  = texture(texMantle, uv);
+    vec4 flora   = texture(texFlora, uv);
+    vec4 haz     = texture(texHazard, uv);
     vec4 atmo    = needWind ? (blendWth ? mix(texture(texAtmoPrev, uv), texture(texAtmoCurr, uv), aWth) : texture(texAtmoCurr, uv)) : vec4(0.0);
     vec4 clim    = (needRelief || needTemp || needRain)
                  ? (blendWth ? mix(texture(texClimatePrev, uv), texture(texClimateCurr, uv), aWth) : texture(texClimateCurr, uv))
@@ -1196,43 +1758,49 @@ void main() {
 
     float elev = crust.w - seaLevel;
     vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
-    vec3 sunDir = normalize(u.sunGrid.xyz);
     float ndl = clamp(dot(normal, sunDir), 0.0, 1.0);
     float shade = (elev < 0.0) ? (0.80 + 0.28 * ndl) : (0.42 + 0.72 * ndl);
 
     int pid = int(clamp(round(tectN.x), 0.0, 31.0));
+    ivec2 nc = wrapSphere(ivec2(floor(vec2(uv.x * float(W), uv.y * float(H)))), W, H);
     float bEdge = 0.0;
     if (u.toggles0.w > 0.5 || needTect) {
-        float pxU = 1.5 / float(W);
-        float pxV = 1.5 / float(H);
-        if (int(round(sampleWrapNearest(texTectCurr, vec2(fract(uv.x + pxU), uv.y), W, H).x)) != pid ||
-            int(round(sampleWrapNearest(texTectCurr, vec2(uv.x, min(0.999, uv.y + pxV)), W, H).x)) != pid) {
+        // Coherent-edge guard suppresses isolated 1-px noise from drawing amber stripes
+        int pidL = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(-1, 0), W, H), 0).x));
+        int pidR = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(1, 0), W, H), 0).x));
+        int pidU = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(0, -1), W, H), 0).x));
+        int pidD = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(0, 1), W, H), 0).x));
+        int diffCnt = int(pidL != pid) + int(pidR != pid) + int(pidU != pid) + int(pidD != pid);
+        if (diffCnt >= 1 && diffCnt <= 2 && (pidR != pid || pidD != pid)) {
             bEdge = 1.0;
         }
     }
 
-    float magmaGlow = smoothstep(0.32, 1.0, tectS.w);
+    float magmaGlow = smoothstep(0.32, 1.0, max(tectS.w, haz.w));
     vec3 lavaCol = mix(vec3(0.910, 0.365, 0.165), vec3(1.0, 0.682, 0.259), clamp(magmaGlow, 0.0, 1.0));
     float flicker = (magmaGlow > 0.01 || needMagma) ? (0.85 + 0.15 * sin(tSec * 7.0 + uv.x * 120.0 + uv.y * 80.0)) : 1.0;
 
     vec3 color = vec3(0.0);
     if (needRelief) {
         float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-        vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar) * shade;
+        vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar, flora.x, flora.y, flora.z, flora.w) * shade;
         if (elev < 0.0 && clim.z < 0.4) {
             vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
             lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
         }
-        lRelief += lavaCol * magmaGlow * 0.42 * flicker;
+        lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.42 * flicker;
 
         if (u.toggles0.y > 0.5) {
             vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
             vec2 shCld = blendWth ? mix(texture(texCloudPrev, shadowUV).xy, texture(texCloudCurr, shadowUV).xy, aWth)
                                   : texture(texCloudCurr, shadowUV).xy;
             lRelief *= (1.0 - clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0) * 0.30);
-            float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55, 0.0, 0.94);
-            vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
-            lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+            float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55 + haz.z * 0.35, 0.0, 0.94);
+            if (cDensity > 0.18) {
+                vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
+                if (flora.z > 0.15) cloudWhite = mix(cloudWhite, vec3(0.38, 0.35, 0.33), clamp(flora.z * 0.65, 0.0, 0.7));
+                lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+            }
         }
         color += lRelief * u.lensW0.x;
     }
@@ -1276,20 +1844,43 @@ void main() {
     }
     if (needMagma) {
         vec3 lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));
-        lMagma += lavaCol * clamp(tectS.w * 1.15, 0.0, 1.3) * flicker;
-        lMagma += vec3(0.95, 0.95, 1.0) * clamp(mantle.w, 0.0, 1.0) * 0.75;
+        lMagma += lavaCol * clamp(max(tectS.w, haz.w) * 1.15, 0.0, 1.3) * flicker;
+        lMagma += vec3(0.95, 0.95, 1.0) * clamp(max(mantle.w, haz.x), 0.0, 1.0) * 0.75;
         color += lMagma * u.lensW1.w;
     }
+    if (needFlora) {
+        vec3 lFlora = (elev < 0.0)
+            ? mix(vec3(0.06, 0.14, 0.22), vec3(0.24, 0.25, 0.27), clamp(flora.z * 0.5, 0.0, 0.5))
+            : heatmapFlora(flora.x, flora.y, flora.z, flora.w) * (0.76 + 0.32 * ndl);
+        color += lFlora * u.lensW2.x;
+    }
 
-    float wSum = max(0.0001, u.lensW0.x + u.lensW0.y + u.lensW0.z + u.lensW0.w + u.lensW1.x + u.lensW1.y + u.lensW1.z + u.lensW1.w);
+    float wSum = max(0.0001, u.lensW0.x + u.lensW0.y + u.lensW0.z + u.lensW0.w +
+                             u.lensW1.x + u.lensW1.y + u.lensW1.z + u.lensW1.w + u.lensW2.x);
     color /= wSum;
 
     if (u.toggles0.w > 0.5 && u.lensW0.y < 0.85) {
         color = mix(color, mix(vec3(0.85, 0.22, 0.23), vec3(0.95, 0.65, 0.22), clamp(tectS.w + 0.2, 0.0, 1.0)), bEdge * 0.58);
     }
-    if (mantle.w > 0.08) {
-        color += vec3(1.0, 0.32, 0.20) * mantle.w * 0.55 * (0.65 + 0.35 * sin(tSec * 14.0));
+
+    // Live disaster visual overlays (Flat & Globe)
+    float seisTotal = max(mantle.w, haz.x);
+    if (seisTotal > 0.09) {
+        float ring = 0.55 + 0.45 * sin(seisTotal * 22.0 - tSec * 12.0);
+        color += vec3(1.0, 0.34, 0.22) * clamp(seisTotal, 0.0, 1.2) * 0.52 * ring * (0.65 + 0.35 * sin(tSec * 14.0));
     }
+    if (haz.y > 0.08 && elev < 0.35) {
+        float crest = smoothstep(0.08, 0.85, haz.y);
+        color = mix(color, vec3(0.72, 0.93, 1.0), crest * 0.76);
+    }
+    if (haz.z > 0.14) {
+        float spiral = smoothstep(0.14, 0.90, haz.z);
+        color = mix(color, vec3(0.84, 0.92, 1.0), spiral * 0.42);
+    }
+    if (haz.w > 0.12) {
+        color += lavaCol * clamp(haz.w, 0.0, 1.2) * 0.85 * flicker;
+    }
+
     if (u.toggles0.z > 0.5) {
         vec2 cellScale = vec2(44.0, 22.0);
         vec2 cellId = floor(uv * cellScale);
@@ -1321,8 +1912,8 @@ void main() {
         float aa = max(0.0012, 0.0028 / u.cam.z);
         if (dLine < aa * 2.2) color = mix(color, vec3(0.05, 0.08, 0.12), smoothstep(aa * 2.2, aa * 1.1, dLine) * 0.75);
         if (dLine < aa * 1.1) color = mix(color, vec3(0.302, 0.769, 0.878), 0.92);
-        float dA = length(vec2(signedDeltaU(uv.x, sA.x) * 2.0, uv.y - sA.y));
-        float dB = length(vec2(signedDeltaU(uv.x, sB.x) * 2.0, uv.y - sB.y));
+        float dA = sphereWrapDist(uv, sA);
+        float dB = sphereWrapDist(uv, sB);
         float rPt = max(0.008, 0.014 / u.cam.z);
         if (dA < rPt || dB < rPt) {
             float d = min(dA, dB);
@@ -1332,12 +1923,17 @@ void main() {
     }
     if (u.brushMeta.y > 0.5) {
         vec2 bp = u.sliceBrush.zw;
-        float dist = length(vec2(signedDeltaU(uv.x, bp.x) * 2.0, uv.y - bp.y));
+        float dist = sphereWrapDist(uv, bp);
         float thickness = max(0.0018, 0.0032 / u.cam.z);
         if (abs(dist - u.brushMeta.x) < thickness) {
             color = mix(color, (u.brushMeta.z > 0.5) ? vec3(0.96, 0.70, 0.25) : vec3(0.90, 0.95, 1.0), 0.88);
         }
     }
+
+    if (isGlobe) {
+        color = color * globeSunShade + vec3(0.20, 0.56, 0.88) * (globeLimb * 0.65);
+    }
+
     float vig = length(vScreenUV - 0.5);
     color *= (1.0 - smoothstep(0.55, 0.92, vig) * 0.16);
     fragColor = vec4(clamp(color, 0.0, 1.0), 1.0);

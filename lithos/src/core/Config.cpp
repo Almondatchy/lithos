@@ -91,10 +91,9 @@ uint32_t findSimSpeedIndex(float speed) {
 }
 
 uint32_t estimateGridVramMB(uint32_t w, uint32_t h) {
-    // 2 ping-pong RGBA32F (16B) + 4 ping-pong RGBA16F (8B, incl. normal cache) + 1 ping-pong RG16F (4B)
-    // crust: 2*16 = 32, tectonic: 2*16 = 32, mantle: 2*8 = 16, atmo: 2*8 = 16,
-    // climate: 2*8 = 16, cloud: 2*4 = 8, normalBiome: 1*8 = 8 => 128 bytes/cell + ~10% alignment margin
-    double bytes = double(w) * double(h) * 128.0 * 1.07;
+    // Base 128 B/cell + plateScratch (16B RGBA32F) + flora ping-pong (16B) + hazard ping-pong (16B)
+    // => 176 bytes/cell + ~7% alignment margin
+    double bytes = double(w) * double(h) * 176.0 * 1.07;
     return std::max(1u, uint32_t(std::lround(bytes / (1024.0 * 1024.0))));
 }
 
@@ -147,6 +146,10 @@ bool loadAppSettings(AppSettings& outSettings) {
             if (std::isfinite(v)) {
                 s.simSpeed = std::clamp(v, 0.25f, 4.0f);
             }
+        } else if (key == "globe_view") {
+            s.globeView = parseBool(val, s.globeView);
+        } else if (key == "auto_disasters") {
+            s.autoDisasters = parseBool(val, s.autoDisasters);
         } else if (key == "window_width") {
             int v = std::atoi(val.c_str());
             if (v >= 800 && v <= 7680) s.windowWidth = v;
@@ -183,6 +186,8 @@ bool saveAppSettings(const AppSettings& s) {
       << "vulkan_validation=" << (s.enableValidation ? 1 : 0) << "\n"
       << "show_launcher=" << (s.showLauncherOnStartup ? 1 : 0) << "\n"
       << "sim_speed=" << s.simSpeed << "\n"
+      << "globe_view=" << (s.globeView ? 1 : 0) << "\n"
+      << "auto_disasters=" << (s.autoDisasters ? 1 : 0) << "\n"
       << "window_width=" << s.windowWidth << "\n"
       << "window_height=" << s.windowHeight << "\n";
 

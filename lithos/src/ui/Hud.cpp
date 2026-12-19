@@ -12,10 +12,10 @@ namespace {
 
 // Lithos observatory theme tokens
 constexpr HudColor kBgPanel     { 0.043f, 0.071f, 0.094f, 0.88f }; // #0B1218
-constexpr HudColor kBgModal     { 0.043f, 0.068f, 0.092f, 0.96f };
-constexpr HudColor kBgHeader    { 0.031f, 0.051f, 0.071f, 0.94f };
+constexpr HudColor kBgModal     { 0.043f, 0.068f, 0.092f, 0.97f };
+constexpr HudColor kBgHeader    { 0.031f, 0.051f, 0.071f, 0.95f };
 constexpr HudColor kBgInput     { 0.024f, 0.040f, 0.058f, 0.98f };
-constexpr HudColor kBackdropDim { 0.012f, 0.022f, 0.036f, 0.68f };
+constexpr HudColor kBackdropDim { 0.012f, 0.022f, 0.036f, 0.70f };
 constexpr HudColor kBorder      { 0.165f, 0.224f, 0.278f, 0.95f }; // #2A3947
 constexpr HudColor kBtnIdle     { 0.082f, 0.125f, 0.165f, 0.92f };
 constexpr HudColor kBtnHover    { 0.135f, 0.195f, 0.245f, 0.98f };
@@ -23,6 +23,9 @@ constexpr HudColor kAmber       { 0.941f, 0.659f, 0.235f, 1.00f }; // #F0A83C
 constexpr HudColor kAmberBg     { 0.340f, 0.220f, 0.075f, 0.96f };
 constexpr HudColor kCyan        { 0.302f, 0.769f, 0.878f, 1.00f }; // #4DC4E0
 constexpr HudColor kCyanBg      { 0.090f, 0.255f, 0.305f, 0.96f };
+constexpr HudColor kHazardRed   { 0.950f, 0.340f, 0.240f, 1.00f };
+constexpr HudColor kHazardBg    { 0.320f, 0.105f, 0.085f, 0.96f };
+constexpr HudColor kGreen       { 0.380f, 0.820f, 0.480f, 1.00f };
 constexpr HudColor kText        { 0.902f, 0.929f, 0.953f, 1.00f }; // #E6EDF3
 constexpr HudColor kTextMuted   { 0.560f, 0.640f, 0.715f, 1.00f };
 constexpr HudColor kTrack       { 0.145f, 0.200f, 0.250f, 1.00f };
@@ -36,15 +39,259 @@ const char* seasonLabel(float phase) {
     return "WIN";
 }
 
+const char* lensTooltip(ViewLens l) {
+    switch (l) {
+        case ViewLens::Relief:      return "Shaded biomes, live greenery, snow, magma & clouds.";
+        case ViewLens::Tectonics:   return "Plate IDs, fault stress, subduction & rift seams.";
+        case ViewLens::Elevation:   return "Bathymetry & hypsometric elevation contours (km).";
+        case ViewLens::Temperature: return "Surface air temperature heatmap (-40C to +45C).";
+        case ViewLens::Moisture:    return "Precipitation intensity & orographic rain bands.";
+        case ViewLens::Wind:        return "Wind velocity magnitude & surface pressure isobars.";
+        case ViewLens::Crust:       return "Continental thickness & oceanic seafloor age.";
+        case ViewLens::Volcanism:   return "Mantle plumes, magma flux, eruptions & quakes.";
+        case ViewLens::Flora:       return "Living canopy biomass, moisture health, ash & scars.";
+    }
+    return "";
+}
+
+const char* brushTooltip(BrushTool b) {
+    switch (b) {
+        case BrushTool::Inspect:     return "Drag to orbit globe or move slice A/B handles.";
+        case BrushTool::RaiseCrust:  return "Thicken continental crust. Hold Shift to lower.";
+        case BrushTool::LowerTrench: return "Carve deep ocean basins & subduction trenches.";
+        case BrushTool::SeedCraton:  return "Stamp dense, stable ancient continental shield.";
+        case BrushTool::Hotspot:     return "Inject a mantle plume & volcanic magma source.";
+        case BrushTool::Moisture:    return "Spawn humid storm clouds. Shift dries air.";
+        case BrushTool::Heat:        return "Warm local air & crust. Shift cools surface.";
+        case BrushTool::Ice:         return "Paint glaciers & sea ice. Shift melts snowpack.";
+        case BrushTool::PlatePush:   return "Drag to shove local winds & fault stress.";
+        case BrushTool::Eruption:    return "Trigger volcanic eruption & downwind ash plume.";
+        case BrushTool::Quake:       return "Rupture fault; offshore quakes spawn tsunamis.";
+        case BrushTool::Tsunami:     return "Inject shallow-water surge wave across oceans.";
+        case BrushTool::Cyclone:     return "Spawn Coriolis-spinning hurricane & storm surge.";
+    }
+    return "";
+}
+
+void drawWrappedText(IHudCanvas& r, float x, float y, float maxW, float scale,
+                     HudColor col, const std::string& text, float& outHeight) {
+    float gw = float(FontAtlasData::kGlyphW) * scale;
+    float gh = float(FontAtlasData::kGlyphH) * scale;
+    float lineStep = gh + 4.0f * scale;
+    size_t maxChars = std::max<size_t>(12, size_t(maxW / std::max(1.0f, gw)));
+
+    float cy = y;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        size_t segEnd = (nl == std::string::npos) ? text.size() : nl;
+        size_t cur = pos;
+        if (cur == segEnd) {
+            cy += lineStep * 0.55f;
+        }
+        while (cur < segEnd) {
+            size_t take = std::min(maxChars, segEnd - cur);
+            if (cur + take < segEnd) {
+                size_t sp = text.rfind(' ', cur + take);
+                if (sp != std::string::npos && sp > cur) {
+                    take = sp - cur;
+                }
+            }
+            r.pushText(x, cy, scale, col, text.substr(cur, take));
+            cy += lineStep;
+            cur += take;
+            while (cur < segEnd && text[cur] == ' ') ++cur;
+        }
+        pos = (nl == std::string::npos) ? text.size() : nl + 1;
+    }
+    outHeight = cy - y;
+}
+
+bool hitRect(float mx, float my, float x, float y, float w, float h) {
+    return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+}
+
 } // namespace
 
 bool Hud::hit(float mx, float my, float x, float y, float w, float h) const {
-    return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+    return hitRect(mx, my, x, y, w, h);
+}
+
+void Hud::drawTooltip(IHudCanvas& r, float viewW, float viewH,
+                      float anchorX, float anchorY, const std::string& text) {
+    if (text.empty()) return;
+    float scale = 1.0f;
+    float maxW = std::min(300.0f, viewW - 24.0f);
+    float gw = float(FontAtlasData::kGlyphW) * scale;
+    float estW = std::min(maxW, std::max(140.0f, float(text.size()) * gw + 18.0f));
+    size_t maxChars = std::max<size_t>(14, size_t((estW - 16.0f) / gw));
+    size_t lines = 1 + (text.size() / std::max<size_t>(1, maxChars));
+    float boxH = float(lines) * (float(FontAtlasData::kGlyphH) * scale + 4.0f) + 12.0f;
+
+    float bx = std::clamp(anchorX, 10.0f, viewW - estW - 10.0f);
+    float by = anchorY;
+    if (by + boxH > viewH - 10.0f) {
+        by = std::max(10.0f, anchorY - boxH - 10.0f);
+    }
+
+    r.pushRect(bx, by, estW, boxH, { 0.025f, 0.045f, 0.068f, 0.96f });
+    r.pushRectOutline(bx, by, estW, boxH, 1.0f, kCyan);
+    float dummyH = 0.0f;
+    drawWrappedText(r, bx + 8.0f, by + 7.0f, estW - 16.0f, scale, kText, text, dummyH);
+}
+
+void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
+                        HelpModalState& help, float mouseX, float mouseY,
+                        bool mousePressed, bool& wantCapture) {
+    if (!help.open) return;
+    wantCapture = true;
+
+    const float mw = std::min(820.0f, viewW - 40.0f);
+    const float mh = std::min(540.0f, viewH - 40.0f);
+    const float mx = (viewW - mw) * 0.5f;
+    const float my = (viewH - mh) * 0.5f;
+
+    r.pushRect(0.0f, 0.0f, viewW, viewH, kBackdropDim);
+    r.pushRect(mx, my, mw, mh, kBgModal);
+    r.pushRect(mx, my, mw, 52.0f, kBgHeader);
+    r.pushRect(mx, my + 51.0f, mw, 1.0f, kBorder);
+    r.pushRectOutline(mx, my, mw, mh, 1.0f, kBorder);
+
+    r.pushRect(mx + 16.0f, my + 14.0f, 6.0f, 24.0f, kCyan);
+    r.pushText(mx + 30.0f, my + 12.0f, 1.85f, kText, "LITHOS FIELD GUIDE");
+    r.pushText(mx + 30.0f, my + 32.0f, 1.0f, kTextMuted, "DOCUMENTATION, HOTKEYS & PLANETARY SCIENCE  |  PRESS F1 OR ESC TO CLOSE");
+
+    // Close button
+    float closeX = mx + mw - 74.0f;
+    float closeY = my + 12.0f;
+    bool closeHov = hitRect(mouseX, mouseY, closeX, closeY, 58.0f, 28.0f);
+    r.pushRect(closeX, closeY, 58.0f, 28.0f, closeHov ? kBtnHover : kBtnIdle);
+    r.pushRectOutline(closeX, closeY, 58.0f, 28.0f, 1.0f, closeHov ? kAmber : kBorder);
+    r.pushText(closeX + 14.0f, closeY + 10.0f, 1.05f, kText, "CLOSE");
+    if (closeHov && mousePressed) {
+        help.open = false;
+    }
+
+    // Tabs row
+    const char* tabNames[5] = { "CONTROLS", "TOOLS", "LENSES", "BLUEPRINT", "SCIENCE" };
+    float tabY = my + 62.0f;
+    float tabW = (mw - 32.0f - 24.0f) / 5.0f;
+    for (uint32_t i = 0; i < 5; ++i) {
+        float tx = mx + 16.0f + float(i) * (tabW + 6.0f);
+        bool active = (uint32_t(help.tab) == i);
+        bool hov = hitRect(mouseX, mouseY, tx, tabY, tabW, 28.0f);
+        r.pushRect(tx, tabY, tabW, 28.0f, active ? kCyanBg : (hov ? kBtnHover : kBtnIdle));
+        r.pushRectOutline(tx, tabY, tabW, 28.0f, 1.0f, active ? kCyan : kBorder);
+        float tw = r.measureText(1.05f, tabNames[i]);
+        r.pushText(tx + (tabW - tw) * 0.5f, tabY + 10.0f, 1.05f, active ? kCyan : kText, tabNames[i]);
+        if (hov && mousePressed) help.tab = HelpTab(i);
+    }
+
+    // Content area
+    float cx = mx + 22.0f;
+    float cy = tabY + 42.0f;
+    float cw = mw - 44.0f;
+    r.pushRect(mx + 14.0f, cy - 6.0f, mw - 28.0f, mh - (cy - my) - 14.0f, kBgInput);
+    r.pushRectOutline(mx + 14.0f, cy - 6.0f, mw - 28.0f, mh - (cy - my) - 14.0f, 1.0f, kBorder);
+
+    struct HelpEntry { const char* key; const char* desc; };
+    auto renderEntries = [&](const HelpEntry* items, size_t count, HudColor keyCol) {
+        float y = cy + 6.0f;
+        float colKeyW = 152.0f;
+        for (size_t i = 0; i < count; ++i) {
+            r.pushText(cx + 4.0f, y, 1.08f, keyCol, items[i].key);
+            float usedH = 0.0f;
+            drawWrappedText(r, cx + colKeyW, y, cw - colKeyW - 8.0f, 1.02f, kText, items[i].desc, usedH);
+            y += std::max(22.0f, usedH + 8.0f);
+            if (y > my + mh - 36.0f) break;
+        }
+    };
+
+    switch (help.tab) {
+        case HelpTab::Controls: {
+            static const HelpEntry kItems[] = {
+                { "G",              "Toggle between 2D Flat equirectangular map and 3D Globe view." },
+                { "ORBIT / PAN",    "Right-drag or middle-drag anywhere. In Globe mode, left-drag also orbits when Inspect is active." },
+                { "ZOOM",           "Mouse wheel or +/- keys. Touch: two-finger pinch to zoom and drag to pan/orbit." },
+                { "WASD / ARROWS",  "Pan map or rotate the 3D Globe seamlessly across both poles." },
+                { "1 - 9",          "Switch diagnostic lens: 1 Relief, 2 Plates, 3 Elev, 4 Temp, 5 Rain, 6 Wind, 7 Crust, 8 Magma, 9 Flora." },
+                { "SPACE",          "Play or pause simulation stepping." },
+                { "SHIFT + BRUSH",  "Invert brush sign (lower crust, dry storms, cool heat, melt glaciers)." },
+                { "TAB / C",        "Toggle bottom Crust Cross-Section slice (TAB) or Climate drawer (C)." },
+                { "R",              "Generate a new random planet seed immediately." },
+                { "F5 / F9",        "Quick-save (F5) or quick-load (F9) the current snapshot slot." },
+                { "F10",            "Open Settings (backend, grid resolution, speed, present mode, seed)." },
+                { "F1 / ESC",       "Toggle this Field Guide (F1). ESC closes active modals first." },
+                { "EVENT ALERTS",   "Click any amber disaster alert banner to fly straight to the epicenter." }
+            };
+            renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kAmber);
+            break;
+        }
+        case HelpTab::Tools: {
+            static const HelpEntry kItems[] = {
+                { "SLICE/INSPECT",  "Read live telemetry, drag A/B cross-section endpoints, or orbit the globe." },
+                { "RAISE CRUST",    "Thicken continental crust and uplift mountain chains. Hold Shift to lower." },
+                { "CARVE TRENCH",   "Scoop deep abyssal ocean basins and oceanic subduction trenches." },
+                { "CRATON",         "Stamp dense, low-stress ancient continental shield foundations." },
+                { "HOTSPOT",        "Inject a persistent mantle plume heating crust and raising volcanic islands." },
+                { "STORM/RAIN",     "Add humidity, low pressure, and rainfall. Shift creates dry high pressure." },
+                { "HEAT/COOL",      "Apply thermal anomalies to atmosphere and lithosphere. Shift cools." },
+                { "GLACIER",        "Paint snowpack and glacial ice sheets. Shift melts ice." },
+                { "PLATE PUSH",     "Drag vector across the map to shove local winds and accumulate fault stress." },
+                { "ERUPTION",       "Trigger an explosive volcanic eruption with downwind ash plume and burn scar." },
+                { "QUAKE",          "Rupture a fault with radial seismic shockwaves; offshore quakes trigger tsunamis." },
+                { "TSUNAMI",        "Inject shallow-water waves that propagate across oceans and amplify on shelves." },
+                { "CYCLONE",        "Spawn a Coriolis-rotating hurricane with pressure drop, rain band, and surge." }
+            };
+            renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kCyan);
+            break;
+        }
+        case HelpTab::Lenses: {
+            static const HelpEntry kItems[] = {
+                { "1: RELIEF",      "True-color biomes shaded by sun angle, live vegetation canopy, ash, scars, magma & clouds." },
+                { "2: PLATES",      "Distinct tectonic plate tints, coherent boundary faults, stress heat & subduction arcs." },
+                { "3: ELEV",        "Hypsometric land elevations and deep bathymetric contours relative to sea level." },
+                { "4: TEMP",        "Surface air temperature from freezing indigo (-40C) to scorching crimson (+45C)." },
+                { "5: RAIN",        "Precipitation rate highlighting tropical ITCZ convergence and orographic rain shadows." },
+                { "6: WIND",        "Wind speed ramp (Hadley/Ferrel/Polar cells + cyclones) with surface pressure isobars." },
+                { "7: CRUST",       "Continental thickness (tan to gold) vs oceanic seafloor age (young orange to old blue)." },
+                { "8: MAGMA",       "Mantle plume heat, active magma conduits, eruption columns, and seismic pulses." },
+                { "9: FLORA",       "Dynamic vegetation biomass (tan bare -> green canopy), moisture health, burn scars & ash." }
+            };
+            renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kGreen);
+            break;
+        }
+        case HelpTab::Blueprint: {
+            static const HelpEntry kItems[] = {
+                { "STEP 1: BORDER", "Drag closed loops on the 2:1 canvas to sketch plate boundaries. Hold Shift or toggle ERASE to remove lines." },
+                { "STEP 2: TYPE",   "Select CONT/OCN and click any plate interior to toggle continental land vs oceanic basin." },
+                { "STEP 3: DRIFT",  "Select DRIFT and drag inside a plate to paint its drift velocity vector arrow." },
+                { "STEP 4: PLUMES", "Select HOTSPOT and click to place or remove mantle hotspots for island chains & rifts." },
+                { "UTILITIES",      "AUTO-SEED generates a starter template; UNDO reverts edits; CLEAR resets to a blank canvas." },
+                { "GENERATE",       "Click GENERATE PLANET to build your custom world on the live GPU/CPU simulation engine." }
+            };
+            renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kAmber);
+            break;
+        }
+        case HelpTab::Science: {
+            static const HelpEntry kItems[] = {
+                { "SPHERICAL GRID", "True cross-polar reflection wraparound (y<0 flips longitude by 180 deg) and cos(lat) metric scaling prevent polar pinching and seam smears." },
+                { "RIFT HEALING",   "Diverging plates avoid zebra-striped gaps using divergence-aware advection, a 3x3 majority-vote heal pass, and smooth young basaltic seafloor synthesis." },
+                { "CIRCULATION",    "Seasonal axial tilt shifts the ITCZ, driving Hadley/Ferrel/Polar belts, Coriolis wind deflection, evaporation over warm seas, and orographic rain shadows." },
+                { "GREENERY",       "Biomass grows toward climate carrying capacity (temperature, rain, rivers, elevation, CO2 fertilization) while ice, magma, burn scars, and ash suppress it." },
+                { "DISASTERS",      "Eruptions launch ash that cools skies and smothers flora; quakes radiate shockwaves and offshore tsunamis; warm tropical lows spin up storm-surge cyclones." },
+                { "3D GLOBE VIEW",  "Analytic raycasted unit sphere rendered directly in the fragment shader with Fresnel atmospheric limb scattering and exact inverse ray-sphere cursor picking." },
+                { "AUTO DISASTERS", "Toggle autonomous natural hazards inside the Climate drawer (C). Manual trigger tools always work even when Auto is off." }
+            };
+            renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kCyan);
+            break;
+        }
+    }
 }
 
 SliceDrawerRect Hud::computeSliceRect(float viewW, float viewH, const LayerToggles& toggles) const {
     if (!toggles.sliceOpen) return {};
-    float leftMargin = 166.0f;
+    float leftMargin = 176.0f;
     float rightMargin = toggles.climatePanelOpen ? 236.0f : 16.0f;
     float w = std::max(280.0f, viewW - leftMargin - rightMargin);
     float h = std::clamp(viewH * 0.21f, 140.0f, 220.0f);
@@ -52,9 +299,17 @@ SliceDrawerRect Hud::computeSliceRect(float viewW, float viewH, const LayerToggl
 }
 
 bool Hud::button(IHudCanvas& r, HudState& st, float x, float y, float w, float h,
-                 const char* label, bool active, bool accentCyan, float textScale) {
+                 const char* label, bool active, bool accentCyan, float textScale,
+                 const char* tooltip) {
     bool hovered = hit(st.mouseX, st.mouseY, x, y, w, h);
-    if (hovered) st.wantCaptureMouse = true;
+    if (hovered) {
+        st.wantCaptureMouse = true;
+        if (tooltip && tooltip[0]) {
+            st.tooltipText = tooltip;
+            st.tooltipAnchorX = x;
+            st.tooltipAnchorY = y + h + 6.0f;
+        }
+    }
 
     HudColor bg = active ? (accentCyan ? kCyanBg : kAmberBg) : (hovered ? kBtnHover : kBtnIdle);
     HudColor br = active ? (accentCyan ? kCyan : kAmber) : (hovered ? kTextMuted : kBorder);
@@ -70,12 +325,39 @@ bool Hud::button(IHudCanvas& r, HudState& st, float x, float y, float w, float h
     return hovered && st.mousePressed;
 }
 
+bool Hud::helpChip(IHudCanvas& r, HudState& st, float x, float y, float w, float h,
+                   const char* tooltip) {
+    bool hovered = hit(st.mouseX, st.mouseY, x, y, w, h);
+    if (hovered) {
+        st.wantCaptureMouse = true;
+        if (tooltip && tooltip[0]) {
+            st.tooltipText = tooltip;
+            st.tooltipAnchorX = x + w + 8.0f;
+            st.tooltipAnchorY = y;
+        }
+    }
+    r.pushRect(x, y, w, h, hovered ? kCyanBg : kBgInput);
+    r.pushRectOutline(x, y, w, h, 1.0f, hovered ? kCyan : kBorder);
+    float tw = r.measureText(0.95f, "?");
+    float th = float(FontAtlasData::kGlyphH) * 0.95f;
+    r.pushText(x + (w - tw) * 0.5f, y + (h - th) * 0.5f, 0.95f, hovered ? kCyan : kTextMuted, "?");
+    return hovered && st.mousePressed;
+}
+
 void Hud::slider(IHudCanvas& r, HudState& st, int id, float x, float y, float w,
-                 const char* label, float& value, float minV, float maxV, const char* fmtStr) {
+                 const char* label, float& value, float minV, float maxV, const char* fmtStr,
+                 const char* tooltip) {
     float trackY = y + 16.0f;
     float trackH = 8.0f;
     bool hovered = hit(st.mouseX, st.mouseY, x - 2.0f, y, w + 4.0f, 28.0f);
-    if (hovered) st.wantCaptureMouse = true;
+    if (hovered) {
+        st.wantCaptureMouse = true;
+        if (tooltip && tooltip[0] && st.activeSliderId < 0) {
+            st.tooltipText = tooltip;
+            st.tooltipAnchorX = x;
+            st.tooltipAnchorY = y + 30.0f;
+        }
+    }
 
     if (st.mousePressed && hovered) {
         st.activeSliderId = id;
@@ -93,9 +375,9 @@ void Hud::slider(IHudCanvas& r, HudState& st, int id, float x, float y, float w,
     char valBuf[48];
     std::snprintf(valBuf, sizeof(valBuf), fmtStr, value);
 
-    r.pushText(x, y, 1.15f, kTextMuted, label);
-    float vw = r.measureText(1.15f, valBuf);
-    r.pushText(x + w - vw, y, 1.15f, kText, valBuf);
+    r.pushText(x, y, 1.05f, kTextMuted, label);
+    float vw = r.measureText(1.05f, valBuf);
+    r.pushText(x + w - vw, y, 1.05f, kText, valBuf);
 
     r.pushRect(x, trackY, w, trackH, kTrack);
     float norm = std::clamp((value - minV) / std::max(1e-5f, maxV - minV), 0.0f, 1.0f);
@@ -128,7 +410,6 @@ void Hud::textField(IHudCanvas& r, HudState& st, TextFieldId fieldId, float x, f
 
     std::string shown = value.empty() ? std::string(placeholder) : value;
     HudColor col = value.empty() ? kTextMuted : kText;
-    // Truncate left side if wider than field
     size_t maxChars = size_t(std::max(4.0f, (w - 18.0f) / (float(FontAtlasData::kGlyphW) * scale)));
     if (shown.size() > maxChars) {
         shown = shown.substr(shown.size() - maxChars);
@@ -147,11 +428,9 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     const float cx = (viewW - cardW) * 0.5f;
     const float cy = (viewH - cardH) * 0.5f;
 
-    // Dim backdrop & capture all pointer events underneath modal
     r.pushRect(0.0f, 0.0f, viewW, viewH, kBackdropDim);
     st.wantCaptureMouse = true;
 
-    // Modal frame & header bar
     r.pushRect(cx, cy, cardW, cardH, kBgModal);
     r.pushRect(cx, cy, cardW, 56.0f, kBgHeader);
     r.pushRect(cx, cy + 55.0f, cardW, 1.0f, kBorder);
@@ -162,7 +441,7 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
                isLauncher ? "LITHOS" : "CONFIGURATION");
     r.pushText(cx + 32.0f, cy + 35.0f, 1.05f, st.config.isFallbackBackend ? kAmber : kTextMuted,
                st.config.isFallbackBackend ? st.config.fallbackReason.c_str()
-               : (isLauncher ? "PLANETARY TECTONICS & CLIMATE SANDBOX  |  3-TIER ENGINE"
+               : (isLauncher ? "PLANETARY TECTONICS, BIOSPHERE & DISASTER SANDBOX"
                              : "CHANGES APPLY LIVE & SAVE AUTOMATICALLY TO LITHOS.CFG"));
 
     char gpuTag[96];
@@ -172,7 +451,6 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     r.pushText(cx + cardW - gw - 18.0f, cy + 23.0f, 0.95f,
                st.config.isFallbackBackend ? kAmber : kCyan, gpuTag);
 
-    // Two-column layout
     float padX = 24.0f;
     float colGap = 28.0f;
     float colW = (cardW - padX * 2.0f - colGap) * 0.5f;
@@ -180,15 +458,12 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     float rx = lx + colW + colGap;
     float y0 = cy + 74.0f;
 
-    // Center divider
     r.pushRect(lx + colW + colGap * 0.5f, y0, 1.0f, cardH - 150.0f, kBorder);
 
-    // ---------------- LEFT COLUMN: WORLD & SIMULATION ----------------
     float y = y0;
     r.pushText(lx, y, 1.2f, kCyan, "WORLD & SIMULATION");
     y += 22.0f;
 
-    // Grid resolution presets (2x2 grid)
     uint32_t vramMB = estimateGridVramMB(st.config.draft.gridWidth, st.config.draft.gridHeight);
     char gridHdr[64];
     std::snprintf(gridHdr, sizeof(gridHdr), "GRID RESOLUTION  (~%u MB VRAM)", vramMB);
@@ -208,7 +483,6 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
     y += 76.0f;
 
-    // World seed field + Random button
     r.pushText(lx, y, 1.05f, kTextMuted, "WORLD SEED (NUMERIC)");
     y += 16.0f;
     float randW = 84.0f;
@@ -218,7 +492,6 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
     y += 44.0f;
 
-    // Snapshot file slots + editable filename
     r.pushText(lx, y, 1.05f, kTextMuted, "SNAPSHOT FILE (SAVE / LOAD)");
     y += 16.0f;
     float slotW = (colW - 12.0f) / 3.0f;
@@ -251,12 +524,10 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
                    ? "CPU DEFAULT: 512x256 (GPU SAVED)"
                    : "DEFAULT GPU PROFILE: 2048x1024");
 
-    // ---------------- RIGHT COLUMN: BACKEND & DISPLAY ----------------
     y = y0;
     r.pushText(rx, y, 1.2f, kCyan, "BACKEND & DISPLAY");
     y += 22.0f;
 
-    // 4-option Compute / Render Backend selector
     r.pushText(rx, y, 1.05f, kTextMuted, "COMPUTE BACKEND (AUTO: VK -> GL -> CPU)");
     y += 16.0f;
     float bkW = (colW - 18.0f) / 4.0f;
@@ -277,7 +548,6 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
     y += 18.0f;
 
-    // Window Mode
     r.pushText(rx, y, 1.05f, kTextMuted, "WINDOW MODE");
     y += 16.0f;
     float halfW = (colW - 8.0f) * 0.5f;
@@ -289,7 +559,6 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
     y += 44.0f;
 
-    // Present Mode (VSync / Mailbox / Immediate)
     r.pushText(rx, y, 1.05f, kTextMuted, "SWAPCHAIN PRESENT MODE");
     y += 16.0f;
     float pmW = (colW - 12.0f) / 3.0f;
@@ -302,63 +571,65 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
     y += 44.0f;
 
-    // Vulkan Validation Layers toggle
-    r.pushText(rx, y, 1.05f, kTextMuted, "VULKAN VALIDATION LAYERS");
+    r.pushText(rx, y, 1.05f, kTextMuted, "DEFAULT VIEW & HAZARDS");
     y += 16.0f;
-    if (button(r, st, rx, y, halfW, 28.0f, "OFF", !st.config.draft.enableValidation, true, 1.1f)) {
-        st.config.draft.enableValidation = false;
+    if (button(r, st, rx, y, halfW, 28.0f, st.config.draft.globeView ? "START: GLOBE" : "START: FLAT",
+               st.config.draft.globeView, true, 1.02f)) {
+        st.config.draft.globeView = !st.config.draft.globeView;
     }
-    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f, "ON (DEBUG)", st.config.draft.enableValidation, false, 1.1f)) {
-        st.config.draft.enableValidation = true;
+    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f,
+               st.config.draft.autoDisasters ? "DISASTERS: ON" : "DISASTERS: OFF",
+               st.config.draft.autoDisasters, false, 1.0f)) {
+        st.config.draft.autoDisasters = !st.config.draft.autoDisasters;
     }
-    y += 34.0f;
-    if (st.config.draft.enableValidation != st.config.validationActiveNow) {
-        r.pushText(rx, y, 1.0f, kAmber, "RESTART REQUIRED FOR VALIDATION CHANGE");
-    } else {
-        r.pushText(rx, y, 1.0f, kTextMuted,
-                   st.config.validationActiveNow ? "ACTIVE FOR THIS SESSION" : "DISABLED FOR MAX PERFORMANCE");
-    }
-    y += 22.0f;
+    y += 40.0f;
 
-    // Show Launcher on Startup toggle
-    r.pushText(rx, y, 1.05f, kTextMuted, "SHOW LAUNCHER ON STARTUP");
+    r.pushText(rx, y, 1.05f, kTextMuted, "VULKAN VALIDATION  |  LAUNCHER");
     y += 16.0f;
-    if (button(r, st, rx, y, halfW, 28.0f, "SHOW", st.config.draft.showLauncherOnStartup, true, 1.1f)) {
-        st.config.draft.showLauncherOnStartup = true;
+    if (button(r, st, rx, y, halfW, 28.0f,
+               st.config.draft.enableValidation ? "VAL: ON" : "VAL: OFF",
+               st.config.draft.enableValidation, false, 1.02f)) {
+        st.config.draft.enableValidation = !st.config.draft.enableValidation;
     }
-    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f, "SKIP", !st.config.draft.showLauncherOnStartup, true, 1.1f)) {
-        st.config.draft.showLauncherOnStartup = false;
+    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f,
+               st.config.draft.showLauncherOnStartup ? "LAUNCHER: SHOW" : "LAUNCHER: SKIP",
+               st.config.draft.showLauncherOnStartup, true, 0.96f)) {
+        st.config.draft.showLauncherOnStartup = !st.config.draft.showLauncherOnStartup;
     }
-    y += 42.0f;
+    y += 38.0f;
 
     std::string cfgLabel = st.config.configPathHint;
     if (cfgLabel.size() > 44) cfgLabel = "..." + cfgLabel.substr(cfgLabel.size() - 41);
     r.pushText(rx, y, 0.95f, kTextMuted, "CONFIG FILE:");
     r.pushText(rx, y + 13.0f, 0.95f, kText, cfgLabel);
 
-    // ---------------- FOOTER ACTIONS ----------------
+    // Footer actions
     float footY = cy + cardH - 54.0f;
     r.pushRect(cx, footY - 12.0f, cardW, 1.0f, kBorder);
 
-    if (button(r, st, lx, footY, 126.0f, 34.0f, "RESET DEFAULTS", false, true, 1.02f)) {
+    if (button(r, st, lx, footY, 114.0f, 34.0f, "DEFAULTS", false, true, 1.02f)) {
         st.config.defaultsRequested = true;
     }
-    if (button(r, st, lx + 134.0f, footY, 126.0f, 34.0f, "DESIGN WORLD", false, true, 1.02f)) {
+    if (button(r, st, lx + 122.0f, footY, 118.0f, 34.0f, "DESIGN WORLD", false, true, 1.0f)) {
         st.config.designWorldRequested = true;
+    }
+    if (button(r, st, lx + 248.0f, footY, 72.0f, 34.0f, "HELP", false, true, 1.08f,
+               "Open Field Guide (F1).")) {
+        st.help.open = true;
     }
 
     if (isLauncher) {
-        if (button(r, st, cx + cardW - 294.0f, footY, 92.0f, 34.0f, "QUIT", false, true, 1.15f)) {
+        if (button(r, st, cx + cardW - 266.0f, footY, 84.0f, 34.0f, "QUIT", false, true, 1.12f)) {
             st.config.quitRequested = true;
         }
-        if (button(r, st, cx + cardW - 190.0f, footY, 166.0f, 34.0f, "LAUNCH WORLD", true, false, 1.25f)) {
+        if (button(r, st, cx + cardW - 172.0f, footY, 148.0f, 34.0f, "LAUNCH WORLD", true, false, 1.18f)) {
             st.config.launchRequested = true;
         }
     } else {
-        if (button(r, st, cx + cardW - 294.0f, footY, 96.0f, 34.0f, "CANCEL", false, true, 1.15f)) {
+        if (button(r, st, cx + cardW - 266.0f, footY, 86.0f, 34.0f, "CANCEL", false, true, 1.12f)) {
             st.config.cancelRequested = true;
         }
-        if (button(r, st, cx + cardW - 186.0f, footY, 162.0f, 34.0f, "APPLY & SAVE", true, false, 1.2f)) {
+        if (button(r, st, cx + cardW - 170.0f, footY, 146.0f, 34.0f, "APPLY & SAVE", true, false, 1.16f)) {
             st.config.applyRequested = true;
         }
     }
@@ -366,14 +637,32 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
 
 void Hud::buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st) {
     st.wantCaptureMouse = true;
+    st.tooltipText.clear();
     r.beginHudFrame();
 
-    // Subtle observatory grid backdrop behind launcher card
     HudColor gridCol{ 0.10f, 0.16f, 0.22f, 0.32f };
     for (float x = 0.0f; x < viewW; x += 48.0f) r.pushRect(x, 0.0f, 1.0f, viewH, gridCol);
     for (float y = 0.0f; y < viewH; y += 48.0f) r.pushRect(0.0f, y, viewW, 1.0f, gridCol);
 
+    float origMX = st.mouseX;
+    float origMY = st.mouseY;
+    bool origPressed = st.mousePressed;
+    if (st.help.open) {
+        st.mouseX = -9999.0f;
+        st.mouseY = -9999.0f;
+        st.mousePressed = false;
+    }
+
     drawConfigCard(r, viewW, viewH, st, true);
+
+    if (st.help.open) {
+        st.mouseX = origMX;
+        st.mouseY = origMY;
+        st.mousePressed = origPressed;
+        drawHelpModal(r, viewW, viewH, st.help, origMX, origMY, origPressed, st.wantCaptureMouse);
+    } else if (!st.tooltipText.empty()) {
+        drawTooltip(r, viewW, viewH, st.tooltipAnchorX, st.tooltipAnchorY, st.tooltipText);
+    }
 
     st.mousePressed = false;
     st.mouseReleased = false;
@@ -381,10 +670,10 @@ void Hud::buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st) {
 
 void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel) {
     st.wantCaptureMouse = false;
+    st.tooltipText.clear();
     r.beginHudFrame();
 
-    // When the F10 Settings Modal is open, pause underlying hover/click interaction cleanly
-    bool modalOpen = st.config.open;
+    bool modalOpen = st.config.open || st.help.open;
     float origMX = st.mouseX;
     float origMY = st.mouseY;
     bool origPressed = st.mousePressed;
@@ -395,7 +684,7 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
 
     // ------------------------------------------------------------------
-    // 1. TOP BAR — Observatory Clock, Time Controls, View Lenses, Actions
+    // 1. TOP BAR — Fits all 9 lenses + GLOBE/FLAT + HELP cleanly at 1280x720
     // ------------------------------------------------------------------
     const float topH = 44.0f;
     r.pushRect(0.0f, 0.0f, viewW, topH, kBgHeader);
@@ -404,92 +693,124 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         st.wantCaptureMouse = true;
     }
 
-    // Brand mark + age readout
-    r.pushRect(10.0f, 11.0f, 6.0f, 22.0f, kAmber);
-    r.pushText(22.0f, 10.0f, 1.75f, kText, "LITHOS");
+    r.pushRect(8.0f, 11.0f, 5.0f, 22.0f, kAmber);
+    r.pushText(18.0f, 10.0f, 1.65f, kText, "LITHOS");
     char ageBuf[64];
     std::snprintf(ageBuf, sizeof(ageBuf), "%.2f Ma | %s | %.0f FPS",
                   st.timeMa, seasonLabel(st.seasonPhase), st.fps);
-    r.pushText(22.0f, 28.0f, 1.05f, kTextMuted, ageBuf);
+    r.pushText(18.0f, 28.0f, 0.96f, kTextMuted, ageBuf);
 
-    // Playback & Time regime controls
-    float cx = 198.0f;
-    if (button(r, st, cx, 8.0f, 52.0f, 28.0f, st.paused ? "PLAY" : "PAUSE", st.paused, false, 1.15f)) {
+    // Compact playback controls
+    float cx = 186.0f;
+    if (button(r, st, cx, 8.0f, 44.0f, 28.0f, st.paused ? "PLAY" : "PAUS", st.paused, false, 0.98f,
+               "Play/pause simulation (Space).")) {
         st.paused = !st.paused;
     }
-    cx += 56.0f;
-    if (button(r, st, cx, 8.0f, 44.0f, 28.0f, "STEP", false, true, 1.15f)) {
+    cx += 47.0f;
+    if (button(r, st, cx, 8.0f, 36.0f, 28.0f, "STP", false, true, 0.98f,
+               "Advance one simulation step.")) {
         st.stepOnceRequested = true;
     }
-    cx += 50.0f;
+    cx += 39.0f;
     const char* rShort = (st.regime == TimeRegime::Weather)  ? "DAY/S" :
                          (st.regime == TimeRegime::Seasons)  ? "YR/S"  :
                          (st.regime == TimeRegime::Glacial)  ? "KYR/S" : "MYR/S";
-    if (button(r, st, cx, 8.0f, 60.0f, 28.0f, rShort, true, true, 1.15f)) {
+    if (button(r, st, cx, 8.0f, 46.0f, 28.0f, rShort, true, true, 0.96f,
+               "Cycle time regime: Days, Years, Millennia, or Megayears per sec.")) {
         st.regime = TimeRegime((uint32_t(st.regime) + 1u) % 4u);
         st.showToast(std::string("Time Regime: ") + std::string(regimeName(st.regime)));
     }
-    cx += 66.0f;
-    if (button(r, st, cx, 8.0f, 48.0f, 28.0f, simSpeedLabel(st.simSpeed), st.simSpeed > 1.01f || st.simSpeed < 0.99f, false, 1.02f)) {
+    cx += 49.0f;
+    if (button(r, st, cx, 8.0f, 34.0f, 28.0f, simSpeedLabel(st.simSpeed),
+               st.simSpeed > 1.01f || st.simSpeed < 0.99f, false, 0.94f,
+               "Cycle global simulation speed multiplier (0.25x - 4x).")) {
         st.cycleSimSpeedRequested = true;
     }
-    cx += 54.0f;
-    slider(r, st, 100, cx, 7.0f, 84.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.2fx");
-    cx += 96.0f;
+    cx += 38.0f;
+    slider(r, st, 100, cx, 7.0f, 66.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.1fx",
+           "Fine-tune rate within the active time regime.");
+    cx += 76.0f;
 
-    // 8 Diagnostic View Lenses
-    for (uint32_t i = 0; i < kLensCount; ++i) {
-        ViewLens l = ViewLens(i);
-        const char* nm = lensName(l).data();
-        float bw = 52.0f;
-        if (cx + bw > viewW - 460.0f) break; // keep clear room for right action buttons + backend badge
-        if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 1.0f)) {
-            st.activeLens = l;
-        }
-        cx += bw + 4.0f;
-    }
-
-    // Right Action Buttons
-    float rx = viewW - 10.0f;
+    // Right action buttons (laid out right-to-left first so we know exact lens budget)
+    float rx = viewW - 8.0f;
     char cfgLabel[32];
-    std::snprintf(cfgLabel, sizeof(cfgLabel), "CFG [%s]", st.config.activeBackendLabel.c_str());
-    float cfgW = std::max(72.0f, r.measureText(0.95f, cfgLabel) + 14.0f);
+    std::snprintf(cfgLabel, sizeof(cfgLabel), "CFG[%s]", st.config.activeBackendLabel.c_str());
+    float cfgW = std::max(64.0f, r.measureText(0.90f, cfgLabel) + 10.0f);
     rx -= cfgW;
-    if (button(r, st, rx, 8.0f, cfgW, 28.0f, cfgLabel, modalOpen, false, 0.95f)) {
+    if (button(r, st, rx, 8.0f, cfgW, 28.0f, cfgLabel, st.config.open, false, 0.90f,
+               "Open Settings (F10).")) {
         st.openConfigRequested = true;
     }
-    rx -= 50.0f;
-    if (button(r, st, rx, 8.0f, 46.0f, 28.0f, "LOAD", false, true, 1.02f)) {
+    rx -= 40.0f;
+    if (button(r, st, rx, 8.0f, 37.0f, 28.0f, "HELP", st.help.open, true, 0.90f,
+               "Open Field Guide & science docs (F1).")) {
+        st.help.open = !st.help.open;
+    }
+    rx -= 48.0f;
+    if (button(r, st, rx, 8.0f, 45.0f, 28.0f, st.toggles.globeView ? "GLOBE" : "FLAT",
+               st.toggles.globeView, true, 0.90f,
+               "Switch between 2D Flat map and 3D Globe view (G).")) {
+        st.toggleGlobeRequested = true;
+    }
+    rx -= 39.0f;
+    if (button(r, st, rx, 8.0f, 36.0f, 28.0f, "LOAD", false, true, 0.90f,
+               "Load saved snapshot (F9).")) {
         st.loadRequested = true;
     }
-    rx -= 50.0f;
-    if (button(r, st, rx, 8.0f, 46.0f, 28.0f, "SAVE", false, true, 1.02f)) {
+    rx -= 39.0f;
+    if (button(r, st, rx, 8.0f, 36.0f, 28.0f, "SAVE", false, true, 0.90f,
+               "Save world snapshot (F5).")) {
         st.saveRequested = true;
     }
-    rx -= 62.0f;
-    if (button(r, st, rx, 8.0f, 58.0f, 28.0f, "NEW MAP", false, false, 1.02f)) {
+    rx -= 35.0f;
+    if (button(r, st, rx, 8.0f, 32.0f, 28.0f, "NEW", false, false, 0.90f,
+               "Generate new random planet (R).")) {
         st.regenerateRequested = true;
     }
-    rx -= 54.0f;
-    if (button(r, st, rx, 8.0f, 50.0f, 28.0f, "SLICE", st.toggles.sliceOpen, true, 1.02f)) {
+    rx -= 43.0f;
+    if (button(r, st, rx, 8.0f, 40.0f, 28.0f, "SLICE", st.toggles.sliceOpen, true, 0.90f,
+               "Toggle crust cross-section drawer (Tab).")) {
         st.toggles.sliceOpen = !st.toggles.sliceOpen;
     }
-    rx -= 64.0f;
-    if (button(r, st, rx, 8.0f, 60.0f, 28.0f, "CLIMATE", st.toggles.climatePanelOpen, true, 1.02f)) {
+    rx -= 39.0f;
+    if (button(r, st, rx, 8.0f, 36.0f, 28.0f, "CLIM", st.toggles.climatePanelOpen, true, 0.90f,
+               "Toggle climate & auto-disaster drawer (C).")) {
         st.toggles.climatePanelOpen = !st.toggles.climatePanelOpen;
     }
-    rx -= 68.0f;
-    if (button(r, st, rx, 8.0f, 64.0f, 28.0f, "BLUEPRNT", false, true, 0.95f)) {
+    rx -= 31.0f;
+    if (button(r, st, rx, 8.0f, 28.0f, 28.0f, "BP", false, true, 0.92f,
+               "Open World Blueprint Editor to draw plates & hotspots.")) {
         st.openBlueprintRequested = true;
     }
 
+    // All 9 Diagnostic View Lenses (1..9) fill cleanly between cx and rx - 6
+    const float lensLimit = rx - 6.0f;
+    for (uint32_t i = 0; i < kLensCount; ++i) {
+        ViewLens l = ViewLens(i);
+        const char* nm = lensName(l).data();
+        float bw = std::max(34.0f, r.measureText(0.90f, nm) + 9.0f);
+        if (cx + bw > lensLimit) break;
+        if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 0.90f, lensTooltip(l))) {
+            st.activeLens = l;
+        }
+        cx += bw + 3.0f;
+    }
+
     // ------------------------------------------------------------------
-    // 2. LEFT TOOL RAIL — God-Mode Brushes & Layer Toggles
+    // 2. LEFT TOOL RAIL — Terrain Brushes, Disasters & Overlays
     // ------------------------------------------------------------------
-    const float railW = 148.0f;
+    const float railW = 158.0f;
     const float railX = 10.0f;
     const float railY = topH + 10.0f;
-    const float railH = std::min(viewH - railY - 12.0f, 478.0f);
+#if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
+    const float bh = 25.0f;
+    const float step = 27.0f;
+#else
+    const float bh = 22.0f;
+    const float step = 24.0f;
+#endif
+    const float estRailH = 22.0f + float(kTerrainBrushCount) * step + 22.0f + 4.0f * step + 148.0f;
+    const float railH = std::min(viewH - railY - 10.0f, estRailH);
 
     r.pushRect(railX, railY, railW, railH, kBgPanel);
     r.pushRectOutline(railX, railY, railW, railH, 1.0f, kBorder);
@@ -497,60 +818,92 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         st.wantCaptureMouse = true;
     }
 
-    float ty = railY + 10.0f;
-    r.pushText(railX + 10.0f, ty, 1.15f, kTextMuted, "SANDBOX TOOLS");
-    ty += 16.0f;
+    float ty = railY + 8.0f;
+    r.pushText(railX + 8.0f, ty, 1.05f, kTextMuted, "SANDBOX TOOLS");
+    ty += 14.0f;
 
-    for (uint32_t i = 0; i < kBrushCount; ++i) {
+    const float qW = 18.0f;
+    const float mainBW = railW - 14.0f - qW - 3.0f;
+
+    for (uint32_t i = 0; i < kTerrainBrushCount; ++i) {
         BrushTool bt = BrushTool(i);
-#if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
-        const float bh = 30.0f;
-        const float step = 33.0f;
-#else
-        const float bh = 24.0f;
-        const float step = 27.0f;
-#endif
-        if (button(r, st, railX + 8.0f, ty, railW - 16.0f, bh, brushName(bt).data(),
-                   st.activeBrush == bt, i == 0, 1.05f)) {
+        if (button(r, st, railX + 7.0f, ty, mainBW, bh, brushName(bt).data(),
+                   st.activeBrush == bt, i == 0, 0.94f, brushTooltip(bt))) {
             st.activeBrush = bt;
         }
+        helpChip(r, st, railX + 7.0f + mainBW + 3.0f, ty, qW, bh, brushTooltip(bt));
+        ty += step;
+    }
+
+    ty += 5.0f;
+    r.pushRect(railX + 7.0f, ty - 2.0f, railW - 14.0f, 1.0f, kBorder);
+    ty += 3.0f;
+    r.pushText(railX + 8.0f, ty, 1.05f, kHazardRed, "DISASTERS");
+    ty += 14.0f;
+
+    for (uint32_t i = kTerrainBrushCount; i < kBrushCount; ++i) {
+        BrushTool bt = BrushTool(i);
+        bool active = (st.activeBrush == bt);
+        float bx = railX + 7.0f;
+        bool hov = hit(st.mouseX, st.mouseY, bx, ty, mainBW, bh);
+        if (hov) {
+            st.wantCaptureMouse = true;
+            st.tooltipText = brushTooltip(bt);
+            st.tooltipAnchorX = bx;
+            st.tooltipAnchorY = ty + bh + 4.0f;
+        }
+        r.pushRect(bx, ty, mainBW, bh, active ? kHazardBg : (hov ? kBtnHover : kBtnIdle));
+        r.pushRectOutline(bx, ty, mainBW, bh, 1.0f, active ? kHazardRed : (hov ? kHazardRed : kBorder));
+        float tw = r.measureText(0.95f, brushName(bt).data());
+        float th = float(FontAtlasData::kGlyphH) * 0.95f;
+        r.pushText(bx + (mainBW - tw) * 0.5f, ty + (bh - th) * 0.5f, 0.95f,
+                   active ? kHazardRed : kText, brushName(bt).data());
+        if (hov && st.mousePressed) st.activeBrush = bt;
+
+        helpChip(r, st, bx + mainBW + 3.0f, ty, qW, bh, brushTooltip(bt));
         ty += step;
     }
 
     ty += 6.0f;
-    slider(r, st, 200, railX + 10.0f, ty, railW - 20.0f, "RADIUS", st.brushRadius, 0.01f, 0.16f, "%.2f");
-    ty += 34.0f;
-    slider(r, st, 201, railX + 10.0f, ty, railW - 20.0f, "STRENGTH", st.brushStrength, 0.05f, 1.00f, "%.2f");
-    ty += 36.0f;
+    slider(r, st, 200, railX + 8.0f, ty, railW - 16.0f, "RADIUS", st.brushRadius, 0.01f, 0.16f, "%.2f",
+           "World-space brush or disaster trigger radius.");
+    ty += 31.0f;
+    slider(r, st, 201, railX + 8.0f, ty, railW - 16.0f, "STRENGTH", st.brushStrength, 0.05f, 1.00f, "%.2f",
+           "Intensity of sculpting or disaster energy injection.");
+    ty += 33.0f;
 
-    r.pushRect(railX + 8.0f, ty - 4.0f, railW - 16.0f, 1.0f, kBorder);
-    ty += 4.0f;
-    r.pushText(railX + 10.0f, ty, 1.15f, kTextMuted, "OVERLAYS");
-    ty += 16.0f;
+    r.pushRect(railX + 7.0f, ty - 3.0f, railW - 14.0f, 1.0f, kBorder);
+    ty += 3.0f;
+    r.pushText(railX + 8.0f, ty, 1.0f, kTextMuted, "OVERLAYS");
+    ty += 13.0f;
 
-    float halfW = (railW - 20.0f) * 0.5f;
-    if (button(r, st, railX + 8.0f, ty, halfW, 22.0f, "CLOUDS", st.toggles.clouds, true, 1.0f)) {
+    float halfW = (railW - 18.0f) * 0.5f;
+    if (button(r, st, railX + 7.0f, ty, halfW, 21.0f, "CLOUDS", st.toggles.clouds, true, 0.92f,
+               "Toggle volumetric clouds & ash plumes.")) {
         st.toggles.clouds = !st.toggles.clouds;
     }
-    if (button(r, st, railX + 12.0f + halfW, ty, halfW, 22.0f, "WINDS", st.toggles.windArrows, true, 1.0f)) {
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 21.0f, "WINDS", st.toggles.windArrows, true, 0.92f,
+               "Toggle animated atmospheric wind vector arrows.")) {
         st.toggles.windArrows = !st.toggles.windArrows;
     }
-    ty += 26.0f;
-    if (button(r, st, railX + 8.0f, ty, halfW, 22.0f, "FAULTS", st.toggles.plateBoundaries, true, 1.0f)) {
+    ty += 24.0f;
+    if (button(r, st, railX + 7.0f, ty, halfW, 21.0f, "FAULTS", st.toggles.plateBoundaries, true, 0.92f,
+               "Toggle coherent tectonic plate boundary overlay.")) {
         st.toggles.plateBoundaries = !st.toggles.plateBoundaries;
     }
-    if (button(r, st, railX + 12.0f + halfW, ty, halfW, 22.0f, "GRID", st.toggles.gridLines, true, 1.0f)) {
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 21.0f, "GRID", st.toggles.gridLines, true, 0.92f,
+               "Toggle latitude/longitude graticule & equator line.")) {
         st.toggles.gridLines = !st.toggles.gridLines;
     }
 
     // ------------------------------------------------------------------
-    // 3. RIGHT COLLAPSIBLE CLIMATE DRAWER
+    // 3. RIGHT COLLAPSIBLE CLIMATE & AUTO-DISASTER DRAWER
     // ------------------------------------------------------------------
     if (st.toggles.climatePanelOpen) {
         const float cw = 216.0f;
         const float cxp = viewW - cw - 10.0f;
         const float cyp = topH + 10.0f;
-        const float ch = 264.0f;
+        const float ch = 294.0f;
 
         r.pushRect(cxp, cyp, cw, ch, kBgPanel);
         r.pushRectOutline(cxp, cyp, cw, ch, 1.0f, kBorder);
@@ -559,14 +912,29 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         }
 
         float sy = cyp + 10.0f;
-        r.pushText(cxp + 10.0f, sy, 1.15f, kCyan, "PLANETARY FORCING");
-        sy += 20.0f;
-        slider(r, st, 300, cxp + 10.0f, sy, cw - 20.0f, "AXIAL TILT",   st.climate.axialTiltDeg,    0.0f, 45.0f, "%.1f deg"); sy += 36.0f;
-        slider(r, st, 301, cxp + 10.0f, sy, cw - 20.0f, "SOLAR LUM",    st.climate.solarLuminosity, 0.7f, 1.35f, "%.2fx");    sy += 36.0f;
-        slider(r, st, 302, cxp + 10.0f, sy, cw - 20.0f, "CO2 / GHG",    st.climate.greenhouseCO2,   0.3f, 3.00f, "%.2fx");    sy += 36.0f;
-        slider(r, st, 303, cxp + 10.0f, sy, cw - 20.0f, "SEA LEVEL",    st.climate.seaLevelOffset, -1.5f, 1.50f, "%+.2f km"); sy += 36.0f;
-        slider(r, st, 304, cxp + 10.0f, sy, cw - 20.0f, "EROSION",      st.climate.erosionRate,     0.0f, 3.00f, "%.2fx");    sy += 36.0f;
-        slider(r, st, 305, cxp + 10.0f, sy, cw - 20.0f, "TECTONICS",    st.climate.tectonicScale,   0.0f, 3.00f, "%.2fx");
+        r.pushText(cxp + 10.0f, sy, 1.1f, kCyan, "PLANETARY FORCING");
+        sy += 19.0f;
+        slider(r, st, 300, cxp + 10.0f, sy, cw - 20.0f, "AXIAL TILT", st.climate.axialTiltDeg, 0.0f, 45.0f, "%.1f deg",
+               "Controls seasonal strength & ITCZ latitude swing."); sy += 35.0f;
+        slider(r, st, 301, cxp + 10.0f, sy, cw - 20.0f, "SOLAR LUM",  st.climate.solarLuminosity, 0.7f, 1.35f, "%.2fx",
+               "Incoming solar energy driving global temperature."); sy += 35.0f;
+        slider(r, st, 302, cxp + 10.0f, sy, cw - 20.0f, "CO2 / GHG",  st.climate.greenhouseCO2, 0.3f, 3.00f, "%.2fx",
+               "Greenhouse warming & CO2 vegetation fertilization."); sy += 35.0f;
+        slider(r, st, 303, cxp + 10.0f, sy, cw - 20.0f, "SEA LEVEL",  st.climate.seaLevelOffset, -1.5f, 1.50f, "%+.2f km",
+               "Raise or drop global ocean baseline relative to land."); sy += 35.0f;
+        slider(r, st, 304, cxp + 10.0f, sy, cw - 20.0f, "EROSION",    st.climate.erosionRate, 0.0f, 3.00f, "%.2fx",
+               "Hydraulic, glacial & thermal weathering speed."); sy += 35.0f;
+        slider(r, st, 305, cxp + 10.0f, sy, cw - 20.0f, "TECTONICS",  st.climate.tectonicScale, 0.0f, 3.00f, "%.2fx",
+               "Global tectonic plate drift & orogeny multiplier."); sy += 38.0f;
+
+        if (button(r, st, cxp + 10.0f, sy, cw - 42.0f, 24.0f,
+                   st.climate.autoDisasters ? "AUTO DISASTERS: ON" : "AUTO DISASTERS: OFF",
+                   st.climate.autoDisasters, false, 0.94f,
+                   "Allow natural eruptions, quakes, tsunamis & cyclones to spawn automatically.")) {
+            st.climate.autoDisasters = !st.climate.autoDisasters;
+        }
+        helpChip(r, st, cxp + cw - 28.0f, sy, 18.0f, 24.0f,
+                 "Natural hazards spawn from real magma, fault stress & warm tropical ocean lows.");
     }
 
     // ------------------------------------------------------------------
@@ -583,9 +951,8 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         char sliceHdr[96];
         std::snprintf(sliceHdr, sizeof(sliceHdr), "CRUST CROSS-SECTION  |  %.0f KM  |  A (AMBER) -> B (CYAN)",
                       st.sliceLengthKm);
-        r.pushText(sr.x + 8.0f, sr.y - 16.0f, 1.15f, kCyan, sliceHdr);
+        r.pushText(sr.x + 8.0f, sr.y - 16.0f, 1.08f, kCyan, sliceHdr);
 
-        // Depth scale ticks along left edge of slice
         const char* depthLabels[5] = { "+14", "  0", "-25", "-50", "-100" };
         const float depthFrac[5]   = { 0.03f, 0.11f, 0.29f, 0.48f, 0.85f };
         for (int i = 0; i < 5; ++i) {
@@ -594,7 +961,6 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
             r.pushText(sr.x + 5.0f, ly + 2.0f, 1.0f, kText, depthLabels[i]);
         }
 
-        // Compact strata legend on right side of header
         float lx = sr.x + sr.w - 308.0f;
         if (lx > sr.x + 360.0f) {
             struct Leg { const char* name; HudColor c; };
@@ -614,20 +980,20 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
 
     // ------------------------------------------------------------------
-    // 5. CURSOR TELEMETRY CHIP
+    // 5. CURSOR TELEMETRY CHIP (includes Flora, Ash & Active Hazard)
     // ------------------------------------------------------------------
     if (tel.valid) {
         float cw = 216.0f;
-        float ch = 76.0f;
+        float ch = 92.0f;
         float tx = viewW - cw - 10.0f;
-        float ty2 = st.toggles.climatePanelOpen ? (topH + 284.0f) : (topH + 10.0f);
+        float ty2 = st.toggles.climatePanelOpen ? (topH + 314.0f) : (topH + 10.0f);
         r.pushRect(tx, ty2, cw, ch, kBgPanel);
         r.pushRectOutline(tx, ty2, cw, ch, 1.0f, kBorder);
 
         float lonDeg = (tel.u - 0.5f) * 360.0f;
         float latDeg = (0.5f - tel.v) * 180.0f;
 
-        char l1[64], l2[64], l3[64], l4[64];
+        char l1[64], l2[64], l3[64], l4[64], l5[64];
         std::snprintf(l1, sizeof(l1), "%+06.1fE %+05.1fN  P%02u", lonDeg, latDeg, tel.plateId);
         std::snprintf(l2, sizeof(l2), "ELV %+5.2fkm  %s", tel.elevationKm, biomeName(tel.biomeId).data());
         std::snprintf(l3, sizeof(l3), "TMP %+5.1fC  RN %02.0f%%  IC %02.0f%%",
@@ -635,34 +1001,79 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         std::snprintf(l4, sizeof(l4), "C:%4.1f O:%3.1f S:%3.1fkm",
                       tel.continentalKm, tel.oceanicKm, tel.sedimentKm);
 
-        r.pushText(tx + 8.0f, ty2 + 8.0f,  1.05f, kCyan, l1);
-        r.pushText(tx + 8.0f, ty2 + 24.0f, 1.05f, kText, l2);
-        r.pushText(tx + 8.0f, ty2 + 40.0f, 1.05f, kTextMuted, l3);
-        r.pushText(tx + 8.0f, ty2 + 56.0f, 1.05f, kAmber, l4);
+        HudColor hazCol = kGreen;
+        if (tel.seismic > 0.25f) {
+            std::snprintf(l5, sizeof(l5), "FLR %2.0f%% ASH %2.0f%% | QUAKE", tel.flora * 100.0f, tel.ash * 100.0f);
+            hazCol = kHazardRed;
+        } else if (std::fabs(tel.waveHeight) > 0.20f) {
+            std::snprintf(l5, sizeof(l5), "FLR %2.0f%% ASH %2.0f%% | SURGE", tel.flora * 100.0f, tel.ash * 100.0f);
+            hazCol = kCyan;
+        } else if (tel.cyclone > 0.20f) {
+            std::snprintf(l5, sizeof(l5), "FLR %2.0f%% ASH %2.0f%% | STORM", tel.flora * 100.0f, tel.ash * 100.0f);
+            hazCol = kAmber;
+        } else {
+            std::snprintf(l5, sizeof(l5), "FLR %2.0f%%  ASH %2.0f%%", tel.flora * 100.0f, tel.ash * 100.0f);
+        }
+
+        r.pushText(tx + 8.0f, ty2 + 8.0f,  1.02f, kCyan, l1);
+        r.pushText(tx + 8.0f, ty2 + 24.0f, 1.02f, kText, l2);
+        r.pushText(tx + 8.0f, ty2 + 40.0f, 1.02f, kTextMuted, l3);
+        r.pushText(tx + 8.0f, ty2 + 56.0f, 1.02f, kAmber, l4);
+        r.pushText(tx + 8.0f, ty2 + 72.0f, 1.02f, hazCol, l5);
     }
 
     // ------------------------------------------------------------------
-    // 6. TOAST NOTIFICATION
+    // 6. TOAST & CLICKABLE DISASTER EVENT ALERT BANNER
     // ------------------------------------------------------------------
+    float bannerY = topH + 12.0f;
     if (st.toastTimer > 0.0f && !st.toastMsg.empty()) {
         float alpha = std::clamp(st.toastTimer, 0.0f, 1.0f);
-        float tw = r.measureText(1.25f, st.toastMsg) + 28.0f;
+        float tw = r.measureText(1.15f, st.toastMsg) + 24.0f;
         float tx = (viewW - tw) * 0.5f;
-        float ty3 = topH + 14.0f;
-        r.pushRect(tx, ty3, tw, 28.0f, { 0.043f, 0.071f, 0.094f, 0.90f * alpha });
-        r.pushRectOutline(tx, ty3, tw, 28.0f, 1.0f, { 0.941f, 0.659f, 0.235f, alpha });
-        r.pushText(tx + 14.0f, ty3 + 9.0f, 1.25f, { 0.941f, 0.659f, 0.235f, alpha }, st.toastMsg);
+        r.pushRect(tx, bannerY, tw, 26.0f, { 0.043f, 0.071f, 0.094f, 0.90f * alpha });
+        r.pushRectOutline(tx, bannerY, tw, 26.0f, 1.0f, { 0.941f, 0.659f, 0.235f, alpha });
+        r.pushText(tx + 12.0f, bannerY + 8.0f, 1.15f, { 0.941f, 0.659f, 0.235f, alpha }, st.toastMsg);
+        bannerY += 32.0f;
     }
 
-    // Restore pointer state for F10 modal overlay on top
+    if (st.hasEventToast && st.eventToastTimer > 0.0f) {
+        float alpha = std::clamp(st.eventToastTimer, 0.0f, 1.0f);
+        float lon = (st.activeEvent.u - 0.5f) * 360.0f;
+        float lat = (0.5f - st.activeEvent.v) * 180.0f;
+        char evText[128];
+        std::snprintf(evText, sizeof(evText), "ALERT: %s  (%+04.0fE %+03.0fN)  [FOCUS]",
+                      st.activeEvent.label.c_str(), lon, lat);
+        float bw = r.measureText(1.05f, evText) + 24.0f;
+        float bx = (viewW - bw) * 0.5f;
+        bool hov = hit(st.mouseX, st.mouseY, bx, bannerY, bw, 26.0f);
+        if (hov) st.wantCaptureMouse = true;
+        HudColor accent = (st.activeEvent.kind == DisasterKind::Tsunami) ? kCyan :
+                          (st.activeEvent.kind == DisasterKind::Cyclone) ? kAmber : kHazardRed;
+        r.pushRect(bx, bannerY, bw, 26.0f, { 0.08f, 0.04f, 0.04f, (hov ? 0.98f : 0.90f) * alpha });
+        r.pushRectOutline(bx, bannerY, bw, 26.0f, 1.0f, { accent.r, accent.g, accent.b, alpha });
+        r.pushText(bx + 12.0f, bannerY + 8.5f, 1.05f, { accent.r, accent.g, accent.b, alpha }, evText);
+        if (hov && st.mousePressed) {
+            st.jumpToEventRequested = true;
+            st.jumpToU = st.activeEvent.u;
+            st.jumpToV = st.activeEvent.v;
+        }
+    }
+
+    // Restore pointer state for active modal overlays
     if (modalOpen) {
         st.mouseX = origMX;
         st.mouseY = origMY;
         st.mousePressed = origPressed;
-        drawConfigCard(r, viewW, viewH, st, false);
+        if (st.config.open && !st.help.open) {
+            drawConfigCard(r, viewW, viewH, st, false);
+        }
+        if (st.help.open) {
+            drawHelpModal(r, viewW, viewH, st.help, origMX, origMY, origPressed, st.wantCaptureMouse);
+        }
+    } else if (!st.tooltipText.empty()) {
+        drawTooltip(r, viewW, viewH, st.tooltipAnchorX, st.tooltipAnchorY, st.tooltipText);
     }
 
-    // Reset edge-trigger flags after UI evaluation
     st.mousePressed = false;
     st.mouseReleased = false;
 }

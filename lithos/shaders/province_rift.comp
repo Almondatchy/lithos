@@ -1,0 +1,247 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only resources (sampler 0, then readonly storage textures 1..5)
+layout(set = 0, binding = 0) uniform sampler2D texBlueprint;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 2, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inMantle;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inProvince;
+
+// Set 1: Write-only storage textures 0..3
+layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
+layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
+layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D outProvince;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+const float PI = 3.14159265359;
+
+uint hashU(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float hash21(vec2 p, uint seed) {
+    uvec2 q = uvec2(ivec2(floor(p)) + 32768);
+    uint h = hashU(q.x * 1973u + q.y * 9277u + seed * 26699u);
+    return float(h & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+float periodicNoise(vec2 p, float periodX, uint seed) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float x0 = mod(i.x, periodX);
+    float x1 = mod(i.x + 1.0, periodX);
+    return mix(
+        mix(hash21(vec2(x0, i.y), seed), hash21(vec2(x1, i.y), seed), f.x),
+        mix(hash21(vec2(x0, i.y + 1.0), seed), hash21(vec2(x1, i.y + 1.0), seed), f.x),
+        f.y
+    );
+}
+
+float coneFbm(vec2 uv, float freqX, uint seed) {
+    float val = 0.0, amp = 0.5, fx = freqX;
+    for (int i = 0; i < 4; ++i) {
+        val += amp * periodicNoise(vec2(uv.x * fx, uv.y * (fx * 0.5)), fx, seed + uint(i) * 1013u);
+        fx *= 2.0;
+        amp *= 0.5;
+    }
+    return val;
+}
+
+float sphereWrapDist(vec2 a, vec2 b) {
+    float du = abs(a.x - b.x);
+    du = min(du, 1.0 - du);
+    float midLat = (0.5 * (a.y + b.y) - 0.5) * PI;
+    float latScale = max(0.28, cos(midLat));
+    float dx = du * 2.0 * latScale;
+    float dy = (a.y - b.y);
+    return sqrt(dx * dx + dy * dy);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    vec4 crust = imageLoad(inCrust, gid);
+    vec4 tect  = imageLoad(inTectonic, gid);
+    vec4 mant  = imageLoad(inMantle, gid);
+    vec4 prov  = imageLoad(inProvince, gid);
+
+    // 1. Seed mode (dtGeo < -0.5)
+    if (u.timeInfo.x < -0.5) {
+        vec4 p = vec4(0.0, 0.0, 0.0, 0.5);
+        if (u.extra.y > 0.5) {
+            ivec2 bpSize = textureSize(texBlueprint, 0);
+            int bpW = bpSize.x;
+            int bpH = bpSize.y / 3;
+            vec2 dp = vec2(uv.x * float(bpW) - 0.5, uv.y * float(bpH) - 0.5);
+            ivec2 di = ivec2(floor(dp));
+            vec2 df = fract(dp);
+            int x0 = (di.x % bpW + bpW) % bpW;
+            int x1 = (x0 + 1) % bpW;
+            int y0 = clamp(di.y, 0, bpH - 1) + 2 * bpH;
+            int y1 = clamp(di.y + 1, 0, bpH - 1) + 2 * bpH;
+            vec4 d00 = texelFetch(texBlueprint, ivec2(x0, y0), 0);
+            vec4 d10 = texelFetch(texBlueprint, ivec2(x1, y0), 0);
+            vec4 d01 = texelFetch(texBlueprint, ivec2(x0, y1), 0);
+            vec4 d11 = texelFetch(texBlueprint, ivec2(x1, y1), 0);
+            vec4 pd = mix(mix(d00, d10, df.x), mix(d01, d11, df.x), df.y);
+            if (pd.a > 0.002) {
+                p = vec4(clamp(pd.r, 0.0, 1.0), clamp(pd.g, 0.0, 1.0), clamp(pd.b * 6.0, 0.0, 6.0), 0.12);
+            }
+        } else {
+            if (tect.w > 0.30 && tect.z < 0.05 && crust.x > 1.0) p.x = clamp((tect.w - 0.25) * 1.15, 0.0, 1.0);
+            if (tect.y > 0.25 && crust.w < 0.2 && tect.z > 0.08)   p.y = clamp(tect.y * 0.85, 0.0, 1.0);
+            if (mant.x > 0.72 && crust.x > 10.0) {
+                p.z = clamp((mant.x - 0.72) * 14.0, 0.0, 4.5);
+                p.w = 0.18;
+            }
+        }
+        imageStore(outCrust, gid, crust);
+        imageStore(outTectonic, gid, tect);
+        imageStore(outMantle, gid, mant);
+        imageStore(outProvince, gid, p);
+        return;
+    }
+
+    // 2. Brush mode for VolcanicArc(16), RiftZone(17), IgneousProvince(18)
+    uint brushActive = floatBitsToUint(u.brush1.y);
+    uint tool        = floatBitsToUint(u.brush1.x) & 0xFFu;
+    if (u.timeInfo.x <= 0.00001 && brushActive != 0u && tool >= 16u && tool <= 18u) {
+        vec2 bp = u.brush0.xy;
+        float dist = sphereWrapDist(uv, bp);
+        float r = max(0.005, u.brush0.z);
+        if (dist < r) {
+            float t = 1.0 - dist / r;
+            float falloff = t * t * (3.0 - 2.0 * t);
+            float str = u.brush0.w * falloff;
+            float signDir = (u.extra.x > 0.5) ? -1.0 : 1.0;
+
+            if (tool == 16u) {
+                if (signDir > 0.0) {
+                    prov.x = clamp(prov.x + str * 0.75, 0.0, 1.0);
+                    prov.w = mix(prov.w, 0.05, str * 0.5);
+                    tect.w = clamp(tect.w + str * 0.62, 0.0, 1.5);
+                    mant.x = clamp(mant.x + str * 0.35, 0.0, 1.4);
+                    float cone = coneFbm(uv, 28.0, u.gridInfo.w + 823u);
+                    crust.w = clamp(crust.w + str * (0.25 + 0.55 * cone), -10.5, 9.0);
+                    if (crust.x > 1.0) crust.x = clamp(crust.x + str * 1.4, 0.0, 72.0);
+                } else {
+                    prov.x = max(0.0, prov.x - str * 0.75);
+                }
+            } else if (tool == 17u) {
+                if (signDir > 0.0) {
+                    float rn = dist / r;
+                    prov.y = clamp(prov.y + str * 0.78, 0.0, 1.0);
+                    prov.w = mix(prov.w, 0.04, str * 0.5);
+                    mant.x = clamp(mant.x + str * 0.42, 0.0, 1.4);
+                    tect.w = clamp(tect.w + str * 0.48, 0.0, 1.4);
+                    if (rn < 0.52) {
+                        float graben = (1.0 - rn / 0.52) * str;
+                        crust.x = max(0.0, crust.x - graben * 4.5);
+                        crust.w = clamp(crust.w - graben * 0.72, -10.5, 9.0);
+                    } else {
+                        float shoulder = sin(((rn - 0.52) / 0.48) * PI) * str;
+                        crust.w = clamp(crust.w + shoulder * 0.45, -10.5, 9.0);
+                    }
+                } else {
+                    prov.y = max(0.0, prov.y - str * 0.75);
+                }
+            } else if (tool == 18u) {
+                if (signDir > 0.0) {
+                    prov.z = clamp(prov.z + str * 2.2, 0.0, 6.0);
+                    prov.w = mix(prov.w, 0.01, str * 0.85);
+                    crust.w = clamp(crust.w + str * 0.35, -10.5, 9.0);
+                    if (crust.x > 1.0) crust.x = clamp(crust.x + str * 1.8, 0.0, 72.0);
+                    else crust.y = clamp(crust.y + str * 1.2, 2.0, 12.0);
+                    tect.w = clamp(tect.w + str * 0.65, 0.0, 1.5);
+                    mant.x = clamp(mant.x + str * 0.45, 0.0, 1.5);
+                } else {
+                    prov.z = max(0.0, prov.z - str * 2.5);
+                }
+            }
+        }
+        imageStore(outCrust, gid, crust);
+        imageStore(outTectonic, gid, tect);
+        imageStore(outMantle, gid, mant);
+        imageStore(outProvince, gid, prov);
+        return;
+    }
+
+    // 3. Geological Stage 2B mode (dtGeo > 0)
+    float dtGeo = u.timeInfo.x * u.climate1.y;
+    if (dtGeo > 1e-6) {
+        vec4 clim = imageLoad(inClimate, gid);
+        float precip = clim.y;
+        float tempC  = clim.x;
+
+        prov.w = clamp(prov.w + dtGeo * 0.06, 0.0, 1.0);
+
+        if (tect.w > 0.48 && tect.y > 0.25) {
+            prov.x = clamp(prov.x + dtGeo * 0.14, 0.0, 1.0);
+            prov.w = min(prov.w, 0.20);
+        }
+        if (prov.x > 0.05) {
+            tect.w = clamp(tect.w + prov.x * dtGeo * 0.35, 0.0, 1.45);
+            if (prov.x > 0.35 && crust.w - u.climate0.w > -1.5) {
+                crust.x = clamp(crust.x + prov.x * dtGeo * 0.45, 0.0, 72.0);
+            }
+            prov.x = max(0.0, prov.x - dtGeo * ((tect.y > 0.15) ? 0.015 : 0.06));
+        }
+
+        if (prov.y > 0.06) {
+            float rRate = prov.y * dtGeo;
+            mant.x = clamp(mant.x + rRate * 0.28, 0.0, 1.4);
+            tect.w = clamp(tect.w + rRate * 0.40, 0.0, 1.4);
+            if (crust.x > 0.5) {
+                crust.x = max(0.0, crust.x - rRate * 3.4);
+                crust.w = clamp(crust.w - rRate * 0.58, -10.5, 9.0);
+            }
+            if (crust.x < 4.5 && (crust.w - u.climate0.w) < -0.15) {
+                float birth = clamp(rRate * 1.6, 0.05, 0.45);
+                crust.x = mix(crust.x, 0.0, birth);
+                crust.y = clamp(mix(crust.y, 4.9 + prov.y * 0.7, birth), 3.6, 7.2);
+                mant.z  = mix(mant.z, 0.02, birth);
+                crust.w = mix(crust.w, -2.65, birth * 0.5);
+            }
+            prov.y = max(0.0, prov.y - dtGeo * 0.03);
+        }
+
+        if (prov.z > 0.01) {
+            if (prov.w < 0.22) {
+                tect.w = clamp(tect.w + (0.22 - prov.w) * prov.z * dtGeo * 0.35, 0.0, 1.45);
+                mant.x = clamp(mant.x + (0.22 - prov.w) * dtGeo * 0.25, 0.0, 1.4);
+            }
+            float weath = max(0.15, u.climate1.x) * (0.35 + precip * 0.9) * exp(clamp((tempC - 10.0) * 0.03, -1.0, 1.0));
+            prov.z = max(0.0, prov.z - dtGeo * 0.045 * weath);
+        }
+    }
+
+    imageStore(outCrust, gid, crust);
+    imageStore(outTectonic, gid, tect);
+    imageStore(outMantle, gid, mant);
+    imageStore(outProvince, gid, prov);
+}

@@ -44,10 +44,14 @@ public:
     void refreshVisualCache(const SimUniforms& uniforms);
     void updateSliceSample(const SimUniforms& uniforms);
 
-    // Non-blocking fenced 1x1 cursor readback
+    // Non-blocking fenced 1x1 cursor readback & global vitals reduction
     void requestCursorTelemetry(float u, float v, float seaLevelOffset);
     void pollCursorTelemetry();
     const CursorTelemetry& telemetry() const { return telemetry_; }
+
+    void requestPlanetVitals();
+    void pollPlanetVitals();
+    const PlanetVitals& vitals() const { return vitals_; }
 
     // Full binary snapshot save/load
     bool exportSnapshot(WorldSnapshot& outSnap, uint32_t seed, float timeMa, float seasonPhase,
@@ -68,6 +72,8 @@ public:
     const PingPongTex& flora() const { return flora_; }
     const PingPongTex& hazard() const { return hazard_; }
     const PingPongTex& hydro() const { return hydro_; }
+    const PingPongTex& province() const { return province_; }
+    const PingPongTex& ocean() const { return ocean_; }
     SDL_GPUTexture* normalBiome() const { return normalBiome_; }
     SDL_GPUBuffer* plateBuffer() const { return plateBuffer_; }
     SDL_GPUBuffer* sliceBuffer() const { return sliceBuffer_; }
@@ -77,6 +83,7 @@ private:
     bool createResources();
     void releaseResources();
     void generatePlatesCpu(uint32_t seed);
+    void seedProvinceAndOcean(const SimUniforms& uniforms, bool seedProvince, bool seedOcean);
 
     void downloadTextureBytes(SDL_GPUTexture* tex, uint32_t bytesPerPx, std::vector<uint8_t>& outBytes) const;
     void uploadTextureBytes(SDL_GPUTexture* tex, uint32_t bytesPerPx, const std::vector<uint8_t>& bytes) const;
@@ -93,11 +100,14 @@ private:
     SDL_GPUComputePipeline* pipeTectonics_ = nullptr;
     SDL_GPUComputePipeline* pipePlateHeal_ = nullptr;
     SDL_GPUComputePipeline* pipeIsostasy_ = nullptr;
+    SDL_GPUComputePipeline* pipeProvinceRift_ = nullptr;
     SDL_GPUComputePipeline* pipeWeather_ = nullptr;
+    SDL_GPUComputePipeline* pipeOcean_ = nullptr;
     SDL_GPUComputePipeline* pipeErosion_ = nullptr;
     SDL_GPUComputePipeline* pipeHydro_ = nullptr;
     SDL_GPUComputePipeline* pipeBioHazard_ = nullptr;
     SDL_GPUComputePipeline* pipeBiome_ = nullptr;
+    SDL_GPUComputePipeline* pipeVitals_ = nullptr;
     SDL_GPUComputePipeline* pipeSlice_ = nullptr;
 
     // GPU textures (ping-pong prev/curr for smooth temporal interpolation)
@@ -110,23 +120,31 @@ private:
     PingPongTex flora_;
     PingPongTex hazard_;
     PingPongTex hydro_;
+    PingPongTex province_;
+    PingPongTex ocean_;
     SDL_GPUTexture* plateScratch_ = nullptr;
     SDL_GPUTexture* normalBiome_ = nullptr;
 
     // GPU buffers & blueprint input texture
     SDL_GPUBuffer* plateBuffer_ = nullptr;
     SDL_GPUBuffer* sliceBuffer_ = nullptr;
+    SDL_GPUBuffer* vitalsBuffer_ = nullptr;
     SDL_GPUTexture* blueprintTex_ = nullptr;
     SDL_GPUSampler* blueprintSampler_ = nullptr;
     const WorldBlueprint* blueprint_ = nullptr;
 
-    // Async cursor readback
+    // Async cursor & vitals readback
     SDL_GPUTransferBuffer* cursorTB_ = nullptr;
     SDL_GPUFence* cursorFence_ = nullptr;
     float pendingU_ = 0.5f;
     float pendingV_ = 0.5f;
     float pendingSeaLevel_ = 0.0f;
+    float lastSeaLevelOffset_ = 0.0f;
     CursorTelemetry telemetry_{};
+
+    SDL_GPUTransferBuffer* vitalsTB_ = nullptr;
+    SDL_GPUFence* vitalsFence_ = nullptr;
+    PlanetVitals vitals_{};
 };
 
 } // namespace lithos

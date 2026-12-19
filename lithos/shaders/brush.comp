@@ -115,7 +115,7 @@ void main() {
     uint tool        = packedTool & 0xFFu;
     uint paintId     = min((packedTool >> 8u) & 0xFFu, 25u);
 
-    if (brushActive != 0u && tool != 0u) {
+    if (brushActive != 0u && tool != 0u && tool < 16u) {
         vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
         vec2 bp = u.brush0.xy;
         float dist = sphereWrapDist(uv, bp);

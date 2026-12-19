@@ -1,0 +1,121 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures 0..3
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inAtmo;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inNormalBiome;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inOcean;
+
+// Set 1: Write-only storage texture (R=currU, G=currV, B=sstAnomaly, A=upwelling)
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outOcean;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+vec2 wrapSphereUV(vec2 uv) {
+    float u = uv.x;
+    float v = uv.y;
+    if (v < 0.0) { v = min(0.9999, -v); u += 0.5; }
+    else if (v > 1.0) { v = max(0.0001, 2.0 - v); u += 0.5; }
+    u = fract(u + 10.0);
+    return vec2(u, v);
+}
+
+vec4 sampleOcean(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    return mix(
+        mix(imageLoad(inOcean, wrapSphere(i0, W, H)), imageLoad(inOcean, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inOcean, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inOcean, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
+        f.y
+    );
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float dtW = u.timeInfo.y;
+    float elev = imageLoad(inCrust, gid).w - u.climate0.w;
+    vec4 atmo = imageLoad(inAtmo, gid);
+
+    float sLat = (uv.y - 0.5) * PI;
+    float absLat = abs(sLat);
+    float cosLat = max(0.22, cos(sLat));
+    float corSign = (sLat >= 0.0) ? -1.0 : 1.0;
+
+    if (elev >= 0.0) {
+        imageStore(outOcean, gid, vec4(0.0));
+        return;
+    }
+
+    if (dtW <= 0.00001) {
+        float gyreZonal = -cos(absLat * 2.9) * 0.45;
+        float cu = clamp(atmo.x * 0.55 + gyreZonal, -1.2, 1.2);
+        float cv = clamp(atmo.y * 0.45 + sin(sLat * 4.0) * 0.12, -1.2, 1.2);
+        float sst = clamp(cos(sLat * 2.0) * 1.4, -6.0, 6.0);
+        imageStore(outOcean, gid, vec4(cu, cv, sst, 0.05));
+        return;
+    }
+
+    vec4 oC = imageLoad(inOcean, gid);
+    vec2 srcUV = wrapSphereUV(vec2(uv.x - oC.x * dtW * 0.008 / cosLat, uv.y - oC.y * dtW * 0.008));
+    vec4 oAdv = sampleOcean(srcUV, W, H);
+
+    float gyreDriveU = atmo.x * 0.72 - cos(absLat * 2.9) * 0.28;
+    float gyreDriveV = atmo.y * 0.62 + corSign * atmo.x * 0.22;
+    float rawU = mix(oAdv.x, gyreDriveU, clamp(dtW * 0.35, 0.0, 0.55));
+    float rawV = mix(oAdv.y, gyreDriveV, clamp(dtW * 0.35, 0.0, 0.55));
+
+    vec4 nb = imageLoad(inNormalBiome, gid);
+    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
+    vec2 gradE = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
+    float slopeMag = length(gradE);
+    float nextUpwell = oAdv.w * exp(-dtW * 0.45);
+    if (elev > -1.8 && slopeMag > 0.05) {
+        vec2 n = gradE / slopeMag;
+        float intoCoast = rawU * n.x + rawV * n.y;
+        if (intoCoast > 0.0) {
+            rawU -= n.x * intoCoast * 0.90;
+            rawV -= n.y * intoCoast * 0.90;
+        }
+        float offshore = max(0.0, -intoCoast);
+        nextUpwell = clamp(mix(oAdv.w, offshore * smoothstep(-2.2, -0.05, elev) * 1.4, clamp(dtW * 0.4, 0.0, 0.6)), 0.0, 1.0);
+    }
+
+    float nextCurU = clamp(rawU, -1.25, 1.25);
+    float nextCurV = clamp(rawV, -1.25, 1.25);
+    float polewardMove = -nextCurV * ((sLat >= 0.0) ? 1.0 : -1.0);
+    float eqGain = (1.0 - smoothstep(0.15, 1.15, absLat)) * 0.45;
+    float advSst = oAdv.z + (polewardMove * 3.8 + eqGain - nextUpwell * 6.2) * dtW * 0.25;
+    float nextSst = clamp(advSst * exp(-dtW * 0.14), -7.5, 7.5);
+
+    imageStore(outOcean, gid, vec4(nextCurU, nextCurV, nextSst, nextUpwell));
+}

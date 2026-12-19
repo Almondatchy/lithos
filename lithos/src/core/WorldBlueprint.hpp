@@ -70,14 +70,22 @@ public:
     //   A = isContinental (0 or 255)
     void packRgba8(std::vector<uint8_t>& outRgba) const;
 
-    // Optional stacked 512x512 RGBA8 upload for GPU genesis:
-    //   top half    (v in [0..0.5)): standard blueprint (plateId*8, borderMask, hotspot, isCont)
-    //   bottom half (v in [0.5..1)): Earth era detail (elev, ridge, ice, moist+valid>=1)
+    // Optional stacked 512x768 RGBA8 upload for GPU genesis:
+    //   band 0 (v in [0..1/3)):   standard blueprint (plateId*8, borderMask, hotspot, isCont)
+    //   band 1 (v in [1/3..2/3)): Earth era detail (elev, ridge, ice, moist+valid>=1)
+    //   band 2 (v in [2/3..1)):   Earth provinces (volcanicArc, riftZone, lipBasalt, valid>=1)
     void setEraDetail(std::vector<uint8_t> rgba512x256);
+    void setEraProvinceDetail(std::vector<uint8_t> rgba512x256);
+    void setPrebakedPlates(uint32_t count,
+                           const std::array<GpuPlate, kMaxPlates>& plates,
+                           std::vector<uint8_t> plateIds512x256,
+                           std::vector<uint8_t> borderMask512x256);
     void clearEraDetail();
     bool hasEraDetail() const { return hasEraDetail_ && eraDetailRgba_.size() == size_t(kBlueprintW) * size_t(kBlueprintH) * 4u; }
+    bool hasProvinceDetail() const { return hasProvinceDetail_ && provinceDetailRgba_.size() == size_t(kBlueprintW) * size_t(kBlueprintH) * 4u; }
     const std::vector<uint8_t>& eraDetailRgba() const { return eraDetailRgba_; }
-    void packRgba8Stacked(std::vector<uint8_t>& outRgba512x512) const;
+    const std::vector<uint8_t>& provinceDetailRgba() const { return provinceDetailRgba_; }
+    void packRgba8Stacked(std::vector<uint8_t>& outRgba512x768) const;
 
     bool active = false;
     uint32_t version = 1;
@@ -95,7 +103,9 @@ private:
     std::vector<HotspotSeed> hotspots_;
     std::vector<BlueprintUndoEntry> undoStack_;
     std::vector<uint8_t> eraDetailRgba_;
+    std::vector<uint8_t> provinceDetailRgba_;
     bool hasEraDetail_ = false;
+    bool hasProvinceDetail_ = false;
 };
 
 } // namespace lithos

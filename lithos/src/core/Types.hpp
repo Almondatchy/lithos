@@ -88,60 +88,65 @@ inline constexpr std::string_view earthEraSummary(EarthEra era) {
 }
 
 // ------------------------------------------------------------------------------
-// View lenses (0..8)
+// View lenses (0..9)
 // ------------------------------------------------------------------------------
 enum class ViewLens : uint32_t {
-    Relief = 0,      // Shaded topographic relief + 26 biomes + rivers + clouds
-    Tectonics = 1,   // Plate IDs, boundaries, fault stress, subduction arcs
-    Elevation = 2,   // Bathymetry / hypsometric elevation ramp
-    Temperature = 3, // Surface temperature (°C)
-    Moisture = 4,    // Precipitation rate, snow phase & river flow
-    Wind = 5,        // Wind speed, direction & surface pressure
-    Crust = 6,       // Continental vs oceanic thickness & crust age
-    Volcanism = 7,   // Mantle plumes, magma flux & seismic pulses
-    Flora = 8        // Dynamic vegetation biomass, moisture health & ash fallout
+    Relief = 0,        // Shaded topographic relief + 26 biomes + rivers + clouds
+    Tectonics = 1,     // Plate IDs, boundaries, fault stress, subduction arcs, rifts
+    Elevation = 2,     // Bathymetry / hypsometric elevation ramp
+    Temperature = 3,   // Surface temperature (°C)
+    Moisture = 4,      // Precipitation rate, snow phase & river flow
+    Wind = 5,          // Wind speed, direction & surface pressure
+    Crust = 6,         // Continental vs oceanic thickness, LIP flood basalt & crust age
+    Volcanism = 7,     // Mantle plumes, volcanic arcs, rift zones & LIP traps
+    Flora = 8,         // Dynamic vegetation biomass, moisture health & ash fallout
+    OceanCurrents = 9  // Surface ocean gyre currents, thermal SST anomalies & upwelling
 };
 
-inline constexpr uint32_t kLensCount = 9;
+inline constexpr uint32_t kLensCount = 10;
 
 inline constexpr std::string_view lensName(ViewLens lens) {
     switch (lens) {
-        case ViewLens::Relief:      return "RELIEF";
-        case ViewLens::Tectonics:   return "PLATES";
-        case ViewLens::Elevation:   return "ELEV";
-        case ViewLens::Temperature: return "TEMP";
-        case ViewLens::Moisture:    return "RAIN";
-        case ViewLens::Wind:        return "WIND";
-        case ViewLens::Crust:       return "CRUST";
-        case ViewLens::Volcanism:   return "MAGMA";
-        case ViewLens::Flora:       return "FLORA";
+        case ViewLens::Relief:        return "RELIEF";
+        case ViewLens::Tectonics:     return "PLATES";
+        case ViewLens::Elevation:     return "ELEV";
+        case ViewLens::Temperature:   return "TEMP";
+        case ViewLens::Moisture:      return "RAIN";
+        case ViewLens::Wind:          return "WIND";
+        case ViewLens::Crust:         return "CRUST";
+        case ViewLens::Volcanism:     return "MAGMA";
+        case ViewLens::Flora:         return "FLORA";
+        case ViewLens::OceanCurrents: return "CURR";
     }
     return "RELIEF";
 }
 
 // ------------------------------------------------------------------------------
-// God-mode brush, shaping & disaster trigger tools (0..15)
+// God-mode brush, shaping, province & disaster trigger tools (0..18)
 // ------------------------------------------------------------------------------
 enum class BrushTool : uint32_t {
-    Inspect = 0,      // Read / pan / orbit (or drag slice endpoints)
-    RaiseCrust = 1,   // Thicken continental crust / raise elevation
-    LowerTrench = 2,  // Carve ocean basin / trench
-    SeedCraton = 3,   // Stamp dense stable continental shield
-    Hotspot = 4,      // Inject mantle plume & magma flux
-    Moisture = 5,     // Spawn humid storm cell / rain
-    Heat = 6,         // Thermal anomaly (positive or negative with Shift)
-    Ice = 7,          // Paint glacial ice / snowpack
-    PlatePush = 8,    // Nudge plate velocity vector
-    Eruption = 9,     // Trigger volcanic eruption & downwind ash plume
-    Quake = 10,       // Trigger fault rupture & radial seismic shockwave
-    Tsunami = 11,     // Inject sea-surface tsunami & coastal surge wave
-    Cyclone = 12,     // Spawn rotating hurricane / cyclone vortex
-    Mountain = 13,    // Sculpt ridged orogenic mountain range + alpine snowline
-    Rainforest = 14,  // Grow dense lush tropical/temperate rainforest + wet soil
-    BiomePainter = 15 // Paint any of the 26 Earth biomes with climate support
+    Inspect = 0,        // Read / pan / orbit (or drag slice endpoints)
+    RaiseCrust = 1,     // Thicken continental crust / raise elevation
+    LowerTrench = 2,    // Carve ocean basin / trench
+    SeedCraton = 3,     // Stamp dense stable continental shield
+    Hotspot = 4,        // Inject mantle plume & magma flux
+    Moisture = 5,       // Spawn humid storm cell / rain
+    Heat = 6,           // Thermal anomaly (positive or negative with Shift)
+    Ice = 7,            // Paint glacial ice / snowpack
+    PlatePush = 8,      // Nudge plate velocity vector
+    Eruption = 9,       // Trigger volcanic eruption & downwind ash plume
+    Quake = 10,         // Trigger fault rupture & radial seismic shockwave
+    Tsunami = 11,       // Inject sea-surface tsunami & coastal surge wave
+    Cyclone = 12,       // Spawn rotating hurricane / cyclone vortex
+    Mountain = 13,      // Sculpt ridged orogenic mountain range + alpine snowline
+    Rainforest = 14,    // Grow dense lush tropical/temperate rainforest + wet soil
+    BiomePainter = 15,  // Paint any of the 26 Earth biomes with climate support
+    VolcanicArc = 16,   // Establish sustained volcanic arc region / caldera belt
+    RiftZone = 17,      // Split continent via active rift valley -> proto-ocean birth
+    IgneousProvince = 18// Emplace Large Igneous Province (flood basalt trap plateau)
 };
 
-inline constexpr uint32_t kBrushCount = 16;
+inline constexpr uint32_t kBrushCount = 19;
 
 inline constexpr uint32_t packBrushTool(BrushTool tool, uint32_t paintBiomeId) {
     return (uint32_t(tool) & 0xFFu) | ((paintBiomeId & 0xFFu) << 8u);
@@ -158,22 +163,25 @@ inline constexpr uint32_t unpackPaintBiome(uint32_t packed) {
 
 inline constexpr std::string_view brushName(BrushTool tool) {
     switch (tool) {
-        case BrushTool::Inspect:      return "SLICE/INSPECT";
-        case BrushTool::RaiseCrust:   return "RAISE CRUST";
-        case BrushTool::LowerTrench:  return "CARVE TRENCH";
-        case BrushTool::SeedCraton:   return "CRATON";
-        case BrushTool::Hotspot:      return "HOTSPOT";
-        case BrushTool::Moisture:     return "STORM/RAIN";
-        case BrushTool::Heat:         return "HEAT/COOL";
-        case BrushTool::Ice:          return "GLACIER";
-        case BrushTool::PlatePush:    return "PLATE PUSH";
-        case BrushTool::Eruption:     return "ERUPTION";
-        case BrushTool::Quake:        return "QUAKE";
-        case BrushTool::Tsunami:      return "TSUNAMI";
-        case BrushTool::Cyclone:      return "CYCLONE";
-        case BrushTool::Mountain:     return "MOUNTAIN";
-        case BrushTool::Rainforest:   return "RAINFOREST";
-        case BrushTool::BiomePainter: return "BIOME PAINT";
+        case BrushTool::Inspect:         return "SLICE/INSPECT";
+        case BrushTool::RaiseCrust:      return "RAISE CRUST";
+        case BrushTool::LowerTrench:     return "CARVE TRENCH";
+        case BrushTool::SeedCraton:      return "CRATON";
+        case BrushTool::Hotspot:         return "HOTSPOT";
+        case BrushTool::Moisture:        return "STORM/RAIN";
+        case BrushTool::Heat:            return "HEAT/COOL";
+        case BrushTool::Ice:             return "GLACIER";
+        case BrushTool::PlatePush:       return "PLATE PUSH";
+        case BrushTool::Eruption:        return "ERUPTION";
+        case BrushTool::Quake:           return "QUAKE";
+        case BrushTool::Tsunami:         return "TSUNAMI";
+        case BrushTool::Cyclone:         return "CYCLONE";
+        case BrushTool::Mountain:        return "MOUNTAIN";
+        case BrushTool::Rainforest:      return "RAINFOREST";
+        case BrushTool::BiomePainter:    return "BIOME PAINT";
+        case BrushTool::VolcanicArc:     return "VOLC ARC";
+        case BrushTool::RiftZone:        return "RIFT ZONE";
+        case BrushTool::IgneousProvince: return "IGNEOUS LIP";
     }
     return "INSPECT";
 }
@@ -284,11 +292,12 @@ struct DisasterEvent {
 struct ClimateParams {
     float axialTiltDeg = 23.44f;   // 0..45 deg
     float solarLuminosity = 1.00f; // 0.70..1.35
-    float greenhouseCO2 = 1.00f;   // 0.30..3.00 (1.0 = ~280-400 ppm baseline)
+    float greenhouseCO2 = 1.00f;   // 0.25..6.00 (1.0 = ~280 ppm baseline)
     float seaLevelOffset = 0.00f;  // -1.5..+1.5 (in km normalized units)
     float erosionRate = 1.00f;     // 0.0..3.0
     float tectonicScale = 1.00f;   // 0.0..3.0
     bool autoDisasters = true;     // Autonomous natural eruptions, quakes, tsunamis, cyclones
+    bool autoCO2 = true;           // Coupled volcanic/LIP CO2 degassing vs silicate weathering
 };
 
 struct LayerToggles {
@@ -300,6 +309,8 @@ struct LayerToggles {
     bool climatePanelOpen = false;
     bool globeView = false;
     bool showRivers = true;
+    bool showCurrents = false;
+    bool vitalsOpen = false;
 };
 
 struct SliceState {
@@ -443,9 +454,9 @@ struct alignas(16) WorldRenderUniforms {
     std::array<float, 4> lensW1{0.0f, 0.0f, 0.0f, 0.0f}; // Moisture, Wind, Crust, Volcanism
     std::array<float, 4> lensW2{0.0f, 0.0f, 2.0f, 1.0f}; // x=Flora, y=globeDist, z=interpMode(0..2), w=showRivers
 
-    std::array<float, 4> globeRight{1.0f, 0.0f, 0.0f, 0.0f};
-    std::array<float, 4> globeUp{0.0f, 1.0f, 0.0f, 0.0f};
-    std::array<float, 4> globeFwd{0.0f, 0.0f, 1.0f, 0.0f};
+    std::array<float, 4> globeRight{1.0f, 0.0f, 0.0f, 0.0f}; // w = OceanCurrents lens weight
+    std::array<float, 4> globeUp{0.0f, 1.0f, 0.0f, 0.0f};    // w = showCurrents toggle
+    std::array<float, 4> globeFwd{0.0f, 0.0f, 1.0f, 0.0f};   // w = reserved
 };
 static_assert(sizeof(WorldRenderUniforms) == 208, "WorldRenderUniforms must match GLSL std140 (208 bytes)");
 
@@ -514,7 +525,41 @@ struct CursorTelemetry {
     float precipRate = 0.0f;
     float wetness = 0.0f;
     float snowPhase = 0.0f;
+
+    float volcanicArc = 0.0f;
+    float riftIntensity = 0.0f;
+    float lipBasaltKm = 0.0f;
+    float oceanCurrSpeed = 0.0f;
+    float sstAnomaly = 0.0f;
+    float upwelling = 0.0f;
 };
+
+struct PlanetVitals {
+    bool valid = false;
+    float meanTempC = 14.8f;
+    float globalAlbedo = 0.30f;
+    float landFraction = 0.29f;
+    float seaIceFraction = 0.04f;
+    float landIceFraction = 0.04f;
+    float floraFraction = 0.40f;
+    float volcanicFlux = 0.14f;
+    float lipBasaltFrac = 0.02f;
+    float co2OutgasRate = 0.0f;
+    float silicateWeathering = 0.0f;
+};
+
+struct PlanetHistorySample {
+    float timeMa = 0.0f;
+    float meanTempC = 14.8f;
+    float co2Ratio = 1.0f;
+    float seaLevelKm = 0.0f;
+    float landPct = 29.0f;
+    float icePct = 8.0f;
+    float floraPct = 40.0f;
+    float magmaFlux = 0.14f;
+};
+
+inline constexpr size_t kPlanetHistoryCapacity = 180;
 
 struct AppConfig {
     uint32_t gridWidth = kDefaultGridWidth;

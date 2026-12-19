@@ -12,14 +12,14 @@ struct Plate {
 // Set 2: Fragment read-only resources (samplers 0..14, then storage buffer 15)
 layout(set = 2, binding = 0)  uniform sampler2D texCrustPrev;
 layout(set = 2, binding = 1)  uniform sampler2D texCrustCurr;
-layout(set = 2, binding = 2)  uniform sampler2D texTectPrev;
+layout(set = 2, binding = 2)  uniform sampler2D texProvince;
 layout(set = 2, binding = 3)  uniform sampler2D texTectCurr;
 layout(set = 2, binding = 4)  uniform sampler2D texMantle;
 layout(set = 2, binding = 5)  uniform sampler2D texAtmoPrev;
 layout(set = 2, binding = 6)  uniform sampler2D texAtmoCurr;
 layout(set = 2, binding = 7)  uniform sampler2D texClimatePrev;
 layout(set = 2, binding = 8)  uniform sampler2D texClimateCurr;
-layout(set = 2, binding = 9)  uniform sampler2D texCloudPrev;
+layout(set = 2, binding = 9)  uniform sampler2D texOcean;
 layout(set = 2, binding = 10) uniform sampler2D texCloudCurr;
 layout(set = 2, binding = 11) uniform sampler2D texNormalBiome;
 layout(set = 2, binding = 12) uniform sampler2D texFlora;
@@ -42,8 +42,8 @@ layout(set = 3, binding = 0, std140) uniform WorldUniforms {
     vec4 lensW0;     // Relief, Tectonics, Elevation, Temp
     vec4 lensW1;     // Moisture, Wind, Crust, Volcanism
     vec4 lensW2;     // x=Flora, y=globeDist, z=interpMode(0..2), w=showRivers
-    vec4 globeRight;
-    vec4 globeUp;
+    vec4 globeRight; // w = lens OceanCurrents
+    vec4 globeUp;    // w = showCurrents overlay
     vec4 globeFwd;
 } u;
 
@@ -306,6 +306,10 @@ void main() {
     bool needCrust  = (u.lensW1.z > 0.005);
     bool needMagma  = (u.lensW1.w > 0.005);
     bool needFlora  = (u.lensW2.x > 0.005);
+    bool needCurr   = (u.globeRight.w > 0.005);
+    bool showCurr   = (u.globeUp.w > 0.5);
+    bool needProv   = (needRelief || needTect || needCrust || needMagma);
+    bool needOcean  = (needCurr || showCurr);
     int interpMode  = int(clamp(round(u.lensW2.z), 0.0, 2.0));
     bool showRivers = (u.lensW2.w > 0.5);
     bool smoothAA   = (interpMode == 2);
@@ -313,12 +317,13 @@ void main() {
     vec4 crust   = blendGeo ? mix(sampleMode(texCrustPrev, uv, W, H, interpMode), sampleMode(texCrustCurr, uv, W, H, interpMode), aGeo)
                             : sampleMode(texCrustCurr, uv, W, H, interpMode);
     vec4 tectN   = sampleWrapNearest(texTectCurr, uv, W, H);
-    vec4 tectS   = blendGeo ? mix(sampleWrapBilinear(texTectPrev, uv, W, H), sampleWrapBilinear(texTectCurr, uv, W, H), aGeo)
-                            : sampleWrapBilinear(texTectCurr, uv, W, H);
+    vec4 tectS   = sampleWrapBilinear(texTectCurr, uv, W, H);
     vec4 mantle  = sampleMode(texMantle, uv, W, H, (interpMode == 0) ? 0 : 1);
     vec4 flora   = sampleMode(texFlora, uv, W, H, interpMode);
     vec4 haz     = sampleMode(texHazard, uv, W, H, (interpMode == 0) ? 0 : 1);
     vec4 hydro   = sampleMode(texHydro, uv, W, H, interpMode);
+    vec4 pv      = needProv  ? sampleMode(texProvince, uv, W, H, interpMode) : vec4(0.0);
+    vec4 oc      = needOcean ? sampleMode(texOcean, uv, W, H, (interpMode == 0) ? 0 : 1) : vec4(0.0);
     vec4 atmo    = needWind ? (blendWth ? mix(sampleMode(texAtmoPrev, uv, W, H, (interpMode == 0) ? 0 : 1), sampleMode(texAtmoCurr, uv, W, H, (interpMode == 0) ? 0 : 1), aWth)
                                         : sampleMode(texAtmoCurr, uv, W, H, (interpMode == 0) ? 0 : 1))
                             : vec4(0.0);
@@ -327,8 +332,7 @@ void main() {
                              : sampleMode(texClimateCurr, uv, W, H, interpMode))
                  : vec4(0.0);
     vec2 cloud   = (needRelief && u.toggles0.y > 0.5)
-                 ? (blendWth ? mix(sampleMode(texCloudPrev, uv, W, H, interpMode).xy, sampleMode(texCloudCurr, uv, W, H, interpMode).xy, aWth)
-                             : sampleMode(texCloudCurr, uv, W, H, interpMode).xy)
+                 ? sampleMode(texCloudCurr, uv, W, H, interpMode).xy
                  : vec2(0.0);
     vec4 normBio = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
     int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w)), 0, 25);
@@ -359,7 +363,10 @@ void main() {
     vec3 color = vec3(0.0);
     if (needRelief) {
         float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-        vec3 lRelief = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers) * shade;
+        vec3 baseBiom = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers);
+        if (pv.z > 0.45 && elev > 0.0) baseBiom = mix(baseBiom, vec3(0.22, 0.20, 0.23), clamp((pv.z - 0.45) * 0.14, 0.0, 0.48));
+        if (pv.y > 0.35 && elev > -0.8) baseBiom = mix(baseBiom, vec3(0.45, 0.26, 0.18), clamp((pv.y - 0.35) * 0.35, 0.0, 0.28));
+        vec3 lRelief = baseBiom * shade;
         if (smoothAA) {
             float fwElev = max(fwidth(elev), 0.015);
             float coastAA = 1.0 - smoothstep(0.0, fwElev * 1.4, abs(elev));
@@ -373,8 +380,7 @@ void main() {
 
         if (u.toggles0.y > 0.5) {
             vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
-            vec2 shCld = blendWth ? mix(texture(texCloudPrev, shadowUV).xy, texture(texCloudCurr, shadowUV).xy, aWth)
-                                  : texture(texCloudCurr, shadowUV).xy;
+            vec2 shCld = texture(texCloudCurr, shadowUV).xy;
             lRelief *= (1.0 - clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0) * 0.30);
             float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55 + haz.z * 0.35, 0.0, 0.94);
             if (cDensity > 0.18) {
@@ -389,6 +395,8 @@ void main() {
         vec3 plateTint = plateBuf.plates[pid].colorType.rgb;
         vec3 lTect = mix(plateTint * (0.62 + 0.42 * ndl), vec3(0.08, 0.11, 0.15), (elev < 0.0) ? 0.25 : 0.0);
         lTect = mix(lTect, vec3(0.85, 0.22, 0.22), clamp(tectS.y * 0.85, 0.0, 1.0));
+        if (pv.x > 0.25) lTect = mix(lTect, vec3(1.0, 0.46, 0.16), clamp(pv.x * 0.65, 0.0, 0.75));
+        if (pv.y > 0.25) lTect = mix(lTect, vec3(0.28, 0.88, 0.96), clamp(pv.y * 0.65, 0.0, 0.75));
         lTect = mix(lTect, vec3(0.96, 0.75, 0.22), clamp(bEdge * 0.85, 0.0, 1.0));
         if (tectS.z < -0.15) lTect = mix(lTect, vec3(0.22, 0.78, 0.95), clamp(-tectS.z, 0.0, 1.0) * 0.6);
         color += lTect * u.lensW0.y;
@@ -425,10 +433,14 @@ void main() {
         vec3 lCrust = (crust.x > 4.0)
             ? mix(vec3(0.32, 0.24, 0.18), vec3(0.96, 0.78, 0.42), clamp((crust.x - 15.0) / 50.0, 0.0, 1.0))
             : mix(vec3(0.94, 0.38, 0.18), vec3(0.08, 0.22, 0.52), clamp(mantle.z, 0.0, 1.0));
+        if (pv.z > 0.25) lCrust = mix(lCrust, vec3(0.46, 0.24, 0.62), clamp(pv.z / 5.0, 0.0, 0.85));
         color += lCrust * (0.76 + 0.30 * ndl) * u.lensW1.z;
     }
     if (needMagma) {
         vec3 lMagma = vec3(0.05, 0.06, 0.09) + heatmapTemp((mantle.x - 0.15) * 90.0 - 25.0) * (0.28 + 0.72 * clamp(mantle.x, 0.0, 1.0));
+        if (pv.z > 0.25) lMagma = mix(lMagma, vec3(0.55, 0.24, 0.78), clamp(pv.z / 5.0, 0.0, 0.72));
+        if (pv.y > 0.15) lMagma += vec3(0.24, 0.86, 0.96) * clamp(pv.y, 0.0, 1.0) * 0.72;
+        if (pv.x > 0.15) lMagma += vec3(1.00, 0.42, 0.14) * clamp(pv.x, 0.0, 1.0) * 0.85 * flicker;
         lMagma += lavaCol * clamp(max(tectS.w, haz.w) * 1.15, 0.0, 1.3) * flicker;
         lMagma += vec3(0.95, 0.95, 1.0) * clamp(max(mantle.w, haz.x), 0.0, 1.0) * 0.75;
         color += lMagma * u.lensW1.w;
@@ -439,9 +451,24 @@ void main() {
             : heatmapFlora(flora.x, flora.y, flora.z, flora.w) * (0.76 + 0.32 * ndl);
         color += lFlora * u.lensW2.x;
     }
+    if (needCurr) {
+        vec3 lCurr;
+        if (elev >= 0.0) {
+            lCurr = vec3(0.20, 0.23, 0.26) * (0.58 + 0.42 * ndl);
+        } else {
+            float sp = clamp(length(oc.xy) / 0.85, 0.0, 1.0);
+            float sstN = clamp(oc.z / 5.5, -1.0, 1.0);
+            vec3 baseSea = mix(vec3(0.04, 0.12, 0.24), vec3(0.09, 0.46, 0.68), sp);
+            if (sstN >= 0.0) baseSea = mix(baseSea, vec3(0.96, 0.44, 0.18), sstN * 0.78);
+            else             baseSea = mix(baseSea, vec3(0.14, 0.38, 0.92), (-sstN) * 0.72);
+            if (oc.w > 0.12) baseSea = mix(baseSea, vec3(0.32, 0.95, 0.78), clamp(oc.w * 0.85, 0.0, 0.75));
+            lCurr = baseSea;
+        }
+        color += lCurr * u.globeRight.w;
+    }
 
     float wSum = max(0.0001, u.lensW0.x + u.lensW0.y + u.lensW0.z + u.lensW0.w +
-                             u.lensW1.x + u.lensW1.y + u.lensW1.z + u.lensW1.w + u.lensW2.x);
+                             u.lensW1.x + u.lensW1.y + u.lensW1.z + u.lensW1.w + u.lensW2.x + u.globeRight.w);
     color /= wSum;
 
     if (u.toggles0.w > 0.5 && u.lensW0.y < 0.85) {
@@ -467,6 +494,29 @@ void main() {
     }
     if (haz.w > 0.12) {
         color += lavaCol * clamp(haz.w, 0.0, 1.2) * 0.85 * flicker;
+    }
+
+    if (showCurr && elev < -0.02) {
+        vec2 cScale = vec2(36.0, 18.0);
+        vec2 cId = floor(uv * cScale);
+        vec2 cUV = fract(uv * cScale) - 0.5;
+        vec2 cCenter = (cId + 0.5) / cScale;
+        vec4 cv = texture(texOcean, cCenter);
+        float sp = length(cv.xy);
+        if (sp > 0.06) {
+            vec2 dir = cv.xy / sp;
+            vec2 perp = vec2(-dir.y, dir.x);
+            float along = dot(cUV, dir);
+            float across = abs(dot(cUV, perp));
+            float len = min(0.38, sp * 0.44);
+            float pulse = fract(along * 1.4 - tSec * 0.8);
+            float shaft = (along > -len && along < len && across < 0.036) ? 1.0 : 0.0;
+            float head = (along > len * 0.40 && along < len && across < (len - along) * 0.62) ? 1.0 : 0.0;
+            if (max(shaft, head) > 0.5) {
+                vec3 curCol = (cv.z >= 0.0) ? vec3(0.98, 0.72, 0.36) : vec3(0.40, 0.92, 1.00);
+                color = mix(color, curCol, 0.58 + 0.25 * pulse);
+            }
+        }
     }
 
     if (u.toggles0.z > 0.5) {

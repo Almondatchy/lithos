@@ -84,6 +84,12 @@ public:
     virtual void requestCursorTelemetry(float u, float v, float seaLevelOffset) = 0;
     virtual void pollCursorTelemetry() = 0;
     virtual const CursorTelemetry& telemetry() const = 0;
+    virtual void requestPlanetVitals() {}
+    virtual void pollPlanetVitals() {}
+    virtual const PlanetVitals& vitals() const {
+        static const PlanetVitals kDefaultVitals{};
+        return kDefaultVitals;
+    }
     virtual bool consumeDisasterEvent(DisasterEvent& /*outEvent*/) { return false; }
 
     // Simulation dimensions

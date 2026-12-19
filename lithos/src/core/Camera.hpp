@@ -231,9 +231,9 @@ struct Camera {
     void writeGlobeUniforms(WorldRenderUniforms& u) const {
         u.isGlobe = (mode == ProjectionMode::Globe3D) ? 1.0f : 0.0f;
         u.lensW2[1] = globeDistance();
-        u.globeRight = {globeRight.x, globeRight.y, globeRight.z, 0.0f};
-        u.globeUp    = {globeUp.x,    globeUp.y,    globeUp.z,    0.0f};
-        u.globeFwd   = {globeFwd.x,   globeFwd.y,   globeFwd.z,   0.0f};
+        u.globeRight[0] = globeRight.x; u.globeRight[1] = globeRight.y; u.globeRight[2] = globeRight.z;
+        u.globeUp[0]    = globeUp.x;    u.globeUp[1]    = globeUp.y;    u.globeUp[2]    = globeUp.z;
+        u.globeFwd[0]   = globeFwd.x;   u.globeFwd[1]   = globeFwd.y;   u.globeFwd[2]   = globeFwd.z;
     }
 };
 

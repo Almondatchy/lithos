@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace lithos {
 
@@ -165,7 +166,9 @@ struct HudState {
 class Hud {
 public:
     SliceDrawerRect computeSliceRect(float viewW, float viewH, const LayerToggles& toggles) const;
-    void buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel);
+    void buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
+                        const CursorTelemetry& tel, const PlanetVitals& vitals,
+                        const std::vector<PlanetHistorySample>& history);
     void buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st);
 
     // Shared help modal & quick tooltip helpers (reused by BlueprintEditor)

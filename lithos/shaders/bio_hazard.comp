@@ -2,13 +2,14 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-// Set 0: Read-only storage textures 0..5
-layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inAtmo;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inClimate;
-layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inFlora;
-layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inHazard;
+// Set 0: Read-only resources (sampler 0, then readonly storage textures 1..6)
+layout(set = 0, binding = 0) uniform sampler2D texProvince;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 2, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inAtmo;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inFlora;
+layout(set = 0, binding = 6, rgba16f) uniform readonly image2D inHazard;
 
 // Set 1: Read-write storage textures 0..1
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outFlora;
@@ -143,15 +144,16 @@ void main() {
     // Volcanic eruption column decay
     float nextErupt = hC.w * exp(-dtW * 0.45);
 
-    // Autonomous natural disasters gated by physical state
+    // Autonomous natural disasters gated by physical state (biased by volcanic arcs & rifts)
     if (u.extra.y > 0.5 && dtW > 1e-4) {
+        vec4 prov = texelFetch(texProvince, gid, 0);
         uint frameIdx = floatBitsToUint(u.climate1.w);
         uint cellHash = uint(gid.x) * 747796405u + uint(gid.y) * 2891336453u + frameIdx * 1013904223u + u.gridInfo.w;
         float r = hashU(cellHash);
-        if (tect.w > 0.65 && r > 0.99992) {
+        if ((tect.w > 0.65 || prov.x > 0.48) && r > 0.99992) {
             nextErupt = max(nextErupt, 0.92);
             nextSeis = max(nextSeis, 0.48);
-        } else if (tect.y > 0.85 && r > 0.99990) {
+        } else if ((tect.y > 0.85 || prov.y > 0.48) && r > 0.99990) {
             nextSeis = max(nextSeis, 1.05);
             if (elev < -0.15) nextWave = max(nextWave, 0.88);
         } else if (isOcean && clim.x > 26.5 && absLat > 0.12 && absLat < 0.52 && atmo.z < 0.42 && r > 0.99996) {

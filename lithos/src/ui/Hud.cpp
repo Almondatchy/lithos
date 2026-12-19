@@ -41,37 +41,41 @@ const char* seasonLabel(float phase) {
 
 const char* lensTooltip(ViewLens l) {
     switch (l) {
-        case ViewLens::Relief:      return "Shaded biomes, live greenery, snow, magma & clouds.";
-        case ViewLens::Tectonics:   return "Plate IDs, fault stress, subduction & rift seams.";
-        case ViewLens::Elevation:   return "Bathymetry & hypsometric elevation contours (km).";
-        case ViewLens::Temperature: return "Surface air temperature heatmap (-40C to +45C).";
-        case ViewLens::Moisture:    return "Precipitation rate, snow phase & cyan river channels.";
-        case ViewLens::Wind:        return "Wind velocity magnitude & surface pressure isobars.";
-        case ViewLens::Crust:       return "Continental thickness & oceanic seafloor age.";
-        case ViewLens::Volcanism:   return "Mantle plumes, magma flux, eruptions & quakes.";
-        case ViewLens::Flora:       return "Living canopy biomass, moisture health, ash & scars.";
+        case ViewLens::Relief:        return "Shaded 26 biomes, live greenery, snow, magma & clouds.";
+        case ViewLens::Tectonics:     return "Plate IDs, fault stress, subduction arcs & rift seams.";
+        case ViewLens::Elevation:     return "Bathymetry & hypsometric elevation contours (km).";
+        case ViewLens::Temperature:   return "Surface air temperature heatmap (-40C to +45C).";
+        case ViewLens::Moisture:      return "Precipitation rate, snow phase & cyan river channels.";
+        case ViewLens::Wind:          return "Wind velocity magnitude & surface pressure isobars.";
+        case ViewLens::Crust:         return "Continental thickness, LIP basalt traps & seafloor age.";
+        case ViewLens::Volcanism:     return "Mantle plumes, volcanic arcs, rifts, LIPs & quakes.";
+        case ViewLens::Flora:         return "Living canopy biomass, moisture health, ash & scars.";
+        case ViewLens::OceanCurrents: return "Ocean surface gyres, SST thermal anomalies & upwelling.";
     }
     return "";
 }
 
 const char* brushTooltip(BrushTool b) {
     switch (b) {
-        case BrushTool::Inspect:      return "Drag to orbit globe or move slice A/B handles.";
-        case BrushTool::RaiseCrust:   return "Thicken continental crust. Hold Shift to lower.";
-        case BrushTool::LowerTrench:  return "Carve deep ocean basins & subduction trenches.";
-        case BrushTool::SeedCraton:   return "Stamp dense, stable ancient continental shield.";
-        case BrushTool::Hotspot:      return "Inject a mantle plume & volcanic magma source.";
-        case BrushTool::Moisture:     return "Spawn humid storm clouds. Shift dries air.";
-        case BrushTool::Heat:         return "Warm local air & crust. Shift cools surface.";
-        case BrushTool::Ice:          return "Paint glaciers & sea ice. Shift melts snowpack.";
-        case BrushTool::PlatePush:    return "Drag to shove local winds & fault stress.";
-        case BrushTool::Eruption:     return "Trigger volcanic eruption & downwind ash plume.";
-        case BrushTool::Quake:        return "Rupture fault; offshore quakes spawn tsunamis.";
-        case BrushTool::Tsunami:      return "Inject shallow-water surge wave across oceans.";
-        case BrushTool::Cyclone:      return "Spawn Coriolis-spinning hurricane & storm surge.";
-        case BrushTool::Mountain:     return "Sculpt ridged mountain ranges with lapse cooling & snowlines.";
-        case BrushTool::Rainforest:   return "Warm, humidify & grow dense lush rainforest canopy.";
-        case BrushTool::BiomePainter: return "Paint any of the 26 Earth biomes with matched climate.";
+        case BrushTool::Inspect:         return "Read / pan / orbit globe or drag slice A/B handles.";
+        case BrushTool::RaiseCrust:      return "Thicken continental crust. Hold Shift to lower.";
+        case BrushTool::LowerTrench:     return "Carve deep ocean basins & subduction trenches.";
+        case BrushTool::SeedCraton:      return "Stamp dense, stable ancient continental shield.";
+        case BrushTool::Hotspot:         return "Inject a mantle plume & volcanic magma source.";
+        case BrushTool::Moisture:        return "Spawn humid storm clouds. Shift dries air.";
+        case BrushTool::Heat:            return "Warm local air & crust. Shift cools surface.";
+        case BrushTool::Ice:             return "Paint glaciers & sea ice. Shift melts snowpack.";
+        case BrushTool::PlatePush:       return "Drag to shove local winds & fault stress.";
+        case BrushTool::Eruption:        return "Trigger volcanic eruption & downwind ash plume.";
+        case BrushTool::Quake:           return "Rupture fault; offshore quakes spawn tsunamis.";
+        case BrushTool::Tsunami:         return "Inject shallow-water surge wave across oceans.";
+        case BrushTool::Cyclone:         return "Spawn Coriolis-spinning hurricane & storm surge.";
+        case BrushTool::Mountain:        return "Sculpt ridged mountain ranges with lapse cooling & snowlines.";
+        case BrushTool::Rainforest:      return "Warm, humidify & grow dense lush rainforest canopy.";
+        case BrushTool::BiomePainter:    return "Paint any of the 26 Earth biomes with matched climate.";
+        case BrushTool::VolcanicArc:     return "Paint sustained subduction/hotspot volcanic arc chains.";
+        case BrushTool::RiftZone:        return "Split crust via active rifting toward proto-ocean birth.";
+        case BrushTool::IgneousProvince: return "Emplace flood basalt Large Igneous Province plateau (Shift erases).";
     }
     return "";
 }
@@ -112,6 +116,34 @@ void drawWrappedText(IHudCanvas& r, float x, float y, float maxW, float scale,
 
 bool hitRect(float mx, float my, float x, float y, float w, float h) {
     return mx >= x && mx <= (x + w) && my >= y && my <= (y + h);
+}
+
+template <typename Getter>
+void drawHistorySeries(IHudCanvas& r, float x, float y, float w, float h,
+                       const std::vector<PlanetHistorySample>& history,
+                       Getter&& getVal, float minV, float maxV, HudColor col) {
+    if (history.size() < 2) return;
+    float invRange = 1.0f / std::max(1e-4f, maxV - minV);
+    size_t n = history.size();
+    float stepX = w / float(std::max<size_t>(1, n - 1));
+    auto mapY = [&](float val) {
+        float t = std::clamp((val - minV) * invRange, 0.0f, 1.0f);
+        return y + h - 1.0f - t * (h - 2.0f);
+    };
+    float prevX = x;
+    float prevY = mapY(getVal(history[0]));
+    for (size_t i = 1; i < n; ++i) {
+        float nx = x + float(i) * stepX;
+        float ny = mapY(getVal(history[i]));
+        float midX = 0.5f * (prevX + nx);
+        float minY = std::min(prevY, ny);
+        float segH = std::max(1.5f, std::fabs(ny - prevY) + 1.0f);
+        r.pushRect(prevX, prevY - 0.5f, std::max(1.5f, midX - prevX + 0.5f), 1.5f, col);
+        r.pushRect(midX - 0.75f, minY, 1.5f, segH, col);
+        r.pushRect(midX, ny - 0.5f, std::max(1.5f, nx - midX + 0.5f), 1.5f, col);
+        prevX = nx;
+        prevY = ny;
+    }
 }
 
 } // namespace
@@ -213,16 +245,15 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
     switch (help.tab) {
         case HelpTab::Controls: {
             static const HelpEntry kItems[] = {
-                { "G",              "Toggle between 2D Flat equirectangular map and 3D Globe view." },
-                { "I",              "Cycle interpolation & AA: RAW (nearest), BILIN (smooth), AA+BC (Catmull-Rom bicubic + analytic AA)." },
+                { "G / I / V",      "Toggle 3D Globe (G), cycle Interpolation & AA (I), toggle Planet Vitals & charts (V)." },
                 { "ORBIT / PAN",    "Right-drag or middle-drag anywhere. In Globe mode, left-drag orbits when Inspect is active." },
                 { "ZOOM",           "Mouse wheel or +/- keys. Touch: two-finger pinch to zoom and drag to pan/orbit." },
                 { "WASD / ARROWS",  "Pan map or rotate the 3D Globe seamlessly across both poles." },
-                { "1 - 9",          "Switch lens: 1 Relief, 2 Plates, 3 Elev, 4 Temp, 5 Rain, 6 Wind, 7 Crust, 8 Magma, 9 Flora." },
+                { "1 - 9, 0",       "Lenses: 1 Relief, 2 Plates, 3 Elev, 4 Temp, 5 Rain, 6 Wind, 7 Crust, 8 Magma, 9 Flora, 0 Curr." },
                 { "SPACE / TAB / C","Play/Pause (Space), toggle Crust Cross-Section (Tab), toggle Climate drawer (C)." },
-                { "SHIFT + BRUSH",  "Invert brush sign (lower crust, dry storms, cool heat, melt glaciers, thin rainforest)." },
-                { "EARTH / BP",     "Load 5 paleogeographic Earth eras (EARTH) or sketch custom plates & hotspots (BP)." },
-                { "R / F5 / F9",    "New random planet (R), quick-save Snapshot v3 (F5), or quick-load v1/v2/v3 (F9)." },
+                { "SHIFT + BRUSH",  "Invert brush sign (lower crust, dry storms, cool heat, melt glaciers, clear rifts/LIPs)." },
+                { "EARTH / BP",     "Load 5 Earth eras with real plate polygons/forces (EARTH) or sketch blueprints (BP)." },
+                { "R / F5 / F9",    "New random planet (R), quick-save Snapshot v4 (F5), or quick-load v1-v4 (F9)." },
                 { "F10 / F1 / ESC", "Open Settings (F10), toggle Field Guide (F1). ESC closes active modals first." },
                 { "EVENT ALERTS",   "Click any amber disaster alert banner to fly straight to the epicenter." }
             };
@@ -231,40 +262,39 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
         }
         case HelpTab::Tools: {
             static const HelpEntry kItems[] = {
-                { "SLICE/INSPECT",  "Read live 26-biome & hydrology telemetry, drag A/B endpoints, or orbit the globe." },
+                { "SLICE/INSPECT",  "Read 26-biome, hydrology, province & current telemetry; drag A/B handles or orbit globe." },
                 { "RAISE / TRENCH", "Thicken continental crust (Raise) or carve abyssal subduction trenches (Trench)." },
-                { "MOUNTAIN",       "Sculpt ridged orogenic mountain chains with lapse-rate cooling & alpine snowlines." },
-                { "RAINFOREST",     "Warm, humidify & grow lush dense tropical canopy (Shift thins & dries)." },
-                { "BIOME PAINT",    "Paint any of the 26 Earth biomes using the selector strip beneath the tool button." },
-                { "CRATON/HOTSPOT", "Stamp dense ancient shield rock (Craton) or inject rising mantle plumes (Hotspot)." },
+                { "MOUNTAIN / RFT", "Sculpt ridged mountain belts (Mountain) or split crust via rifting -> proto-ocean (Rift)." },
+                { "VOLC ARC / LIP", "Establish sustained volcanic arcs (Volc Arc) or flood basalt plateaus (Igneous LIP)." },
+                { "RAINFOREST/BIO", "Grow rainforest canopy (Rainforest) or paint any of the 26 Earth biomes (Biome Paint)." },
+                { "CRATON/HOTSPOT", "Stamp dense shield rock (Craton) or inject rising mantle plumes (Hotspot)." },
                 { "STORM/HEAT/ICE", "Spawn humid rain bands, thermal anomalies, or glacial ice sheets (Shift inverts)." },
                 { "PLATE PUSH",     "Drag across the map to shove local winds and accumulate fault stress." },
-                { "ERUPTION",       "Trigger an explosive volcanic eruption with downwind ash plume and burn scar." },
-                { "QUAKE",          "Rupture a fault with radial seismic shockwaves; offshore quakes trigger tsunamis." },
-                { "TSUNAMI",        "Inject shallow-water waves that travel across oceans and amplify on shelves." },
-                { "CYCLONE",        "Spawn a Coriolis-rotating hurricane with pressure drop, rain band, and surge." }
+                { "ERUPTION / QKE", "Trigger explosive ash eruptions (Eruption) or fault shockwaves & tsunamis (Quake)." },
+                { "TSUNAMI / CYC",  "Inject shallow-water ocean surge waves (Tsunami) or rotating cyclones (Cyclone)." }
             };
             renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kCyan);
             break;
         }
         case HelpTab::Lenses: {
             static const HelpEntry kItems[] = {
-                { "1: RELIEF",      "All 26 Earth biomes shaded by sun angle, live flora, rivers, ash, scars, magma & clouds." },
-                { "2: PLATES",      "Distinct tectonic plate tints, coherent boundary faults, stress heat & subduction arcs." },
+                { "1: RELIEF",      "All 26 Earth biomes shaded by sun angle, live flora, rivers, ash, traps, magma & clouds." },
+                { "2: PLATES",      "Distinct tectonic plate tints, boundary faults, stress heat, volcanic arcs & rift seams." },
                 { "3: ELEV",        "Hypsometric land elevations and deep bathymetric contours relative to sea level." },
                 { "4: TEMP",        "Surface air temperature from freezing indigo (-40C) to scorching crimson (+45C)." },
                 { "5: RAIN",        "Precipitation rate, snow-phase frost tint & cyan downhill river accumulation channels." },
                 { "6: WIND",        "Wind speed ramp (Hadley/Ferrel/Polar cells + cyclones) with surface pressure isobars." },
-                { "7: CRUST",       "Continental thickness (tan to gold) vs oceanic seafloor age (young orange to old blue)." },
-                { "8: MAGMA",       "Mantle plume heat, active magma conduits, eruption columns, and seismic pulses." },
-                { "9: FLORA",       "Dynamic vegetation biomass (tan bare -> green canopy), moisture health, burn scars & ash." }
+                { "7: CRUST",       "Continental thickness (tan/gold), flood basalt traps & seafloor age (orange to blue)." },
+                { "8: MAGMA",       "Mantle plumes, volcanic arcs, active rifts, LIP flood basalts, eruptions & quakes." },
+                { "9: FLORA",       "Dynamic vegetation biomass (tan bare -> green canopy), moisture health, burn scars & ash." },
+                { "0: CURR",        "Ocean surface gyres, western boundary warm/cold SST anomalies & coastal upwelling." }
             };
             renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kGreen);
             break;
         }
         case HelpTab::Blueprint: {
             static const HelpEntry kItems[] = {
-                { "EARTH ERAS",     "Click EARTH to load 5 paleogeographic worlds: Snowball (700 Ma), Pangaea (250 Ma), Cretaceous (100 Ma), Glacial Max (20 ka), Modern (0 Ma)." },
+                { "EARTH ERAS",     "Click EARTH for 5 paleogeographic worlds using real plate polygons, force vectors & volcanic belts." },
                 { "STEP 1: BORDER", "Drag closed loops on the 2:1 canvas to sketch plate boundaries. Hold Shift or toggle ERASE to remove lines." },
                 { "STEP 2: TYPE",   "Select CONT/OCN and click any plate interior to toggle continental land vs oceanic basin." },
                 { "STEP 3: DRIFT",  "Select DRIFT and drag inside a plate to paint its drift velocity vector arrow." },
@@ -276,13 +306,13 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
         }
         case HelpTab::Science: {
             static const HelpEntry kItems[] = {
-                { "26 BIOMES",      "Marine (abyssal, trench, shelf, coral reef, polar sea), ice/tundra, 8 forests, 3 grasslands, 4 wetlands/lakes & 4 arid/alpine." },
-                { "HYDROLOGY",      "8-neighbor downhill runoff accumulates rivers, computes orographic + ITCZ + monsoon precip, soil wetness & snow phase." },
-                { "INTERP & AA",    "RAW shows texels; BILIN smooths linearly; AA+BC applies Catmull-Rom bicubic filtering plus analytic fwidth coastline/grid AA." },
-                { "SPHERICAL GRID", "True cross-polar reflection wraparound (y<0 flips longitude by 180 deg) and cos(lat) metric scaling prevent polar pinching." },
-                { "RIFT HEALING",   "Diverging plates avoid striped gaps using divergence-aware advection, 3x3 majority-vote healing & young basalt synthesis." },
-                { "DISASTERS",      "Eruptions launch ash that cools skies and smothers flora; quakes radiate shockwaves & tsunamis; warm lows spin up cyclones." },
-                { "SNAPSHOT V3",    "Saves full crust, tectonic, mantle, climate, cloud, flora, hazard & hydro layers with backward-compatible v1/v2 loading." }
+                { "RIFTS & LIPS",   "Active rifts thin crust, uplift flanking shoulders, birth young basalt oceans & seed flood basalt plateaus." },
+                { "CARBON & OCEAN", "Auto CO2 balances volcanic/LIP outgassing vs silicate weathering; ocean gyres advect warm/cold SST plumes." },
+                { "26 BIOMES",      "Marine (abyssal, trench, shelf, coral reef, polar sea), ice/tundra, 8 forests, 3 grasslands, 4 wetlands & 4 arid." },
+                { "HYDROLOGY",      "8-neighbor downhill runoff accumulates rivers, computes orographic + ITCZ + monsoon precip & snow phase." },
+                { "SPHERICAL GRID", "True cross-polar reflection wraparound (y<0 flips longitude by 180 deg) and cos(lat) metric scaling." },
+                { "DISASTERS",      "Eruptions launch ash & sulfur cooling; quakes radiate shockwaves & tsunamis; warm lows spin up cyclones." },
+                { "SNAPSHOT V4",    "Saves full crust, tectonic, mantle, atmo, climate, flora, hazard, hydro, province, ocean & vitals history." }
             };
             renderEntries(kItems, sizeof(kItems) / sizeof(kItems[0]), kCyan);
             break;
@@ -293,7 +323,9 @@ void Hud::drawHelpModal(IHudCanvas& r, float viewW, float viewH,
 SliceDrawerRect Hud::computeSliceRect(float viewW, float viewH, const LayerToggles& toggles) const {
     if (!toggles.sliceOpen) return {};
     float leftMargin = 176.0f;
-    float rightMargin = toggles.climatePanelOpen ? 236.0f : 16.0f;
+    float rightMargin = toggles.climatePanelOpen
+                            ? 240.0f
+                            : ((toggles.vitalsOpen && viewH < 640.0f) ? 302.0f : 16.0f);
     float w = std::max(280.0f, viewW - leftMargin - rightMargin);
     float h = std::clamp(viewH * 0.21f, 140.0f, 220.0f);
     return { leftMargin, viewH - h - 12.0f, w, h };
@@ -769,7 +801,9 @@ void Hud::buildLauncher(IHudCanvas& r, float viewW, float viewH, HudState& st) {
     st.mouseReleased = false;
 }
 
-void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, const CursorTelemetry& tel) {
+void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
+                         const CursorTelemetry& tel, const PlanetVitals& vitals,
+                         const std::vector<PlanetHistorySample>& history) {
     st.wantCaptureMouse = false;
     st.tooltipText.clear();
     r.beginHudFrame();
@@ -785,7 +819,7 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
 
     // ------------------------------------------------------------------
-    // 1. TOP BAR — Fits all 9 lenses + GLOBE/FLAT + HELP cleanly at 1280x720
+    // 1. TOP BAR — Fits all 10 lenses + VITALS + GLOBE/FLAT + HELP cleanly at 1280x720
     // ------------------------------------------------------------------
     const float topH = 44.0f;
     r.pushRect(0.0f, 0.0f, viewW, topH, kBgHeader);
@@ -799,122 +833,128 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     char ageBuf[64];
     std::snprintf(ageBuf, sizeof(ageBuf), "%.2f Ma | %s | %.0f FPS",
                   st.timeMa, seasonLabel(st.seasonPhase), st.fps);
-    r.pushText(18.0f, 28.0f, 0.96f, kTextMuted, ageBuf);
+    r.pushText(18.0f, 28.0f, 0.94f, kTextMuted, ageBuf);
 
-    // Compact playback controls (sized to fit 9 lenses + EARTH + AA chip cleanly at 1280x720)
-    float cx = 172.0f;
-    if (button(r, st, cx, 8.0f, 38.0f, 28.0f, st.paused ? "PLAY" : "PAUS", st.paused, false, 0.90f,
+    // Compact playback controls (sized to fit 10 lenses + VITALS + EARTH cleanly at 1280x720)
+    float cx = 166.0f;
+    if (button(r, st, cx, 8.0f, 36.0f, 28.0f, st.paused ? "PLAY" : "PAUS", st.paused, false, 0.86f,
                "Play/pause simulation (Space).")) {
         st.paused = !st.paused;
     }
-    cx += 41.0f;
-    if (button(r, st, cx, 8.0f, 30.0f, 28.0f, "STP", false, true, 0.90f,
+    cx += 38.0f;
+    if (button(r, st, cx, 8.0f, 28.0f, 28.0f, "STP", false, true, 0.86f,
                "Advance one simulation step.")) {
         st.stepOnceRequested = true;
     }
-    cx += 33.0f;
+    cx += 30.0f;
     const char* rShort = (st.regime == TimeRegime::Weather)  ? "DAY/S" :
                          (st.regime == TimeRegime::Seasons)  ? "YR/S"  :
                          (st.regime == TimeRegime::Glacial)  ? "KYR/S" : "MYR/S";
-    if (button(r, st, cx, 8.0f, 40.0f, 28.0f, rShort, true, true, 0.88f,
+    if (button(r, st, cx, 8.0f, 38.0f, 28.0f, rShort, true, true, 0.84f,
                "Cycle time regime: Days, Years, Millennia, or Megayears per sec.")) {
         st.regime = TimeRegime((uint32_t(st.regime) + 1u) % 4u);
         st.showToast(std::string("Time Regime: ") + std::string(regimeName(st.regime)));
     }
-    cx += 43.0f;
-    if (button(r, st, cx, 8.0f, 26.0f, 28.0f, simSpeedLabel(st.simSpeed),
-               st.simSpeed > 1.01f || st.simSpeed < 0.99f, false, 0.86f,
+    cx += 40.0f;
+    if (button(r, st, cx, 8.0f, 25.0f, 28.0f, simSpeedLabel(st.simSpeed),
+               st.simSpeed > 1.01f || st.simSpeed < 0.99f, false, 0.84f,
                "Cycle global simulation speed multiplier (0.25x - 4x).")) {
         st.cycleSimSpeedRequested = true;
     }
-    cx += 29.0f;
-    slider(r, st, 100, cx, 7.0f, 54.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.1fx",
+    cx += 27.0f;
+    slider(r, st, 100, cx, 7.0f, 52.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.1fx",
            "Fine-tune rate within the active time regime.");
-    cx += 62.0f;
+    cx += 58.0f;
 
     // Right action buttons (laid out right-to-left first so we know exact lens budget)
     float rx = viewW - 8.0f;
     char cfgLabel[32];
     std::snprintf(cfgLabel, sizeof(cfgLabel), "CFG[%s]", st.config.activeBackendLabel.c_str());
-    float cfgW = std::max(58.0f, r.measureText(0.86f, cfgLabel) + 8.0f);
+    float cfgW = std::max(54.0f, r.measureText(0.84f, cfgLabel) + 6.0f);
     rx -= cfgW;
-    if (button(r, st, rx, 8.0f, cfgW, 28.0f, cfgLabel, st.config.open, false, 0.86f,
+    if (button(r, st, rx, 8.0f, cfgW, 28.0f, cfgLabel, st.config.open, false, 0.84f,
                "Open Settings (F10).")) {
         st.openConfigRequested = true;
     }
-    rx -= 37.0f;
-    if (button(r, st, rx, 8.0f, 34.0f, 28.0f, "HELP", st.help.open, true, 0.86f,
+    rx -= 35.0f;
+    if (button(r, st, rx, 8.0f, 32.0f, 28.0f, "HELP", st.help.open, true, 0.84f,
                "Open Field Guide & science docs (F1).")) {
         st.help.open = !st.help.open;
     }
-    rx -= 43.0f;
-    if (button(r, st, rx, 8.0f, 40.0f, 28.0f, interpModeName(st.interpMode).data(),
-               st.interpMode == InterpMode::BicubicAA, true, 0.86f,
+    rx -= 40.0f;
+    if (button(r, st, rx, 8.0f, 37.0f, 28.0f, interpModeName(st.interpMode).data(),
+               st.interpMode == InterpMode::BicubicAA, true, 0.84f,
                "Cycle Interpolation & AA mode: RAW / BILIN / AA+BC (I).")) {
         st.cycleInterpRequested = true;
     }
-    rx -= 45.0f;
-    if (button(r, st, rx, 8.0f, 42.0f, 28.0f, st.toggles.globeView ? "GLOBE" : "FLAT",
-               st.toggles.globeView, true, 0.86f,
+    rx -= 41.0f;
+    if (button(r, st, rx, 8.0f, 38.0f, 28.0f, st.toggles.globeView ? "GLOBE" : "FLAT",
+               st.toggles.globeView, true, 0.84f,
                "Switch between 2D Flat map and 3D Globe view (G).")) {
         st.toggleGlobeRequested = true;
     }
-    rx -= 37.0f;
-    if (button(r, st, rx, 8.0f, 34.0f, 28.0f, "LOAD", false, true, 0.86f,
+    rx -= 34.0f;
+    if (button(r, st, rx, 8.0f, 31.0f, 28.0f, "LOAD", false, true, 0.84f,
                "Load saved snapshot (F9).")) {
         st.loadRequested = true;
     }
-    rx -= 37.0f;
-    if (button(r, st, rx, 8.0f, 34.0f, 28.0f, "SAVE", false, true, 0.86f,
+    rx -= 34.0f;
+    if (button(r, st, rx, 8.0f, 31.0f, 28.0f, "SAVE", false, true, 0.84f,
                "Save world snapshot (F5).")) {
         st.saveRequested = true;
     }
-    rx -= 33.0f;
-    if (button(r, st, rx, 8.0f, 30.0f, 28.0f, "NEW", false, false, 0.86f,
+    rx -= 30.0f;
+    if (button(r, st, rx, 8.0f, 27.0f, 28.0f, "NEW", false, false, 0.84f,
                "Generate new random planet (R).")) {
         st.regenerateRequested = true;
     }
-    rx -= 41.0f;
-    if (button(r, st, rx, 8.0f, 38.0f, 28.0f, "SLICE", st.toggles.sliceOpen, true, 0.86f,
+    rx -= 38.0f;
+    if (button(r, st, rx, 8.0f, 35.0f, 28.0f, "SLICE", st.toggles.sliceOpen, true, 0.84f,
                "Toggle crust cross-section drawer (Tab).")) {
         st.toggles.sliceOpen = !st.toggles.sliceOpen;
     }
-    rx -= 37.0f;
-    if (button(r, st, rx, 8.0f, 34.0f, 28.0f, "CLIM", st.toggles.climatePanelOpen, true, 0.86f,
-               "Toggle climate & auto-disaster drawer (C).")) {
+    rx -= 39.0f;
+    if (button(r, st, rx, 8.0f, 36.0f, 28.0f, "VITALS", st.toggles.vitalsOpen, true, 0.82f,
+               "Toggle Planet Vitals & Deep-Time History charts (V).")) {
+        st.toggles.vitalsOpen = !st.toggles.vitalsOpen;
+    }
+    rx -= 34.0f;
+    if (button(r, st, rx, 8.0f, 31.0f, 28.0f, "CLIM", st.toggles.climatePanelOpen, true, 0.84f,
+               "Toggle climate, CO2 & auto-disaster drawer (C).")) {
         st.toggles.climatePanelOpen = !st.toggles.climatePanelOpen;
     }
-    rx -= 43.0f;
-    if (button(r, st, rx, 8.0f, 40.0f, 28.0f, "EARTH", st.eraModal.open, false, 0.86f,
-               "Load one of 5 built-in paleogeographic Earth eras.")) {
+    rx -= 39.0f;
+    if (button(r, st, rx, 8.0f, 36.0f, 28.0f, "EARTH", st.eraModal.open, false, 0.84f,
+               "Load one of 5 paleogeographic Earth eras with real plates.")) {
         st.eraModal.open = !st.eraModal.open;
         st.eraModal.selected = st.activeEarthEra;
     }
-    rx -= 29.0f;
-    if (button(r, st, rx, 8.0f, 26.0f, 28.0f, "BP", false, true, 0.88f,
+    rx -= 26.0f;
+    if (button(r, st, rx, 8.0f, 23.0f, 28.0f, "BP", false, true, 0.86f,
                "Open World Blueprint Editor to draw plates & hotspots.")) {
         st.openBlueprintRequested = true;
     }
 
-    // All 9 Diagnostic View Lenses (1..9) fill cleanly between cx and rx - 6
-    const float lensLimit = rx - 6.0f;
+    // All 10 Diagnostic View Lenses (1..9, 0) fill cleanly between cx and rx - 6
+    const float lensLimit = rx - 5.0f;
     for (uint32_t i = 0; i < kLensCount; ++i) {
         ViewLens l = ViewLens(i);
         const char* nm = lensName(l).data();
-        float bw = std::max(32.0f, r.measureText(0.86f, nm) + 8.0f);
+        float bw = std::max(28.0f, r.measureText(0.84f, nm) + 6.0f);
         if (cx + bw > lensLimit) break;
-        if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 0.86f, lensTooltip(l))) {
+        if (button(r, st, cx, 8.0f, bw, 28.0f, nm, st.activeLens == l, false, 0.84f, lensTooltip(l))) {
             st.activeLens = l;
         }
         cx += bw + 2.0f;
     }
 
     // ------------------------------------------------------------------
-    // 2. LEFT TOOL RAIL — Terrain/Biome Brushes, Disasters & Overlays
+    // 2. LEFT TOOL RAIL — Terrain/Province/Biome Brushes, Disasters & Overlays
     // ------------------------------------------------------------------
     static constexpr BrushTool kSandboxTools[] = {
         BrushTool::Inspect, BrushTool::RaiseCrust, BrushTool::LowerTrench,
-        BrushTool::Mountain, BrushTool::Rainforest, BrushTool::BiomePainter,
+        BrushTool::Mountain, BrushTool::VolcanicArc, BrushTool::RiftZone,
+        BrushTool::IgneousProvince, BrushTool::Rainforest, BrushTool::BiomePainter,
         BrushTool::SeedCraton, BrushTool::Hotspot, BrushTool::Moisture,
         BrushTool::Heat, BrushTool::Ice, BrushTool::PlatePush
     };
@@ -928,15 +968,15 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     const float railX = 10.0f;
     const float railY = topH + 10.0f;
 #if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
-    const float bh = 22.0f;
-    const float step = 24.0f;
-#else
-    const float bh = 19.0f;
+    const float bh = 19.5f;
     const float step = 21.0f;
+#else
+    const float bh = 17.0f;
+    const float step = 18.5f;
 #endif
     const bool showBiomePicker = (st.activeBrush == BrushTool::BiomePainter);
-    const float pickerH = showBiomePicker ? 24.0f : 0.0f;
-    const float estRailH = 22.0f + float(kNumSandbox) * step + pickerH + 22.0f + float(kNumDisaster) * step + 162.0f;
+    const float pickerH = showBiomePicker ? 22.0f : 0.0f;
+    const float estRailH = 20.0f + float(kNumSandbox) * step + pickerH + 20.0f + float(kNumDisaster) * step + 168.0f;
     const float railH = std::min(viewH - railY - 10.0f, estRailH);
 
     r.pushRect(railX, railY, railW, railH, kBgPanel);
@@ -945,18 +985,19 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         st.wantCaptureMouse = true;
     }
 
-    float ty = railY + 7.0f;
-    r.pushText(railX + 8.0f, ty, 1.0f, kTextMuted, "SANDBOX TOOLS");
-    ty += 13.0f;
+    float ty = railY + 6.0f;
+    r.pushText(railX + 8.0f, ty, 0.96f, kTextMuted, "SANDBOX TOOLS");
+    ty += 12.0f;
 
-    const float qW = 18.0f;
+    const float qW = 17.0f;
     const float mainBW = railW - 14.0f - qW - 3.0f;
 
     for (size_t i = 0; i < kNumSandbox; ++i) {
         BrushTool bt = kSandboxTools[i];
-        bool accentCyan = (bt == BrushTool::Inspect || bt == BrushTool::Rainforest || bt == BrushTool::BiomePainter);
+        bool accentCyan = (bt == BrushTool::Inspect || bt == BrushTool::Rainforest ||
+                           bt == BrushTool::BiomePainter || bt == BrushTool::RiftZone);
         if (button(r, st, railX + 7.0f, ty, mainBW, bh, brushName(bt).data(),
-                   st.activeBrush == bt, accentCyan, 0.90f, brushTooltip(bt))) {
+                   st.activeBrush == bt, accentCyan, 0.86f, brushTooltip(bt))) {
             st.activeBrush = bt;
         }
         helpChip(r, st, railX + 7.0f + mainBW + 3.0f, ty, qW, bh, brushTooltip(bt));
@@ -966,26 +1007,26 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
             const float pX = railX + 7.0f;
             const float pW = railW - 14.0f;
             const float arrW = 20.0f;
-            if (button(r, st, pX, ty, arrW, 20.0f, "<", false, true, 0.95f, "Previous Earth biome (of 26).")) {
+            if (button(r, st, pX, ty, arrW, 19.0f, "<", false, true, 0.92f, "Previous Earth biome (of 26).")) {
                 st.paintBiomeId = (st.paintBiomeId + kBiomeCount - 1u) % kBiomeCount;
             }
-            if (button(r, st, pX + pW - arrW, ty, arrW, 20.0f, ">", false, true, 0.95f, "Next Earth biome (of 26).")) {
+            if (button(r, st, pX + pW - arrW, ty, arrW, 19.0f, ">", false, true, 0.92f, "Next Earth biome (of 26).")) {
                 st.paintBiomeId = (st.paintBiomeId + 1u) % kBiomeCount;
             }
             const BiomeSpec& bs = kBiomeSpecs[std::min(st.paintBiomeId, kBiomeCount - 1u)];
-            r.pushRect(pX + arrW + 2.0f, ty, pW - arrW * 2.0f - 4.0f, 20.0f, { 0.03f, 0.055f, 0.08f, 0.95f });
-            r.pushRectOutline(pX + arrW + 2.0f, ty, pW - arrW * 2.0f - 4.0f, 20.0f, 1.0f, kCyan);
-            r.pushRect(pX + arrW + 5.0f, ty + 4.0f, 8.0f, 12.0f, { bs.r, bs.g, bs.b, 1.0f });
-            r.pushText(pX + arrW + 16.0f, ty + 6.0f, 0.86f, kText, bs.shortName);
-            ty += 24.0f;
+            r.pushRect(pX + arrW + 2.0f, ty, pW - arrW * 2.0f - 4.0f, 19.0f, { 0.03f, 0.055f, 0.08f, 0.95f });
+            r.pushRectOutline(pX + arrW + 2.0f, ty, pW - arrW * 2.0f - 4.0f, 19.0f, 1.0f, kCyan);
+            r.pushRect(pX + arrW + 5.0f, ty + 3.5f, 8.0f, 12.0f, { bs.r, bs.g, bs.b, 1.0f });
+            r.pushText(pX + arrW + 16.0f, ty + 5.5f, 0.84f, kText, bs.shortName);
+            ty += 22.0f;
         }
     }
 
-    ty += 4.0f;
-    r.pushRect(railX + 7.0f, ty - 2.0f, railW - 14.0f, 1.0f, kBorder);
     ty += 3.0f;
-    r.pushText(railX + 8.0f, ty, 1.0f, kHazardRed, "DISASTERS");
-    ty += 13.0f;
+    r.pushRect(railX + 7.0f, ty - 1.5f, railW - 14.0f, 1.0f, kBorder);
+    ty += 3.0f;
+    r.pushText(railX + 8.0f, ty, 0.96f, kHazardRed, "DISASTERS");
+    ty += 12.0f;
 
     for (size_t i = 0; i < kNumDisaster; ++i) {
         BrushTool bt = kDisasterTools[i];
@@ -1000,9 +1041,9 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         }
         r.pushRect(bx, ty, mainBW, bh, active ? kHazardBg : (hov ? kBtnHover : kBtnIdle));
         r.pushRectOutline(bx, ty, mainBW, bh, 1.0f, active ? kHazardRed : (hov ? kHazardRed : kBorder));
-        float tw = r.measureText(0.90f, brushName(bt).data());
-        float th = float(FontAtlasData::kGlyphH) * 0.90f;
-        r.pushText(bx + (mainBW - tw) * 0.5f, ty + (bh - th) * 0.5f, 0.90f,
+        float tw = r.measureText(0.86f, brushName(bt).data());
+        float th = float(FontAtlasData::kGlyphH) * 0.86f;
+        r.pushText(bx + (mainBW - tw) * 0.5f, ty + (bh - th) * 0.5f, 0.86f,
                    active ? kHazardRed : kText, brushName(bt).data());
         if (hov && st.mousePressed) st.activeBrush = bt;
 
@@ -1010,87 +1051,191 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         ty += step;
     }
 
-    ty += 4.0f;
+    ty += 3.0f;
     slider(r, st, 200, railX + 8.0f, ty, railW - 16.0f, "RADIUS", st.brushRadius, 0.01f, 0.16f, "%.2f",
            "World-space brush or disaster trigger radius.");
-    ty += 29.0f;
+    ty += 27.0f;
     slider(r, st, 201, railX + 8.0f, ty, railW - 16.0f, "STRENGTH", st.brushStrength, 0.05f, 1.00f, "%.2f",
            "Intensity of sculpting or disaster energy injection.");
-    ty += 31.0f;
+    ty += 29.0f;
 
-    r.pushRect(railX + 7.0f, ty - 3.0f, railW - 14.0f, 1.0f, kBorder);
+    r.pushRect(railX + 7.0f, ty - 2.0f, railW - 14.0f, 1.0f, kBorder);
     ty += 3.0f;
-    r.pushText(railX + 8.0f, ty, 0.96f, kTextMuted, "OVERLAYS");
-    ty += 12.0f;
+    r.pushText(railX + 8.0f, ty, 0.92f, kTextMuted, "OVERLAYS");
+    ty += 11.0f;
 
     float halfW = (railW - 18.0f) * 0.5f;
-    if (button(r, st, railX + 7.0f, ty, halfW, 19.0f, "CLOUDS", st.toggles.clouds, true, 0.88f,
+    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "CLOUDS", st.toggles.clouds, true, 0.84f,
                "Toggle volumetric clouds & ash plumes.")) {
         st.toggles.clouds = !st.toggles.clouds;
     }
-    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 19.0f, "WINDS", st.toggles.windArrows, true, 0.88f,
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "WINDS", st.toggles.windArrows, true, 0.84f,
                "Toggle animated atmospheric wind vector arrows.")) {
         st.toggles.windArrows = !st.toggles.windArrows;
     }
-    ty += 21.0f;
-    if (button(r, st, railX + 7.0f, ty, halfW, 19.0f, "FAULTS", st.toggles.plateBoundaries, true, 0.88f,
+    ty += 20.0f;
+    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "FAULTS", st.toggles.plateBoundaries, true, 0.84f,
                "Toggle coherent tectonic plate boundary overlay.")) {
         st.toggles.plateBoundaries = !st.toggles.plateBoundaries;
     }
-    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 19.0f, "GRID", st.toggles.gridLines, true, 0.88f,
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "GRID", st.toggles.gridLines, true, 0.84f,
                "Toggle latitude/longitude graticule & equator line.")) {
         st.toggles.gridLines = !st.toggles.gridLines;
     }
-    ty += 21.0f;
-    if (button(r, st, railX + 7.0f, ty, halfW, 19.0f, "RIVERS", st.toggles.showRivers, true, 0.88f,
+    ty += 20.0f;
+    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "RIVERS", st.toggles.showRivers, true, 0.84f,
                "Toggle downhill river channel network overlay.")) {
         st.toggles.showRivers = !st.toggles.showRivers;
     }
-    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 19.0f, interpModeName(st.interpMode).data(),
-               st.interpMode == InterpMode::BicubicAA, true, 0.88f,
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "CURRENTS", st.toggles.showCurrents, true, 0.80f,
+               "Toggle animated ocean surface gyre current streaks.")) {
+        st.toggles.showCurrents = !st.toggles.showCurrents;
+    }
+    ty += 20.0f;
+    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, interpModeName(st.interpMode).data(),
+               st.interpMode == InterpMode::BicubicAA, true, 0.84f,
                "Cycle filtering & AA: RAW / BILIN / AA+BC (I).")) {
         st.cycleInterpRequested = true;
     }
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "VITALS", st.toggles.vitalsOpen, false, 0.84f,
+               "Toggle Planet Vitals & Deep-Time History drawer (V).")) {
+        st.toggles.vitalsOpen = !st.toggles.vitalsOpen;
+    }
 
     // ------------------------------------------------------------------
-    // 3. RIGHT COLLAPSIBLE CLIMATE & AUTO-DISASTER DRAWER
+    // 3. RIGHT COLLAPSIBLE CLIMATE, AUTO CO2 & AUTO-DISASTER DRAWER
     // ------------------------------------------------------------------
+    float rightStackY = topH + 10.0f;
+    const float climW = 220.0f;
     if (st.toggles.climatePanelOpen) {
-        const float cw = 216.0f;
-        const float cxp = viewW - cw - 10.0f;
-        const float cyp = topH + 10.0f;
-        const float ch = 294.0f;
+        const float cxp = viewW - climW - 10.0f;
+        const float cyp = rightStackY;
+        const float ch = 322.0f;
 
-        r.pushRect(cxp, cyp, cw, ch, kBgPanel);
-        r.pushRectOutline(cxp, cyp, cw, ch, 1.0f, kBorder);
-        if (hit(origMX, origMY, cxp, cyp, cw, ch)) {
+        r.pushRect(cxp, cyp, climW, ch, kBgPanel);
+        r.pushRectOutline(cxp, cyp, climW, ch, 1.0f, kBorder);
+        if (hit(origMX, origMY, cxp, cyp, climW, ch)) {
             st.wantCaptureMouse = true;
         }
 
-        float sy = cyp + 10.0f;
-        r.pushText(cxp + 10.0f, sy, 1.1f, kCyan, "PLANETARY FORCING");
-        sy += 19.0f;
-        slider(r, st, 300, cxp + 10.0f, sy, cw - 20.0f, "AXIAL TILT", st.climate.axialTiltDeg, 0.0f, 45.0f, "%.1f deg",
-               "Controls seasonal strength & ITCZ latitude swing."); sy += 35.0f;
-        slider(r, st, 301, cxp + 10.0f, sy, cw - 20.0f, "SOLAR LUM",  st.climate.solarLuminosity, 0.7f, 1.35f, "%.2fx",
-               "Incoming solar energy driving global temperature."); sy += 35.0f;
-        slider(r, st, 302, cxp + 10.0f, sy, cw - 20.0f, "CO2 / GHG",  st.climate.greenhouseCO2, 0.3f, 3.00f, "%.2fx",
-               "Greenhouse warming & CO2 vegetation fertilization."); sy += 35.0f;
-        slider(r, st, 303, cxp + 10.0f, sy, cw - 20.0f, "SEA LEVEL",  st.climate.seaLevelOffset, -1.5f, 1.50f, "%+.2f km",
-               "Raise or drop global ocean baseline relative to land."); sy += 35.0f;
-        slider(r, st, 304, cxp + 10.0f, sy, cw - 20.0f, "EROSION",    st.climate.erosionRate, 0.0f, 3.00f, "%.2fx",
-               "Hydraulic, glacial & thermal weathering speed."); sy += 35.0f;
-        slider(r, st, 305, cxp + 10.0f, sy, cw - 20.0f, "TECTONICS",  st.climate.tectonicScale, 0.0f, 3.00f, "%.2fx",
-               "Global tectonic plate drift & orogeny multiplier."); sy += 38.0f;
+        float sy = cyp + 9.0f;
+        r.pushText(cxp + 10.0f, sy, 1.08f, kCyan, "PLANETARY FORCING");
+        sy += 18.0f;
+        slider(r, st, 300, cxp + 10.0f, sy, climW - 20.0f, "AXIAL TILT", st.climate.axialTiltDeg, 0.0f, 45.0f, "%.1f deg",
+               "Controls seasonal strength & ITCZ latitude swing."); sy += 34.0f;
+        slider(r, st, 301, cxp + 10.0f, sy, climW - 20.0f, "SOLAR LUM",  st.climate.solarLuminosity, 0.7f, 1.35f, "%.2fx",
+               "Incoming solar energy driving global temperature."); sy += 34.0f;
+        slider(r, st, 302, cxp + 10.0f, sy, climW - 20.0f, "CO2 / GHG",  st.climate.greenhouseCO2, 0.25f, 6.00f, "%.2fx",
+               "Greenhouse warming & CO2 vegetation fertilization."); sy += 34.0f;
+        slider(r, st, 303, cxp + 10.0f, sy, climW - 20.0f, "SEA LEVEL",  st.climate.seaLevelOffset, -1.5f, 1.50f, "%+.2f km",
+               "Raise or drop global ocean baseline relative to land."); sy += 34.0f;
+        slider(r, st, 304, cxp + 10.0f, sy, climW - 20.0f, "EROSION",    st.climate.erosionRate, 0.0f, 3.00f, "%.2fx",
+               "Hydraulic, glacial & thermal weathering speed."); sy += 34.0f;
+        slider(r, st, 305, cxp + 10.0f, sy, climW - 20.0f, "TECTONICS",  st.climate.tectonicScale, 0.0f, 3.00f, "%.2fx",
+               "Global tectonic plate drift & orogeny multiplier."); sy += 36.0f;
 
-        if (button(r, st, cxp + 10.0f, sy, cw - 42.0f, 24.0f,
+        if (button(r, st, cxp + 10.0f, sy, climW - 42.0f, 22.0f,
+                   st.climate.autoCO2 ? "AUTO CO2: ON" : "AUTO CO2: OFF",
+                   st.climate.autoCO2, true, 0.90f,
+                   "Evolve CO2 from volcanic/LIP outgassing vs silicate weathering.")) {
+            st.climate.autoCO2 = !st.climate.autoCO2;
+        }
+        helpChip(r, st, cxp + climW - 28.0f, sy, 18.0f, 22.0f,
+                 "Volcanism & flood basalts add CO2; warm rain & basalt weathering draw it down.");
+        sy += 27.0f;
+
+        if (button(r, st, cxp + 10.0f, sy, climW - 42.0f, 22.0f,
                    st.climate.autoDisasters ? "AUTO DISASTERS: ON" : "AUTO DISASTERS: OFF",
-                   st.climate.autoDisasters, false, 0.94f,
+                   st.climate.autoDisasters, false, 0.90f,
                    "Allow natural eruptions, quakes, tsunamis & cyclones to spawn automatically.")) {
             st.climate.autoDisasters = !st.climate.autoDisasters;
         }
-        helpChip(r, st, cxp + cw - 28.0f, sy, 18.0f, 24.0f,
+        helpChip(r, st, cxp + climW - 28.0f, sy, 18.0f, 22.0f,
                  "Natural hazards spawn from real magma, fault stress & warm tropical ocean lows.");
+
+        rightStackY = cyp + ch + 8.0f;
+    }
+
+    // ------------------------------------------------------------------
+    // 3B. PLANET VITALS & DEEP-TIME HISTORY CHARTS DRAWER
+    // ------------------------------------------------------------------
+    if (st.toggles.vitalsOpen) {
+        const float vw = 286.0f;
+        const float vh = 266.0f;
+        const float vx = st.toggles.climatePanelOpen
+                             ? (viewW - climW - 20.0f - vw)
+                             : (viewW - vw - 10.0f);
+        const float vy = topH + 10.0f;
+
+        r.pushRect(vx, vy, vw, vh, kBgPanel);
+        r.pushRectOutline(vx, vy, vw, vh, 1.0f, kBorder);
+        if (hit(origMX, origMY, vx, vy, vw, vh)) {
+            st.wantCaptureMouse = true;
+        }
+
+        r.pushText(vx + 10.0f, vy + 9.0f, 1.04f, kAmber, "PLANET VITALS  |  HISTORY");
+        if (button(r, st, vx + vw - 26.0f, vy + 6.0f, 18.0f, 16.0f, "X", false, false, 0.85f,
+                   "Close Planet Vitals drawer (V).")) {
+            st.toggles.vitalsOpen = false;
+        }
+
+        char vRow1[64], vRow2[64], vRow3[64], vRow4[64];
+        float totalIcePct = (vitals.seaIceFraction + vitals.landIceFraction) * 100.0f;
+        std::snprintf(vRow1, sizeof(vRow1), "TMP %+5.1fC   ALB %.2f", vitals.meanTempC, vitals.globalAlbedo);
+        std::snprintf(vRow2, sizeof(vRow2), "LND %4.1f%%   ICE %4.1f%%", vitals.landFraction * 100.0f, totalIcePct);
+        std::snprintf(vRow3, sizeof(vRow3), "FLR %4.1f%%   CO2 %.2fx%s",
+                      vitals.floraFraction * 100.0f, st.climate.greenhouseCO2,
+                      st.climate.autoCO2 ? "*" : "");
+        std::snprintf(vRow4, sizeof(vRow4), "VOL %.2f LIP %.1f%% C:%+.2f",
+                      vitals.volcanicFlux, vitals.lipBasaltFrac * 100.0f,
+                      vitals.co2OutgasRate - vitals.silicateWeathering);
+
+        r.pushText(vx + 10.0f, vy + 27.0f, 0.94f, kText, vRow1);
+        r.pushText(vx + 10.0f, vy + 40.0f, 0.94f, kCyan, vRow2);
+        r.pushText(vx + 10.0f, vy + 53.0f, 0.94f, kGreen, vRow3);
+        r.pushText(vx + 10.0f, vy + 66.0f, 0.90f, kTextMuted, vRow4);
+
+        // Chart 1: Temperature (Amber) & CO2 Ratio (Cyan)
+        float c1x = vx + 10.0f;
+        float c1y = vy + 82.0f;
+        float cw = vw - 20.0f;
+        float ch = 78.0f;
+        r.pushRect(c1x, c1y, cw, ch, kBgInput);
+        r.pushRectOutline(c1x, c1y, cw, ch, 1.0f, kBorder);
+        float zeroTempY = c1y + ch - 1.0f - (45.0f / 90.0f) * (ch - 2.0f);
+        r.pushRect(c1x + 1.0f, zeroTempY, cw - 2.0f, 1.0f, { 0.25f, 0.34f, 0.42f, 0.6f });
+        r.pushText(c1x + 4.0f, c1y + 3.0f, 0.80f, kAmber, "TEMP [-45..+45C]");
+        r.pushText(c1x + cw - 92.0f, c1y + 3.0f, 0.80f, kCyan, "CO2 [0.2..6x]");
+        drawHistorySeries(r, c1x + 2.0f, c1y + 12.0f, cw - 4.0f, ch - 14.0f, history,
+                          [](const PlanetHistorySample& s) { return s.meanTempC; }, -45.0f, 45.0f, kAmber);
+        drawHistorySeries(r, c1x + 2.0f, c1y + 12.0f, cw - 4.0f, ch - 14.0f, history,
+                          [](const PlanetHistorySample& s) { return s.co2Ratio; }, 0.2f, 6.0f, kCyan);
+
+        // Chart 2: Ice % (Cyan-White), Flora % (Green), Magma Flux (Red)
+        float c2y = c1y + ch + 8.0f;
+        r.pushRect(c1x, c2y, cw, ch, kBgInput);
+        r.pushRectOutline(c1x, c2y, cw, ch, 1.0f, kBorder);
+        r.pushText(c1x + 4.0f, c2y + 3.0f, 0.80f, kText, "ICE%");
+        r.pushText(c1x + 44.0f, c2y + 3.0f, 0.80f, kGreen, "FLORA%");
+        r.pushText(c1x + 100.0f, c2y + 3.0f, 0.80f, kHazardRed, "MAGMA");
+        char spanBuf[48];
+        if (history.size() >= 2) {
+            std::snprintf(spanBuf, sizeof(spanBuf), "%.1f..%.1f Ma",
+                          history.front().timeMa, history.back().timeMa);
+        } else {
+            std::snprintf(spanBuf, sizeof(spanBuf), "%zu PTS", history.size());
+        }
+        r.pushText(c1x + cw - r.measureText(0.78f, spanBuf) - 4.0f, c2y + 3.0f, 0.78f, kTextMuted, spanBuf);
+        drawHistorySeries(r, c1x + 2.0f, c2y + 12.0f, cw - 4.0f, ch - 14.0f, history,
+                          [](const PlanetHistorySample& s) { return s.icePct; }, 0.0f, 100.0f, kText);
+        drawHistorySeries(r, c1x + 2.0f, c2y + 12.0f, cw - 4.0f, ch - 14.0f, history,
+                          [](const PlanetHistorySample& s) { return s.floraPct; }, 0.0f, 100.0f, kGreen);
+        drawHistorySeries(r, c1x + 2.0f, c2y + 12.0f, cw - 4.0f, ch - 14.0f, history,
+                          [](const PlanetHistorySample& s) { return s.magmaFlux * 100.0f; }, 0.0f, 100.0f, kHazardRed);
+
+        if (!st.toggles.climatePanelOpen) {
+            rightStackY = vy + vh + 8.0f;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1136,20 +1281,20 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     }
 
     // ------------------------------------------------------------------
-    // 5. CURSOR TELEMETRY CHIP (26 Biomes, Hydrology, Flora & Hazards)
+    // 5. CURSOR TELEMETRY CHIP (26 Biomes, Hydrology, Provinces, Currents & Hazards)
     // ------------------------------------------------------------------
     if (tel.valid) {
-        float cw = 224.0f;
-        float ch = 108.0f;
+        float cw = 232.0f;
+        float ch = 138.0f;
         float tx = viewW - cw - 10.0f;
-        float ty2 = st.toggles.climatePanelOpen ? (topH + 314.0f) : (topH + 10.0f);
+        float ty2 = rightStackY;
         r.pushRect(tx, ty2, cw, ch, kBgPanel);
         r.pushRectOutline(tx, ty2, cw, ch, 1.0f, kBorder);
 
         float lonDeg = (tel.u - 0.5f) * 360.0f;
         float latDeg = (0.5f - tel.v) * 180.0f;
 
-        char l1[64], l2[64], l3[64], l4[64], l5[64], l6[64];
+        char l1[64], l2[64], l3[64], l4[64], l5[64], l6[64], l7[64], l8[64];
         std::snprintf(l1, sizeof(l1), "%+06.1fE %+05.1fN  P%02u", lonDeg, latDeg, tel.plateId);
         std::snprintf(l2, sizeof(l2), "ELV %+5.2fkm | %s", tel.elevationKm, biomeShortName(tel.biomeId).data());
         std::snprintf(l3, sizeof(l3), "TMP %+5.1fC  RN %02.0f%%  IC %02.0f%%",
@@ -1159,27 +1304,33 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st, 
                       (tel.snowPhase > 0.5f) ? " *" : "");
         std::snprintf(l5, sizeof(l5), "C:%4.1f O:%3.1f S:%3.1fkm",
                       tel.continentalKm, tel.oceanicKm, tel.sedimentKm);
+        std::snprintf(l6, sizeof(l6), "ARC %2.0f%% RFT %2.0f%% LIP %3.1fkm",
+                      tel.volcanicArc * 100.0f, tel.riftIntensity * 100.0f, tel.lipBasaltKm);
+        std::snprintf(l7, sizeof(l7), "CUR %3.2f SST %+4.1fC UPW %2.0f%%",
+                      tel.oceanCurrSpeed, tel.sstAnomaly, tel.upwelling * 100.0f);
 
         HudColor hazCol = kGreen;
         if (tel.seismic > 0.25f) {
-            std::snprintf(l6, sizeof(l6), "FLR %2.0f%% ASH %2.0f%% | QUAKE", tel.flora * 100.0f, tel.ash * 100.0f);
+            std::snprintf(l8, sizeof(l8), "FLR %2.0f%% ASH %2.0f%% | QUAKE", tel.flora * 100.0f, tel.ash * 100.0f);
             hazCol = kHazardRed;
         } else if (std::fabs(tel.waveHeight) > 0.20f) {
-            std::snprintf(l6, sizeof(l6), "FLR %2.0f%% ASH %2.0f%% | SURGE", tel.flora * 100.0f, tel.ash * 100.0f);
+            std::snprintf(l8, sizeof(l8), "FLR %2.0f%% ASH %2.0f%% | SURGE", tel.flora * 100.0f, tel.ash * 100.0f);
             hazCol = kCyan;
         } else if (tel.cyclone > 0.20f) {
-            std::snprintf(l6, sizeof(l6), "FLR %2.0f%% ASH %2.0f%% | STORM", tel.flora * 100.0f, tel.ash * 100.0f);
+            std::snprintf(l8, sizeof(l8), "FLR %2.0f%% ASH %2.0f%% | STORM", tel.flora * 100.0f, tel.ash * 100.0f);
             hazCol = kAmber;
         } else {
-            std::snprintf(l6, sizeof(l6), "FLR %2.0f%%  ASH %2.0f%%", tel.flora * 100.0f, tel.ash * 100.0f);
+            std::snprintf(l8, sizeof(l8), "FLR %2.0f%%  ASH %2.0f%%", tel.flora * 100.0f, tel.ash * 100.0f);
         }
 
-        r.pushText(tx + 8.0f, ty2 + 8.0f,  0.98f, kCyan, l1);
-        r.pushText(tx + 8.0f, ty2 + 24.0f, 0.98f, kText, l2);
-        r.pushText(tx + 8.0f, ty2 + 40.0f, 0.98f, kTextMuted, l3);
-        r.pushText(tx + 8.0f, ty2 + 56.0f, 0.98f, kCyan, l4);
-        r.pushText(tx + 8.0f, ty2 + 72.0f, 0.98f, kAmber, l5);
-        r.pushText(tx + 8.0f, ty2 + 88.0f, 0.98f, hazCol, l6);
+        r.pushText(tx + 8.0f, ty2 + 8.0f,   0.96f, kCyan, l1);
+        r.pushText(tx + 8.0f, ty2 + 23.0f,  0.96f, kText, l2);
+        r.pushText(tx + 8.0f, ty2 + 38.0f,  0.96f, kTextMuted, l3);
+        r.pushText(tx + 8.0f, ty2 + 53.0f,  0.96f, kCyan, l4);
+        r.pushText(tx + 8.0f, ty2 + 68.0f,  0.96f, kAmber, l5);
+        r.pushText(tx + 8.0f, ty2 + 83.0f,  0.94f, kHazardRed, l6);
+        r.pushText(tx + 8.0f, ty2 + 98.0f,  0.94f, kCyan, l7);
+        r.pushText(tx + 8.0f, ty2 + 114.0f, 0.96f, hazCol, l8);
     }
 
     // ------------------------------------------------------------------

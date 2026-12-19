@@ -116,7 +116,7 @@ void main() {
     if (useBlueprint) {
         ivec2 bpSize = textureSize(texBlueprint, 0);
         int bpW = bpSize.x;
-        int bpH = bpSize.y / 2; // stacked 512x512: top=blueprint, bottom=era detail
+        int bpH = bpSize.y / 3; // stacked 512x768: 0=plate/edge/hotspot, 1=era detail, 2=province/arc/rift/LIP
         ivec2 bpC = ivec2(int(floor(uv.x * float(bpW))) % bpW, clamp(int(floor(uv.y * float(bpH))), 0, bpH - 1));
         vec4 bp = texelFetch(texBlueprint, bpC, 0);
         // Bilinear sample era detail from bottom half

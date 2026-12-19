@@ -21,6 +21,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <vector>
 
 using namespace lithos;
 
@@ -293,10 +294,12 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.simSpeed = settings.simSpeed;
     hudState.toggles.globeView = settings.globeView;
     hudState.toggles.showRivers = settings.showRivers;
+    hudState.toggles.showCurrents = settings.showCurrents;
     hudState.interpMode = settings.interpMode;
     hudState.activeEarthEra = EarthEra(std::min<uint32_t>(settings.lastEarthEra, kEarthEraCount - 1));
     hudState.eraModal.selected = hudState.activeEarthEra;
     hudState.climate.autoDisasters = settings.autoDisasters;
+    hudState.climate.autoCO2 = settings.autoCO2;
     hudState.config.gpuDriverName = backend->driverName();
     hudState.config.activeBackendLabel = std::string(backendKindShortName(backend->kind()));
     hudState.config.activeBackendKind = backend->kind();
@@ -497,10 +500,12 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.simSpeed = settings.simSpeed;
     hudState.toggles.globeView = settings.globeView;
     hudState.toggles.showRivers = settings.showRivers;
+    hudState.toggles.showCurrents = settings.showCurrents;
     hudState.interpMode = settings.interpMode;
     hudState.activeEarthEra = EarthEra(std::min<uint32_t>(settings.lastEarthEra, kEarthEraCount - 1));
     hudState.eraModal.selected = hudState.activeEarthEra;
     hudState.climate.autoDisasters = settings.autoDisasters;
+    hudState.climate.autoCO2 = settings.autoCO2;
     hudState.seed = settings.seed;
     hudState.gridW = sessionGridW;
     hudState.gridH = sessionGridH;
@@ -522,11 +527,15 @@ int main(int /*argc*/, char** /*argv*/) {
     Camera cam{};
     cam.setMode(settings.globeView ? ProjectionMode::Globe3D : ProjectionMode::Flat2D);
     SliceState slice{};
+    std::vector<PlanetHistorySample> history;
+    history.reserve(kPlanetHistoryCapacity);
 
-    float lensWeights[kLensCount]{ 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    float lensWeights[kLensCount]{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
     double geoAccum = 0.0;
     double weatherAccum = 0.0;
+    double vitalsAccum = 0.25;
+    double historyAccum = 0.40;
     const double geoStepInterval = 1.0 / 12.0;
     const double weatherStepInterval = 1.0 / 30.0;
 
@@ -540,12 +549,16 @@ int main(int /*argc*/, char** /*argv*/) {
     bool needsVisualRefresh = true;
     float prevSeaLevel = hudState.climate.seaLevelOffset;
     bool prevShowRivers = hudState.toggles.showRivers;
+    bool prevShowCurrents = hudState.toggles.showCurrents;
+    bool prevAutoCO2 = hudState.climate.autoCO2;
     float prevMouseU = 0.5f;
     float prevMouseV = 0.5f;
     float lastMouseX = 0.0f;
     float lastMouseY = 0.0f;
     float fpsSmooth = 60.0f;
     TouchTracker touch{};
+
+    backend->requestPlanetVitals();
 
     uint64_t perfFreq = SDL_GetPerformanceFrequency();
     uint64_t prevCounter = SDL_GetPerformanceCounter();
@@ -602,6 +615,10 @@ int main(int /*argc*/, char** /*argv*/) {
         seasonPhase = 0.3f;
         backend->setWorldBlueprint(&blueprint);
         backend->regenerate(hudState.seed, hudState.climate);
+        history.clear();
+        vitalsAccum = 0.25;
+        historyAccum = 0.40;
+        backend->requestPlanetVitals();
         needsVisualRefresh = true;
         saveAppSettings(settings);
         hudState.showToast(std::string("Loaded Earth Era: ") + std::string(earthEraName(era)), 3.2f);
@@ -818,6 +835,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         else if (k == SDLK_SPACE) hudState.paused = !hudState.paused;
                         else if (k == SDLK_G) toggleGlobeMode();
                         else if (k == SDLK_I) cycleInterpMode();
+                        else if (k == SDLK_V) hudState.toggles.vitalsOpen = !hudState.toggles.vitalsOpen;
                         else if (k == SDLK_TAB) hudState.toggles.sliceOpen = !hudState.toggles.sliceOpen;
                         else if (k == SDLK_C) hudState.toggles.climatePanelOpen = !hudState.toggles.climatePanelOpen;
                         else if (k == SDLK_R) hudState.regenerateRequested = true;
@@ -827,6 +845,8 @@ int main(int /*argc*/, char** /*argv*/) {
                         else if (k == SDLK_MINUS) cam.zoomBy(1.0f / 1.22f, cam.centerU, cam.centerV);
                         else if (k >= SDLK_1 && k <= SDLK_9) {
                             hudState.activeLens = ViewLens(uint32_t(k - SDLK_1));
+                        } else if (k == SDLK_0) {
+                            hudState.activeLens = ViewLens::OceanCurrents;
                         }
                     }
                     break;
@@ -862,14 +882,26 @@ int main(int /*argc*/, char** /*argv*/) {
         {
             FrameProfiler::ScopedStage telScope(profiler, FrameProfiler::Telemetry);
             backend->pollCursorTelemetry();
+            backend->pollPlanetVitals();
         }
-        hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState, backend->telemetry());
+        hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState,
+                           backend->telemetry(), backend->vitals(), history);
         syncTextInput(hudState.config.open && !hudState.help.open && !hudState.eraModal.open &&
                       hudState.config.focusedField != TextFieldId::None);
 
         if (hudState.toggles.showRivers != prevShowRivers) {
             prevShowRivers = hudState.toggles.showRivers;
             settings.showRivers = hudState.toggles.showRivers;
+            saveAppSettings(settings);
+        }
+        if (hudState.toggles.showCurrents != prevShowCurrents) {
+            prevShowCurrents = hudState.toggles.showCurrents;
+            settings.showCurrents = hudState.toggles.showCurrents;
+            saveAppSettings(settings);
+        }
+        if (hudState.climate.autoCO2 != prevAutoCO2) {
+            prevAutoCO2 = hudState.climate.autoCO2;
+            settings.autoCO2 = hudState.climate.autoCO2;
             saveAppSettings(settings);
         }
         if (hudState.toggleGlobeRequested) {
@@ -933,6 +965,10 @@ int main(int /*argc*/, char** /*argv*/) {
                 timeMa = 0.0f;
                 backend->setWorldBlueprint(&blueprint);
                 backend->regenerate(hudState.seed, hudState.climate);
+                history.clear();
+                vitalsAccum = 0.25;
+                historyAccum = 0.40;
+                backend->requestPlanetVitals();
                 needsVisualRefresh = true;
                 hudState.showToast("Generated Planet from Custom Blueprint");
             }
@@ -947,9 +983,13 @@ int main(int /*argc*/, char** /*argv*/) {
             settings = hudState.config.draft;
             hudState.simSpeed = settings.simSpeed;
             hudState.climate.autoDisasters = settings.autoDisasters;
+            hudState.climate.autoCO2 = settings.autoCO2;
+            prevAutoCO2 = settings.autoCO2;
             hudState.interpMode = settings.interpMode;
             hudState.toggles.showRivers = settings.showRivers;
             prevShowRivers = settings.showRivers;
+            hudState.toggles.showCurrents = settings.showCurrents;
+            prevShowCurrents = settings.showCurrents;
             if (settings.globeView != prev.globeView) {
                 cam.setMode(settings.globeView ? ProjectionMode::Globe3D : ProjectionMode::Flat2D);
                 hudState.toggles.globeView = settings.globeView;
@@ -989,6 +1029,10 @@ int main(int /*argc*/, char** /*argv*/) {
                     hudState.gridW = sessionGridW;
                     hudState.gridH = sessionGridH;
                     hudState.seed = settings.seed;
+                    history.clear();
+                    vitalsAccum = 0.25;
+                    historyAccum = 0.40;
+                    backend->requestPlanetVitals();
                     needsVisualRefresh = true;
                     hudState.showToast("Resized Grid to " + std::to_string(sessionGridW) + "x" +
                                        std::to_string(sessionGridH));
@@ -1001,6 +1045,10 @@ int main(int /*argc*/, char** /*argv*/) {
                 backend->setWorldBlueprint(nullptr);
                 blueprint.active = false;
                 backend->regenerate(settings.seed, hudState.climate);
+                history.clear();
+                vitalsAccum = 0.25;
+                historyAccum = 0.40;
+                backend->requestPlanetVitals();
                 needsVisualRefresh = true;
                 hudState.showToast("Regenerated Seed #" + std::to_string(settings.seed));
             } else if (settings.backend != hudState.config.startupBackendPref) {
@@ -1028,12 +1076,17 @@ int main(int /*argc*/, char** /*argv*/) {
             backend->setWorldBlueprint(nullptr);
             blueprint.active = false;
             backend->regenerate(hudState.seed, hudState.climate);
+            history.clear();
+            vitalsAccum = 0.25;
+            historyAccum = 0.40;
+            backend->requestPlanetVitals();
             needsVisualRefresh = true;
             hudState.showToast("Generated Planet Seed #" + std::to_string(hudState.seed));
         }
         if (hudState.saveRequested) {
             hudState.saveRequested = false;
             WorldSnapshot snap;
+            snap.history = history;
             if (backend->exportSnapshot(snap, hudState.seed, timeMa, seasonPhase, hudState.climate, slice) &&
                 saveWorldSnapshot(settings.snapshotPath, snap)) {
                 hudState.showToast("Saved: " + settings.snapshotPath);
@@ -1061,7 +1114,17 @@ int main(int /*argc*/, char** /*argv*/) {
                     timeMa = snap.timeMa;
                     seasonPhase = snap.seasonPhase;
                     hudState.climate = snap.climate;
+                    prevAutoCO2 = hudState.climate.autoCO2;
                     slice = snap.slice;
+                    history = snap.history;
+                    if (history.size() > kPlanetHistoryCapacity) {
+                        history.erase(history.begin(),
+                                      history.begin() + (history.size() - kPlanetHistoryCapacity));
+                    }
+                    vitalsAccum = 0.25;
+                    historyAccum = 0.0;
+                    backend->requestPlanetVitals();
+                    needsVisualRefresh = true;
                     hudState.showToast("Loaded: " + settings.snapshotPath);
                 } else {
                     hudState.showToast("Load Failed");
@@ -1162,11 +1225,14 @@ int main(int /*argc*/, char** /*argv*/) {
         regimeRates(hudState.regime, hudState.timeWarp * settings.simSpeed, geoRate, weatherRate, seasonRate);
 
         bool didAnyStep = false;
+        float dtGeoLastStep = 0.0f;
         if ((!hudState.paused && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) ||
             hudState.stepOnceRequested) {
             float dtEff = hudState.stepOnceRequested ? float(geoStepInterval) : frameDt;
             geoAccum += double(dtEff);
             weatherAccum += double(dtEff);
+            vitalsAccum += double(dtEff);
+            historyAccum += double(dtEff);
             seasonPhase = std::fmod(seasonPhase + dtEff * seasonRate, 6.2831853f);
 
             if (weatherAccum >= weatherStepInterval || hudState.stepOnceRequested) {
@@ -1185,11 +1251,42 @@ int main(int /*argc*/, char** /*argv*/) {
                     FrameProfiler::ScopedStage gScope(profiler, FrameProfiler::SimGeo);
                     backend->stepGeoPass(simU);
                     timeMa += dtGeoStep * 0.25f;
+                    dtGeoLastStep = dtGeoStep;
                     didAnyStep = true;
                 }
                 geoAccum = std::fmod(geoAccum, geoStepInterval);
             }
             hudState.stepOnceRequested = false;
+        }
+
+        if (vitalsAccum >= 0.25 || didAnyStep) {
+            if (vitalsAccum >= 0.25 || dtGeoLastStep > 0.0f) {
+                backend->requestPlanetVitals();
+                vitalsAccum = 0.0;
+            }
+        }
+        const PlanetVitals& pv = backend->vitals();
+        if (didAnyStep && hudState.climate.autoCO2 && pv.valid) {
+            float dtCarbon = std::clamp(dtGeoLastStep * 0.09f + 0.0025f * frameDt * hudState.simSpeed, 0.0f, 0.08f);
+            float netCO2 = pv.co2OutgasRate - pv.silicateWeathering;
+            hudState.climate.greenhouseCO2 = std::clamp(
+                hudState.climate.greenhouseCO2 + netCO2 * dtCarbon, 0.25f, 6.00f);
+        }
+        if (pv.valid && (history.empty() || historyAccum >= 0.45)) {
+            historyAccum = 0.0;
+            PlanetHistorySample sample{};
+            sample.timeMa = timeMa;
+            sample.meanTempC = pv.meanTempC;
+            sample.co2Ratio = hudState.climate.greenhouseCO2;
+            sample.seaLevelKm = hudState.climate.seaLevelOffset;
+            sample.landPct = pv.landFraction * 100.0f;
+            sample.icePct = (pv.seaIceFraction + pv.landIceFraction) * 100.0f;
+            sample.floraPct = pv.floraFraction * 100.0f;
+            sample.magmaFlux = pv.volcanicFlux;
+            if (history.size() >= kPlanetHistoryCapacity) {
+                history.erase(history.begin());
+            }
+            history.push_back(sample);
         }
 
         {
@@ -1256,6 +1353,8 @@ int main(int /*argc*/, char** /*argv*/) {
         worldU.lensW1 = { lensWeights[4], lensWeights[5], lensWeights[6], lensWeights[7] };
         worldU.lensW2 = { lensWeights[8], 0.0f, float(hudState.interpMode), hudState.toggles.showRivers ? 1.0f : 0.0f };
         cam.writeGlobeUniforms(worldU);
+        worldU.globeRight[3] = lensWeights[9];
+        worldU.globeUp[3] = hudState.toggles.showCurrents ? 1.0f : 0.0f;
 
         SliceDrawerRect sliceRect = hud.computeSliceRect(viewW, viewH, hudState.toggles);
         SliceRenderUniforms sliceU{};

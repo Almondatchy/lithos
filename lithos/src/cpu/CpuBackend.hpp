@@ -80,6 +80,9 @@ public:
     void requestCursorTelemetry(float u, float v, float seaLevelOffset) override;
     void pollCursorTelemetry() override;
     const CursorTelemetry& telemetry() const override { return telemetry_; }
+    void requestPlanetVitals() override;
+    void pollPlanetVitals() override {}
+    const PlanetVitals& vitals() const override { return vitals_; }
     bool consumeDisasterEvent(DisasterEvent& outEvent) override;
 
     uint32_t gridW() const override { return gridW_; }
@@ -125,6 +128,9 @@ private:
     float sampleStormLut(float u, float v, float t) const;
     void seedFloraFromClimate(float seaLevelOffset);
     void seedHydroFromClimate(float seaLevelOffset);
+    void seedProvinceFromBlueprint();
+    void seedOceanFromClimate(float seaLevelOffset);
+    void updateVitals(float seaLevelOffset);
     void pushDisasterEvent(DisasterKind kind, float u, float v, float magnitude, const char* label);
 
     void allocateSim();
@@ -189,11 +195,15 @@ private:
     CpuPingPong flora_;               // R=biomass, G=health, B=ash, A=scar
     CpuPingPong hazard_;              // R=seismic, G=tsunami, B=cyclone, A=eruption
     CpuPingPong hydro_;               // R=riverFlow, G=precipRate, B=wetness, A=snowPhase
+    CpuPingPong province_;            // R=volcanicArc, G=riftZone, B=lipBasaltKm, A=provinceAge
+    CpuPingPong ocean_;               // R=currU, G=currV, B=sstAnomaly, A=upwelling
     std::vector<Vec4f> normalBiome_;
 
     float naturalEventCooldown_ = 4.0f;
+    float lastSeaLevelOffset_ = 0.0f;
     std::vector<DisasterEvent> eventQueue_;
     CursorTelemetry telemetry_{};
+    PlanetVitals vitals_{};
 };
 
 } // namespace lithos

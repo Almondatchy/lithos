@@ -40,6 +40,10 @@ public:
     void pollCursorTelemetry() override;
     const CursorTelemetry& telemetry() const override { return sim_.telemetry(); }
 
+    void requestPlanetVitals() override;
+    void pollPlanetVitals() override;
+    const PlanetVitals& vitals() const override { return sim_.vitals(); }
+
     uint32_t gridW() const override { return sim_.gridW(); }
     uint32_t gridH() const override { return sim_.gridH(); }
     uint32_t numPlates() const override { return sim_.numPlates(); }

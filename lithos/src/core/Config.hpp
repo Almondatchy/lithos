@@ -62,10 +62,10 @@ struct GridPreset {
 };
 
 inline constexpr std::array<GridPreset, 4> kGridPresets{{
-    {  512,  256,  "512x256",    18 },
-    { 1024,  512, "1024x512",    72 },
-    { 2048, 1024, "2048x1024",  288 },
-    { 4096, 2048, "4096x2048", 1152 }
+    {  512,  256,  "512x256",    21 },
+    { 1024,  512, "1024x512",    84 },
+    { 2048, 1024, "2048x1024",  336 },
+    { 4096, 2048, "4096x2048", 1344 }
 }};
 
 inline constexpr std::array<float, 5> kSimSpeedPresets{{ 0.25f, 0.5f, 1.0f, 2.0f, 4.0f }};
@@ -98,8 +98,10 @@ struct AppSettings {
     float simSpeed = 1.0f;
     bool globeView = false;
     bool autoDisasters = true;
+    bool autoCO2 = true;
     InterpMode interpMode = InterpMode::BicubicAA;
     bool showRivers = true;
+    bool showCurrents = false;
     uint32_t lastEarthEra = uint32_t(EarthEra::Modern);
     int windowWidth = 1440;
     int windowHeight = 860;

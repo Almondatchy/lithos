@@ -81,6 +81,14 @@ void VulkanBackend::pollCursorTelemetry() {
     if (simInitialized_) sim_.pollCursorTelemetry();
 }
 
+void VulkanBackend::requestPlanetVitals() {
+    if (simInitialized_) sim_.requestPlanetVitals();
+}
+
+void VulkanBackend::pollPlanetVitals() {
+    if (simInitialized_) sim_.pollPlanetVitals();
+}
+
 bool VulkanBackend::exportSnapshot(WorldSnapshot& outSnap, uint32_t seed, float timeMa, float seasonPhase,
                                    const ClimateParams& climate, const SliceState& slice) const {
     return simInitialized_ && sim_.exportSnapshot(outSnap, seed, timeMa, seasonPhase, climate, slice);

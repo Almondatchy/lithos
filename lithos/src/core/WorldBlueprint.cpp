@@ -61,7 +61,9 @@ void WorldBlueprint::clear() {
     plates_.fill(GpuPlate{});
     hotspots_.clear();
     eraDetailRgba_.clear();
+    provinceDetailRgba_.clear();
     hasEraDetail_ = false;
+    hasProvinceDetail_ = false;
 
     // Start with one neutral oceanic plate until borders are drawn or auto-seeded
     numPlates_ = 1;
@@ -499,20 +501,48 @@ void WorldBlueprint::setEraDetail(std::vector<uint8_t> rgba512x256) {
     }
 }
 
-void WorldBlueprint::clearEraDetail() {
-    eraDetailRgba_.clear();
-    hasEraDetail_ = false;
+void WorldBlueprint::setEraProvinceDetail(std::vector<uint8_t> rgba512x256) {
+    if (rgba512x256.size() == size_t(kBlueprintW) * size_t(kBlueprintH) * 4u) {
+        provinceDetailRgba_ = std::move(rgba512x256);
+        hasProvinceDetail_ = true;
+        ++version;
+    }
+}
+
+void WorldBlueprint::setPrebakedPlates(uint32_t count,
+                                       const std::array<GpuPlate, kMaxPlates>& plates,
+                                       std::vector<uint8_t> plateIds512x256,
+                                       std::vector<uint8_t> borderMask512x256) {
+    const size_t N = size_t(kBlueprintW) * size_t(kBlueprintH);
+    if (plateIds512x256.size() != N || borderMask512x256.size() != N) return;
+    numPlates_ = std::clamp(count, 1u, kMaxPlates);
+    plates_ = plates;
+    plateIds_ = std::move(plateIds512x256);
+    borderMask_ = std::move(borderMask512x256);
+    undoStack_.clear();
     ++version;
 }
 
-void WorldBlueprint::packRgba8Stacked(std::vector<uint8_t>& outRgba512x512) const {
-    const size_t halfBytes = size_t(kBlueprintW) * size_t(kBlueprintH) * 4u;
+void WorldBlueprint::clearEraDetail() {
+    eraDetailRgba_.clear();
+    provinceDetailRgba_.clear();
+    hasEraDetail_ = false;
+    hasProvinceDetail_ = false;
+    ++version;
+}
+
+void WorldBlueprint::packRgba8Stacked(std::vector<uint8_t>& outRgba512x768) const {
+    const size_t bandBytes = size_t(kBlueprintW) * size_t(kBlueprintH) * 4u;
     std::vector<uint8_t> top;
     packRgba8(top);
-    outRgba512x512.assign(halfBytes * 2u, 0u);
-    std::copy(top.begin(), top.end(), outRgba512x512.begin());
+    outRgba512x768.assign(bandBytes * 3u, 0u);
+    std::copy(top.begin(), top.end(), outRgba512x768.begin());
     if (hasEraDetail()) {
-        std::copy(eraDetailRgba_.begin(), eraDetailRgba_.end(), outRgba512x512.begin() + std::ptrdiff_t(halfBytes));
+        std::copy(eraDetailRgba_.begin(), eraDetailRgba_.end(), outRgba512x768.begin() + std::ptrdiff_t(bandBytes));
+    }
+    if (hasProvinceDetail()) {
+        std::copy(provinceDetailRgba_.begin(), provinceDetailRgba_.end(),
+                  outRgba512x768.begin() + std::ptrdiff_t(bandBytes * 2u));
     }
 }
 

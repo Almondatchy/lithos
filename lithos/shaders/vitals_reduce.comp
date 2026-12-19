@@ -1,0 +1,133 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures 0..5
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 3, rg16f)   uniform readonly image2D inCloud;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inFlora;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inProvince;
+
+// Set 1: Read-write storage buffer (3 x vec4 = 48 bytes)
+layout(set = 1, binding = 0, std430) writeonly buffer VitalsOut {
+    vec4 data[3];
+} outBuf;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+const float PI = 3.14159265359;
+
+shared vec4 sA[256];
+shared vec4 sB[256];
+shared vec4 sC[256];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
+
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    int sx = max(1, W / 64);
+    int sy = max(1, H / 32);
+    float seaLevel = u.climate0.w;
+
+    vec4 accA = vec4(0.0);
+    vec4 accB = vec4(0.0);
+    vec4 accC = vec4(0.0);
+
+    for (uint ry = 0u; ry < 2u; ++ry) {
+        int y = min(H - 1, (sy / 2) + int(ly + ry * 16u) * sy);
+        float v = (float(y) + 0.5) / float(H);
+        float wLat = max(0.22, cos((v - 0.5) * PI));
+        for (uint rx = 0u; rx < 4u; ++rx) {
+            int x = min(W - 1, (sx / 2) + int(lx + rx * 16u) * sx);
+            ivec2 p = ivec2(x, y);
+            vec4 c  = imageLoad(inCrust, p);
+            vec4 t  = imageLoad(inTectonic, p);
+            vec4 l  = imageLoad(inClimate, p);
+            vec2 cl = imageLoad(inCloud, p).xy;
+            vec4 fl = imageLoad(inFlora, p);
+            vec4 pv = imageLoad(inProvince, p);
+
+            float elev = c.w - seaLevel;
+            bool isLand = (elev >= 0.0);
+            float tempC = l.x;
+            float precip = l.y;
+            float ice = clamp(l.z, 0.0, 1.0);
+            float cloudCov = clamp(cl.x * 0.72 + cl.y * 0.45, 0.0, 1.0);
+            float bio = clamp(fl.x, 0.0, 1.0);
+            float lip = pv.z;
+
+            float surfAlb = isLand ? mix(0.24, 0.13, bio) : 0.07;
+            surfAlb = mix(surfAlb, 0.80, ice);
+            float cellAlb = mix(surfAlb, 0.56, cloudCov * 0.72);
+
+            accA.x += wLat;
+            accA.y += wLat * tempC;
+            accA.z += wLat * cellAlb;
+            if (isLand) {
+                accA.w += wLat;
+                accB.y += wLat * ice;
+                accB.z += wLat * bio;
+                float tempFactor = exp(clamp((tempC - 14.0) * 0.045, -1.6, 1.8));
+                float basaltMult = (lip > 0.25) ? (1.0 + min(1.5, lip * 0.30)) : 1.0;
+                float bioAssist = 0.65 + 0.55 * bio;
+                accC.z += wLat * tempFactor * (0.25 + 0.95 * precip) * basaltMult * bioAssist;
+            } else {
+                accB.x += wLat * ice;
+            }
+            float mag = max(t.w, pv.x * 0.65 + pv.y * 0.45);
+            accB.w += wLat * mag;
+            if (lip > 0.25) {
+                accC.x += wLat;
+                if (pv.w < 0.18) accC.y += wLat * (0.18 - pv.w) * 4.0 * lip;
+            }
+            accC.y += wLat * (pv.x * 0.55 + pv.y * 0.40);
+        }
+    }
+
+    sA[tid] = accA;
+    sB[tid] = accB;
+    sC[tid] = accC;
+    barrier();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            sA[tid] += sA[tid + s];
+            sB[tid] += sB[tid + s];
+            sC[tid] += sC[tid + s];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        float w = max(1e-4, sA[0].x);
+        float landW = sA[0].w;
+        float meanT = sA[0].y / w;
+        float globAlb = sA[0].z / w;
+        float landF = landW / w;
+        float seaIceF = sB[0].x / w;
+        float landIceF = sB[0].y / w;
+        float floraF = (landW > 1e-4) ? (sB[0].z / landW) : 0.0;
+        float volF = sB[0].w / w;
+        float lipF = sC[0].x / w;
+        float outgas = (sB[0].w * 1.15 + sC[0].y * 0.85) / w;
+        float weath = sC[0].z / w;
+        outBuf.data[0] = vec4(meanT, globAlb, landF, seaIceF);
+        outBuf.data[1] = vec4(landIceF, floraF, volF, lipF);
+        outBuf.data[2] = vec4(outgas, weath, 1.0, 0.0);
+    }
+}

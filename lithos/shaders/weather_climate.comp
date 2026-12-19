@@ -2,14 +2,17 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-// Set 0: Read-only storage textures 0..6
-layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inAtmosphere;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inClimate;
-layout(set = 0, binding = 4, rg16f)   uniform readonly image2D inCloud;
-layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inFlora;
-layout(set = 0, binding = 6, rgba16f) uniform readonly image2D inHazard;
+// Set 0: Read-only resources (samplers 0..2, then readonly storage textures 3..9)
+layout(set = 0, binding = 0) uniform sampler2D texNormalBiome;
+layout(set = 0, binding = 1) uniform sampler2D texProvince;
+layout(set = 0, binding = 2) uniform sampler2D texOcean;
+layout(set = 0, binding = 3, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 4, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inAtmosphere;
+layout(set = 0, binding = 6, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 7, rg16f)   uniform readonly image2D inCloud;
+layout(set = 0, binding = 8, rgba16f) uniform readonly image2D inFlora;
+layout(set = 0, binding = 9, rgba16f) uniform readonly image2D inHazard;
 
 // Set 1: Read-write storage textures 0..2
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outAtmosphere;
@@ -109,6 +112,9 @@ void main() {
     vec4 climC = imageLoad(inClimate, gid);
     vec4 flora = imageLoad(inFlora, gid);
     vec4 haz   = imageLoad(inHazard, gid);
+    vec4 nb    = texelFetch(texNormalBiome, gid, 0);
+    vec4 prov  = texelFetch(texProvince, gid, 0);
+    vec4 oc    = texelFetch(texOcean, gid, 0);
 
     float elev = crust.w - seaLevel;
     bool isOcean = (elev < 0.0);
@@ -131,9 +137,11 @@ void main() {
     float insolation = solar * max(0.05, cos(effLat));
     float co2Boost = 9.5 * log(max(0.15, co2));
     float iceAlbedo = climC.z * (isOcean ? 7.5 : 10.5);
-    float ashCool = flora.z * 4.5;
+    float freshLipSulfur = (prov.z > 0.4 && prov.w < 0.12) ? (prov.z * (0.12 - prov.w) * 1.6) : 0.0;
+    float ashCool = flora.z * 4.5 + min(3.5, freshLipSulfur);
+    float sstCoupling = isOcean ? (oc.z * 0.85) : (oc.z * 0.25);
     float thermalInertia = isOcean ? 0.55 : 1.0;
-    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 - ashCool, -65.0, 58.0);
+    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 - ashCool + sstCoupling, -65.0, 58.0);
     float surfTemp = mix(climC.x, targetTemp, clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6));
 
     float pL = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(-2, 0), W, H)).z;
@@ -164,21 +172,20 @@ void main() {
         newWind = clamp(newWind + curl * haz.z, vec2(-1.45), vec2(1.45));
     }
 
-    float eL = imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)).w;
-    float eR = imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)).w;
-    float eD = imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)).w;
-    float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w;
-    vec2 gradElev = vec2((eR - eL) * 0.5, (eU - eD) * 0.5);
+    // Recover terrain elevation gradient directly from cached normalBiome_ (saves 4 global imageLoads)
+    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
+    vec2 gradElev = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
     float orographicLift = max(0.0, dot(newWind, gradElev)) * 2.2;
     float rainShadow = max(0.0, -dot(newWind, gradElev)) * 1.1;
 
     float evap = 0.0;
-    if (isOcean && climC.z < 0.7) evap = (0.14 + 0.55 * smoothstep(-5.0, 32.0, surfTemp)) * dtW * 0.35;
+    if (isOcean && climC.z < 0.7) evap = (0.14 + 0.55 * smoothstep(-5.0, 32.0, surfTemp + oc.z * 0.35)) * dtW * 0.35;
     else if (!isOcean && climC.w > 0.05) evap = min(0.15, climC.w * 0.12) * dtW * 0.25;
 
     float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22 + haz.z * 0.85;
+    float monsoonLift = (elev > 0.0 && absLat < 0.58 && surfTemp > 22.0) ? 0.16 : 0.0;
     float moisture = atmoAdv.w + evap + haz.z * dtW * 0.18;
-    float precipRate = clamp(moisture * (0.28 + convLift + orographicLift - rainShadow * 0.55), 0.0, 1.0);
+    float precipRate = clamp(moisture * (0.28 + convLift + monsoonLift + orographicLift - rainShadow * 0.58), 0.0, 1.0);
     moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 

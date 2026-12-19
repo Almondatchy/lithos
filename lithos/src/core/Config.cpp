@@ -91,9 +91,8 @@ uint32_t findSimSpeedIndex(float speed) {
 }
 
 uint32_t estimateGridVramMB(uint32_t w, uint32_t h) {
-    // Base 128 B/cell + plateScratch (16B) + flora ping-pong (16B) + hazard ping-pong (16B) + hydro ping-pong (16B)
-    // => 192 bytes/cell + ~7% alignment margin
-    double bytes = double(w) * double(h) * 192.0 * 1.07;
+    // 192 B/cell + province ping-pong (16B) + ocean ping-pong (16B) => 224 B/cell + ~7% alignment margin
+    double bytes = double(w) * double(h) * 224.0 * 1.07;
     return std::max(1u, uint32_t(std::lround(bytes / (1024.0 * 1024.0))));
 }
 
@@ -150,12 +149,16 @@ bool loadAppSettings(AppSettings& outSettings) {
             s.globeView = parseBool(val, s.globeView);
         } else if (key == "auto_disasters") {
             s.autoDisasters = parseBool(val, s.autoDisasters);
+        } else if (key == "auto_co2") {
+            s.autoCO2 = parseBool(val, s.autoCO2);
         } else if (key == "interp_mode") {
             if (val == "off" || val == "raw" || val == "0") s.interpMode = InterpMode::Off;
             else if (val == "bilinear" || val == "bilin" || val == "1") s.interpMode = InterpMode::Bilinear;
             else s.interpMode = InterpMode::BicubicAA;
         } else if (key == "show_rivers") {
             s.showRivers = parseBool(val, s.showRivers);
+        } else if (key == "show_currents") {
+            s.showCurrents = parseBool(val, s.showCurrents);
         } else if (key == "last_earth_era") {
             uint32_t v = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
             if (v < kEarthEraCount) s.lastEarthEra = v;
@@ -197,8 +200,10 @@ bool saveAppSettings(const AppSettings& s) {
       << "sim_speed=" << s.simSpeed << "\n"
       << "globe_view=" << (s.globeView ? 1 : 0) << "\n"
       << "auto_disasters=" << (s.autoDisasters ? 1 : 0) << "\n"
+      << "auto_co2=" << (s.autoCO2 ? 1 : 0) << "\n"
       << "interp_mode=" << uint32_t(s.interpMode) << "\n"
       << "show_rivers=" << (s.showRivers ? 1 : 0) << "\n"
+      << "show_currents=" << (s.showCurrents ? 1 : 0) << "\n"
       << "last_earth_era=" << s.lastEarthEra << "\n"
       << "window_width=" << s.windowWidth << "\n"
       << "window_height=" << s.windowHeight << "\n";

@@ -27,6 +27,9 @@ struct WorldSnapshot {
     std::vector<uint8_t> floraBytes;    // RGBA16F (8 bytes/px, optional in v1)
     std::vector<uint8_t> hazardBytes;   // RGBA16F (8 bytes/px, optional in v1)
     std::vector<uint8_t> hydroBytes;    // RGBA16F (8 bytes/px, optional in v1/v2)
+    std::vector<uint8_t> provinceBytes; // RGBA16F (8 bytes/px, optional in v1..v3)
+    std::vector<uint8_t> oceanBytes;    // RGBA16F (8 bytes/px, optional in v1..v3)
+    std::vector<PlanetHistorySample> history;
 };
 
 bool saveWorldSnapshot(const std::string& path, const WorldSnapshot& snap);

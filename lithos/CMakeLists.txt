@@ -93,11 +93,14 @@ if(LITHOS_ENABLE_VULKAN)
         tectonics.comp
         plate_heal.comp
         isostasy_volcanism.comp
+        province_rift.comp
         weather_climate.comp
+        ocean_currents.comp
         erosion_hydro.comp
         hydro_river.comp
         bio_hazard.comp
         biome_relief.comp
+        vitals_reduce.comp
         slice_sample.comp
         world.vert
         world.frag

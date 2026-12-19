@@ -53,6 +53,9 @@ public:
     void requestCursorTelemetry(float u, float v, float seaLevelOffset) override;
     void pollCursorTelemetry() override;
     const CursorTelemetry& telemetry() const override { return telemetry_; }
+    void requestPlanetVitals() override;
+    void pollPlanetVitals() override;
+    const PlanetVitals& vitals() const override { return vitals_; }
 
     uint32_t gridW() const override { return gridW_; }
     uint32_t gridH() const override { return gridH_; }
@@ -95,6 +98,7 @@ private:
                           std::vector<uint8_t>& outBytes) const;
     void uploadTexBytes(gl::GLuint tex, gl::GLenum format, gl::GLenum type, uint32_t bpp,
                         const std::vector<uint8_t>& bytes) const;
+    void seedProvinceAndOcean(const SimUniforms& u, bool seedProvince, bool useProvBp, bool seedOcean);
     void drawHudPass(int viewW, int viewH);
 
     SDL_Window* window_ = nullptr;
@@ -111,10 +115,13 @@ private:
     gl::GLuint progTectonics_ = 0;
     gl::GLuint progPlateHeal_ = 0;
     gl::GLuint progIsostasy_ = 0;
+    gl::GLuint progProvinceRift_ = 0;
     gl::GLuint progWeather_ = 0;
     gl::GLuint progErosion_ = 0;
     gl::GLuint progBioHazard_ = 0;
     gl::GLuint progHydro_ = 0;
+    gl::GLuint progOcean_ = 0;
+    gl::GLuint progVitalsReduce_ = 0;
     gl::GLuint progBiome_ = 0;
     gl::GLuint progSliceSample_ = 0;
     gl::GLuint progCursorSample_ = 0;
@@ -155,6 +162,8 @@ private:
     GlPingPong flora_;
     GlPingPong hazard_;
     GlPingPong hydro_;
+    GlPingPong province_;
+    GlPingPong ocean_;
     gl::GLuint normalBiome_ = 0;
     gl::GLuint blueprintTex_ = 0;
     const WorldBlueprint* blueprint_ = nullptr;
@@ -170,6 +179,13 @@ private:
     float pendingSeaLevel_[2]{ 0.0f, 0.0f };
     uint32_t cursorSlot_ = 0;
     CursorTelemetry telemetry_{};
+
+    gl::GLuint vitalsSsbo_[2]{ 0, 0 };
+    gl::GLsync vitalsFence_[2]{ nullptr, nullptr };
+    bool vitalsPending_[2]{ false, false };
+    uint32_t vitalsSlot_ = 0;
+    float lastSeaLevelOffset_ = 0.0f;
+    PlanetVitals vitals_{};
 };
 
 } // namespace lithos

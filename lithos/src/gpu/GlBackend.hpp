@@ -114,6 +114,7 @@ private:
     gl::GLuint progWeather_ = 0;
     gl::GLuint progErosion_ = 0;
     gl::GLuint progBioHazard_ = 0;
+    gl::GLuint progHydro_ = 0;
     gl::GLuint progBiome_ = 0;
     gl::GLuint progSliceSample_ = 0;
     gl::GLuint progCursorSample_ = 0;
@@ -153,6 +154,7 @@ private:
     GlPingPong cloud_;
     GlPingPong flora_;
     GlPingPong hazard_;
+    GlPingPong hydro_;
     gl::GLuint normalBiome_ = 0;
     gl::GLuint blueprintTex_ = 0;
     const WorldBlueprint* blueprint_ = nullptr;

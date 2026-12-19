@@ -5,6 +5,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 // Set 0: Read-only storage textures
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inHydro;
 
 // Set 1: Read-write storage texture (cached normal.xyz + biomeId in .w)
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outNormalBiome;
@@ -31,22 +32,43 @@ ivec2 wrapSphere(ivec2 p, int W, int H) {
     return ivec2(x, y);
 }
 
-float classifyBiome(float elev, float temp, float precip, float ice) {
-    if (elev < -0.25) return 0.0;
-    if (elev < 0.0) return (ice > 0.55) ? 2.0 : 1.0;
-    if (ice > 0.52 || temp < -10.0) return 2.0;
-    if (elev > 4.2 && temp < 0.0)   return 11.0;
-    if (elev > 3.1)                 return 10.0;
-    if (temp < 1.5)                 return 3.0;
-    if (temp < 9.0) return (precip > 0.28) ? 4.0 : 3.0;
-    if (temp < 19.0) {
-        if (precip > 0.42) return 5.0;
-        if (precip > 0.20) return 7.0;
-        return 9.0;
+float classifyBiome(float elev, float temp, float precip, float ice,
+                    float riverFlow, float wetness, float absLat) {
+    float moist = clamp(max(precip, wetness * 0.85) + riverFlow * 0.22, 0.0, 1.0);
+    if (elev < -5.8) return 1.0;
+    if (elev < 0.0) {
+        if (ice > 0.42 || (temp < -2.2 && absLat > 0.62)) return 4.0;
+        if (elev > -0.35 && temp > 21.5 && absLat < 0.42 && riverFlow < 0.22) return 3.0;
+        if (elev > -0.65) return 2.0;
+        return 0.0;
     }
-    if (precip > 0.62) return 6.0;
-    if (precip > 0.34) return 8.0;
-    return 9.0;
+    if (elev > 4.4 && (temp < 1.5 || ice > 0.35)) return 25.0;
+    if (ice > 0.52 || temp < -10.5) return 5.0;
+    if (elev > 3.2) return (temp < 3.5 || moist < 0.36) ? 24.0 : 17.0;
+    if (elev > 2.2 && temp < 11.0 && moist > 0.28) return 17.0;
+
+    if (wetness > 0.88 && elev < 0.30 && riverFlow > 0.55) return 21.0;
+    if (elev < 0.14 && riverFlow > 0.36) return 20.0;
+    if (elev < 0.12 && temp > 20.5 && absLat < 0.38 && moist > 0.52) return 19.0;
+    if (elev < 0.35 && wetness > 0.72 && temp > 1.5) return 18.0;
+
+    if (temp < -0.5) return 6.0;
+    if (temp < 6.0) return (moist > 0.26) ? 7.0 : 6.0;
+
+    if (temp < 18.0) {
+        if (moist > 0.78) return 10.0;
+        if (moist > 0.48) return (temp < 11.5) ? 8.0 : 9.0;
+        if (moist > 0.28 && temp > 13.5 && absLat > 0.28 && absLat < 0.52) return 11.0;
+        if (moist > 0.24) return 16.0;
+        if (moist > 0.12) return 22.0;
+        return 23.0;
+    }
+    if (moist > 0.78) return 13.0;
+    if (moist > 0.60) return 14.0;
+    if (moist > 0.40) return 12.0;
+    if (moist > 0.26) return 15.0;
+    if (moist > 0.12) return 22.0;
+    return 23.0;
 }
 
 void main() {
@@ -64,5 +86,7 @@ void main() {
     vec3 n = normalize(vec3(-(eR - eL) * 1.15, -(eU - eD) * 1.15, 1.0));
     float elev = imageLoad(inCrust, gid).w - seaLevel;
     vec4 clim = imageLoad(inClimate, gid);
-    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z)));
+    vec4 hydro = imageLoad(inHydro, gid);
+    float absLat = abs((float(gid.y) + 0.5) / float(H) - 0.5) * 2.0;
+    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat)));
 }

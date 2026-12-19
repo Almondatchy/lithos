@@ -70,6 +70,15 @@ public:
     //   A = isContinental (0 or 255)
     void packRgba8(std::vector<uint8_t>& outRgba) const;
 
+    // Optional stacked 512x512 RGBA8 upload for GPU genesis:
+    //   top half    (v in [0..0.5)): standard blueprint (plateId*8, borderMask, hotspot, isCont)
+    //   bottom half (v in [0.5..1)): Earth era detail (elev, ridge, ice, moist+valid>=1)
+    void setEraDetail(std::vector<uint8_t> rgba512x256);
+    void clearEraDetail();
+    bool hasEraDetail() const { return hasEraDetail_ && eraDetailRgba_.size() == size_t(kBlueprintW) * size_t(kBlueprintH) * 4u; }
+    const std::vector<uint8_t>& eraDetailRgba() const { return eraDetailRgba_; }
+    void packRgba8Stacked(std::vector<uint8_t>& outRgba512x512) const;
+
     bool active = false;
     uint32_t version = 1;
 
@@ -85,6 +94,8 @@ private:
     uint32_t numPlates_ = 0;
     std::vector<HotspotSeed> hotspots_;
     std::vector<BlueprintUndoEntry> undoStack_;
+    std::vector<uint8_t> eraDetailRgba_;
+    bool hasEraDetail_ = false;
 };
 
 } // namespace lithos

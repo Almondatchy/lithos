@@ -165,44 +165,70 @@ const OPTIMIZATIONS = [
 
 const CONTROLS = [
   { input: 'G / FLAT–GLOBE', action: 'Toggle switchable 2D Flat map and analytic 3D Globe view' },
+  { input: 'I / RAW–BILIN–AA+BC', action: 'Cycle Interpolation & Anti-Aliasing (Off, Smooth Bilinear, Crisp Bicubic + fwidth AA)' },
+  { input: 'EARTH / Era Picker', action: 'Load 5 paleogeographic Earth eras (700 Ma Snowball to 0 Ma Modern)' },
   { input: 'WASD / Arrows / Right-Drag', action: 'Pan flat map or gimbal-free orbit 3D globe over poles' },
   { input: 'Left-Drag (Globe + Inspect)', action: 'Orbit 3D planet smoothly with 1-finger or left-mouse drag' },
   { input: 'Mouse Wheel / + / - / 2-Finger Pinch', action: 'Zoom smoothly toward cursor or pinch midpoint' },
-  { input: 'Left-Drag / 1-Finger Drag', action: 'Sculpt active brush, trigger disaster, or drag slice A/B' },
+  { input: 'Left-Drag / 1-Finger Drag', action: 'Sculpt Mountain/Rainforest/Biome brushes, trigger disasters, or drag slice A/B' },
   { input: 'Shift + Left-Drag', action: 'Invert brush or erase blueprint fault boundaries' },
-  { input: '1 – 9', action: 'Cross-fade diagnostic lenses (Relief, Plates, Elev, Temp, Rain, Wind, Crust, Magma, Flora)' },
+  { input: '1 – 9', action: 'Cross-fade diagnostic lenses (Relief, Plates, Elev, Temp, Rain+Snow, Wind, Crust, Magma, Flora)' },
   { input: 'Space', action: 'Pause / Resume simulation stepping' },
   { input: 'Tab', action: 'Toggle live Crust Cross-Section slice drawer' },
   { input: 'C', action: 'Toggle Climate Forcing & Auto Disasters controls' },
   { input: 'F1 / ? Chips', action: 'Open tabbed Field Guide modal & quick hover/tap tooltips' },
-  { input: 'F10', action: 'Open / Close Configuration modal (backend, grid, sim speed, view, hazards)' },
-  { input: 'R / F5 / F9', action: 'Regenerate seed / Quick Save / Quick Load v1/v2 cross-backend snapshot' },
+  { input: 'F10', action: 'Open / Close Configuration modal (backend, grid, interp, rivers, hazards)' },
+  { input: 'R / F5 / F9', action: 'Regenerate seed / Quick Save / Quick Load v1–v3 cross-backend snapshot' },
 ];
 
 const NEW_SYSTEMS = [
   {
+    title: '26 Earth Biomes & Brushes',
+    tag: 'Mountain · Rainforest · Painter',
+    accent: 'text-[#22C55E]',
+    desc: 'Full WWF-grounded taxonomy spanning marine reefs, polar ice sheets, taiga, temperate/tropical rainforests, savannas, wetlands, mangroves, deltas, inland lakes, deserts, and alpine peaks — paired with dedicated Mountain, Rainforest, and 26-biome Painter brushes.',
+  },
+  {
+    title: '5 Earth Era Presets',
+    tag: '700 Ma – 0 Ma',
+    accent: 'text-[#06B6D4]',
+    desc: 'Switch instantly between Cryogenian Snowball Earth (700 Ma), Pangaea Supercontinent (250 Ma), Cretaceous Greenhouse (100 Ma), Last Glacial Maximum (20 ka), and Modern Earth (0 Ma) with RAM-cached paleogeographic detail maps and era climate forcing.',
+  },
+  {
+    title: 'Rivers & Precipitation',
+    tag: 'RGBA16F Hydrology',
+    accent: 'text-[#38BDF8]',
+    desc: 'Dedicated hydro simulation tracking 8-neighbor downhill river flow accumulation, orographic & rain-shadow precipitation, soil wetness, and rain/snow phase transitions. Rendered as animated river ribbons on Relief and under the upgraded RAIN lens.',
+  },
+  {
+    title: 'Crisp Upsampling & AA',
+    tag: 'RAW · BILIN · AA+BC (I)',
+    accent: 'text-[#F59E0B]',
+    desc: 'Three real-time filtering modes: Off (raw texels), Smooth Bilinear, and Catmull-Rom Bicubic with fwidth analytic anti-aliasing on coastlines, fault seams, and graticule lines — tuned for speed with liberal LUT/RAM caching.',
+  },
+  {
     title: '3D Globe & Rift-Healing',
     tag: 'Spherical Geometry',
     accent: 'text-[#06B6D4]',
-    desc: 'Analytic raycasted unit sphere with Fresnel atmospheric limb, cross-polar reflection wraparound, cos(lat) metric scaling, and a 3×3 majority-vote plate healing pass that fills diverging gaps with smooth young oceanic crust instead of border stripes.',
+    desc: 'Analytic raycasted unit sphere with Fresnel atmospheric limb, cross-polar reflection wraparound, cos(lat) metric scaling, and a 3×3 majority-vote plate healing pass that fills diverging gaps with smooth young oceanic crust.',
   },
   {
     title: 'Dynamic Greenery',
     tag: 'FLORA Lens (9)',
     accent: 'text-[#22C55E]',
-    desc: 'Dedicated RGBA16F biosphere layer tracking biomass, moisture health, volcanic ash fallout, and burn scars. Driven by temperature, rain, rivers, elevation, ice cover, and CO2 fertilization — shaded live on Relief and isolated under the FLORA lens.',
+    desc: 'Dedicated RGBA16F biosphere layer tracking biomass, moisture health, volcanic ash fallout, and burn scars. Driven by temperature, rain, rivers, elevation, ice cover, and CO2 fertilization.',
   },
   {
     title: 'Disaster Simulations',
     tag: 'Auto & Manual',
     accent: 'text-[#F59E0B]',
-    desc: 'Volcanic eruptions & downwind ash plumes, radial seismic fault ruptures, shallow-water tsunamis with coastal shoaling, and Coriolis-curved cyclones. Trigger naturally via Auto Disasters or manually from the sidebar with clickable alert banners.',
+    desc: 'Volcanic eruptions & downwind ash plumes, radial seismic fault ruptures, shallow-water tsunamis with coastal shoaling, and Coriolis-curved cyclones. Trigger naturally or manually with clickable alert banners.',
   },
   {
     title: 'In-Game Field Guide',
     tag: 'F1 + ? Tooltips',
     accent: 'text-slate-200',
-    desc: 'Tabbed documentation modal (Controls, Tools, Lenses, Blueprint, Science) available in the Launcher, Blueprint Editor, and live sandbox alongside quick ? tooltips next to every brush, lens, climate slider, and toggle.',
+    desc: 'Tabbed documentation modal (Controls, Tools, Lenses, Blueprint, Science) available in the Launcher, Blueprint Editor, and live sandbox alongside quick ? tooltips across brushes, lenses, hydrology, and era presets.',
   },
 ];
 
@@ -271,7 +297,8 @@ export function App() {
               It automatically selects <strong className="text-white">Vulkan</strong>, falls back to{' '}
               <strong className="text-white">OpenGL 4.3 Compute</strong>, or runs on a persistent{' '}
               <strong className="text-white">CPU thread pool</strong> — featuring switchable 2D/3D Globe views,
-              rift-healing tectonics, dynamic greenery, four natural/manual disasters, and an in-game Field Guide.
+              bicubic + analytic AA upsampling, all 26 Earth biomes, 5 paleogeographic Earth eras, river/precipitation
+              hydrology, dynamic greenery, four natural/manual disasters, and Snapshot v3 persistence.
             </p>
 
             <div className="grid grid-cols-2 gap-px border border-[#1E293B] bg-[#1E293B] sm:grid-cols-4">
@@ -362,11 +389,11 @@ export function App() {
               </div>
               <h3 className="text-lg font-semibold text-white">Vulkan (SDL3 GPU)</h3>
               <p className="text-sm leading-relaxed text-slate-300">
-                10 SPIR-V compute passes (including plate healing &amp; bio/hazard) with ping-pong FP32/FP16 storage textures,
-                hardware linear filtering, analytic 3D Globe raycasting, and an embedded bitmap HUD.
+                11 SPIR-V compute passes (including plate healing, bio/hazard, and hydrology/rivers) with ping-pong FP32/FP16
+                storage textures, Catmull-Rom bicubic + <code className="font-mono text-xs text-slate-200">fwidth</code> AA, analytic 3D Globe raycasting, and an embedded bitmap HUD.
               </p>
               <div className="border-t border-[#1E293B] pt-2.5 font-mono text-[11px] text-slate-400">
-                Default: 2048×1024 · ~352 MB VRAM
+                Default: 2048×1024 · ~384 MB VRAM
               </div>
             </div>
 
@@ -640,8 +667,8 @@ export function App() {
                 <code className="font-mono text-xs text-white">SDL_GetPrefPath("lithos", "Lithos")</code>
               </div>
               <p className="border-t border-[#1E293B] pt-3 text-xs leading-relaxed text-slate-400">
-                Zero command-line flags required. Binary world snapshots (<code className="font-mono text-slate-300">F5</code> /{' '}
-                <code className="font-mono text-slate-300">F9</code>) are 100% cross-backend compatible across Vulkan, OpenGL 4.3, and CPU.
+                Zero command-line flags required. Binary world snapshots v1–v3 (<code className="font-mono text-slate-300">F5</code> /{' '}
+                <code className="font-mono text-slate-300">F9</code>) include hydrology and are 100% cross-backend compatible across Vulkan, OpenGL 4.3, and CPU.
               </p>
             </div>
           </div>

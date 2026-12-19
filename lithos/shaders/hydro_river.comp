@@ -1,0 +1,106 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Set 0: Read-only storage textures 0..4
+layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inAtmosphere;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inClimate;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inHazard;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inHydro;
+
+// Set 1: Write-only storage texture (R=riverFlow, G=precipRate, B=wetness, A=snowPhase)
+layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outHydro;
+
+// Set 2: Uniform buffer
+layout(set = 2, binding = 0, std140) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;   // x=dtGeo, y=dtWeather
+    vec4 climate0;   // w=seaLevelOffset
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    float dtW = u.timeInfo.y;
+    float seaLevel = u.climate0.w;
+    vec4 crust = imageLoad(inCrust, gid);
+    vec4 atmo  = imageLoad(inAtmosphere, gid);
+    vec4 clim  = imageLoad(inClimate, gid);
+    vec4 haz   = imageLoad(inHazard, gid);
+    float elev = crust.w - seaLevel;
+    float snowPhase = smoothstep(2.5, -2.5, clim.x);
+
+    // Seed mode on planet genesis / regenerate / legacy snapshot load (dtW <= 0)
+    if (dtW <= 0.00001) {
+        if (elev <= 0.0) {
+            imageStore(outHydro, gid, vec4(0.0, clamp(clim.y, 0.0, 1.0), 0.0, snowPhase));
+        } else {
+            float flow = clamp(clim.w + clim.y * 0.16, 0.0, 1.5);
+            float wet = clamp(clim.y * 0.72 + flow * 0.35, 0.0, 1.0);
+            imageStore(outHydro, gid, vec4(flow, clamp(clim.y, 0.0, 1.0), wet, snowPhase));
+        }
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float sLat = (uv.y - 0.5) * PI;
+    float absLat = abs(sLat);
+    float eL = imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)).w;
+    float eR = imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)).w;
+    float eD = imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)).w;
+    float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w;
+    vec2 gradE = vec2((eR - eL) * 0.5, (eU - eD) * 0.5);
+    float oro = max(0.0, dot(atmo.xy, gradE)) * 2.2;
+    float rSh = max(0.0, -dot(atmo.xy, gradE)) * 1.1;
+    float itcz = exp(-pow(sLat * 5.0, 2.0)) * 0.22;
+    float monsoon = (elev > 0.0 && absLat < 0.58 && clim.x > 22.0) ? 0.16 : 0.0;
+    float pRate = clamp(atmo.w * (0.28 + max(0.0, 0.52 - atmo.z) * 1.8 + itcz + monsoon + haz.z * 0.85 + oro - rSh * 0.58), 0.0, 1.0);
+
+    vec4 prevH = imageLoad(inHydro, gid);
+    float inflow = 0.0;
+    if (elev > 0.0) {
+        const ivec2 nOff[8] = ivec2[8](
+            ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+            ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
+        );
+        const float nW[8] = float[8](0.42, 0.42, 0.42, 0.42, 0.28, 0.28, 0.28, 0.28);
+        for (int k = 0; k < 8; ++k) {
+            ivec2 nc = wrapSphere(gid + nOff[k], W, H);
+            float nElev = imageLoad(inCrust, nc).w;
+            if (nElev > crust.w + 0.002) {
+                float nFlow = imageLoad(inHydro, nc).x;
+                float slopeW = clamp((nElev - crust.w) * 1.6 + 0.35, 0.35, 1.35);
+                inflow += nFlow * nW[k] * slopeW;
+            }
+        }
+    }
+
+    float baseSeed = max(clim.y * 0.30 * (1.0 - snowPhase * 0.45), clim.w * 0.28);
+    float runoff = (elev > 0.0) ? clamp(baseSeed + inflow * 0.86, 0.0, 1.5) : 0.0;
+    float river = mix(prevH.x, runoff, clamp(dtW * 0.22, 0.0, 0.5));
+    float wetTarget = (elev > 0.0) ? clamp(pRate * 0.62 + river * 0.55 + ((elev < 0.28) ? 0.14 : 0.0), 0.0, 1.0) : 0.0;
+    float wetness = mix(prevH.z, wetTarget, clamp(dtW * 0.28, 0.0, 0.5));
+
+    imageStore(outHydro, gid, vec4(river, pRate, wetness, snowPhase));
+}

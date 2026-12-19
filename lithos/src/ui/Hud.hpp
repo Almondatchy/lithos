@@ -29,6 +29,12 @@ struct HelpModalState {
     HelpTab tab = HelpTab::Controls;
 };
 
+struct EraModalState {
+    bool open = false;
+    EarthEra selected = EarthEra::Modern;
+    bool loadRequested = false;
+};
+
 struct ConfigUiState {
     bool open = false;
     bool isLauncher = false;
@@ -83,6 +89,7 @@ struct HudState {
     bool openBlueprintRequested = false;
     bool cycleSimSpeedRequested = false;
     bool toggleGlobeRequested = false;
+    bool cycleInterpRequested = false;
 
     TimeRegime regime = TimeRegime::Seasons;
     float timeWarp = 0.50f;     // 0.05..2.0 multiplier within active regime
@@ -90,6 +97,9 @@ struct HudState {
 
     ViewLens activeLens = ViewLens::Relief;
     BrushTool activeBrush = BrushTool::Inspect;
+    uint32_t paintBiomeId = 13; // Default: Tropical Rainforest
+    InterpMode interpMode = InterpMode::BicubicAA;
+    EarthEra activeEarthEra = EarthEra::Modern;
     float brushRadius = 0.045f;   // 0.01..0.16
     float brushStrength = 0.55f;  // 0.05..1.0
 
@@ -124,6 +134,9 @@ struct HudState {
 
     // In-game Documentation / Help modal (F1 or HELP button)
     HelpModalState help{};
+
+    // Earth Era Preset Picker modal (EARTH button)
+    EraModalState eraModal{};
 
     // Toast feedback
     std::string toastMsg;
@@ -175,6 +188,7 @@ private:
     void textField(IHudCanvas& r, HudState& st, TextFieldId fieldId, float x, float y, float w, float h,
                    std::string& value, const char* placeholder);
     void drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, bool isLauncher);
+    void drawEraModal(IHudCanvas& r, float viewW, float viewH, HudState& st);
 };
 
 } // namespace lithos

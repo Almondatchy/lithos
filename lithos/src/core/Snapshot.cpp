@@ -72,7 +72,7 @@ bool saveWorldSnapshot(const std::string& path, const WorldSnapshot& snap) {
 
     SnapshotHeaderV2 hdr{};
     std::memcpy(hdr.base.magic, "LITH", 4);
-    hdr.base.version = 2;
+    hdr.base.version = 3;
     hdr.base.gridW = snap.gridW;
     hdr.base.gridH = snap.gridH;
     hdr.base.seed = snap.seed;
@@ -103,12 +103,13 @@ bool saveWorldSnapshot(const std::string& path, const WorldSnapshot& snap) {
     writeBlob(f, snap.cloudBytes);
     writeBlob(f, snap.floraBytes);
     writeBlob(f, snap.hazardBytes);
+    writeBlob(f, snap.hydroBytes);
 
     if (!f.good()) {
         std::fprintf(stderr, "[Lithos] Error while writing snapshot: %s\n", path.c_str());
         return false;
     }
-    std::printf("[Lithos] Saved snapshot '%s' (%ux%u, %.2f Ma, v2)\n", path.c_str(), snap.gridW, snap.gridH, snap.timeMa);
+    std::printf("[Lithos] Saved snapshot '%s' (%ux%u, %.2f Ma, v3)\n", path.c_str(), snap.gridW, snap.gridH, snap.timeMa);
     return true;
 }
 
@@ -121,7 +122,7 @@ bool loadWorldSnapshot(const std::string& path, WorldSnapshot& outSnap) {
 
     SnapshotHeaderV1 base{};
     if (!f.read(reinterpret_cast<char*>(&base), sizeof(base))) return false;
-    if (std::memcmp(base.magic, "LITH", 4) != 0 || (base.version != 1 && base.version != 2)) {
+    if (std::memcmp(base.magic, "LITH", 4) != 0 || (base.version < 1 || base.version > 3)) {
         std::fprintf(stderr, "[Lithos] Invalid snapshot format/version: %s\n", path.c_str());
         return false;
     }
@@ -130,7 +131,7 @@ bool loadWorldSnapshot(const std::string& path, WorldSnapshot& outSnap) {
     }
 
     bool autoDisasters = true;
-    if (base.version == 2) {
+    if (base.version >= 2) {
         uint32_t ext[2]{1u, 0u};
         if (!f.read(reinterpret_cast<char*>(ext), sizeof(ext))) return false;
         autoDisasters = (ext[0] != 0);
@@ -165,9 +166,12 @@ bool loadWorldSnapshot(const std::string& path, WorldSnapshot& outSnap) {
     if (!readBlob(f, snap.climateBytes, pxCount * 8)) return false;
     if (!readBlob(f, snap.cloudBytes, pxCount * 4)) return false;
 
-    if (base.version == 2) {
+    if (base.version >= 2) {
         if (!readBlob(f, snap.floraBytes, pxCount * 8)) return false;
         if (!readBlob(f, snap.hazardBytes, pxCount * 8)) return false;
+    }
+    if (base.version >= 3) {
+        if (!readBlob(f, snap.hydroBytes, pxCount * 8)) return false;
     }
 
     outSnap = std::move(snap);

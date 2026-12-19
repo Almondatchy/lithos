@@ -109,6 +109,86 @@ inline const Vec4f& sampleNearest(const std::vector<Vec4f>& buf, float u, float 
     return fetch(buf, ix, iy, W, H);
 }
 
+inline float cubicWeight(float x) {
+    float a = -0.5f;
+    float ax = std::abs(x);
+    if (ax <= 1.0f) return (a + 2.0f) * ax * ax * ax - (a + 3.0f) * ax * ax + 1.0f;
+    if (ax < 2.0f)  return a * ax * ax * ax - 5.0f * a * ax * ax + 8.0f * a * ax - 4.0f * a;
+    return 0.0f;
+}
+
+inline Vec4f sampleBicubic(const std::vector<Vec4f>& buf, float u, float v, int W, int H) {
+    const float px = u * float(W) - 0.5f;
+    const float py = v * float(H) - 0.5f;
+    const int ix = int(std::floor(px));
+    const int iy = int(std::floor(py));
+    const float fx = px - float(ix);
+    const float fy = py - float(iy);
+
+    float wx[4], wy[4];
+    for (int i = 0; i < 4; ++i) {
+        wx[i] = cubicWeight(fx - float(i - 1));
+        wy[i] = cubicWeight(fy - float(i - 1));
+    }
+
+    Vec4f acc{ 0.0f, 0.0f, 0.0f, 0.0f };
+    float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+    float minZ = 1e9f, maxZ = -1e9f, minW = 1e9f, maxW = -1e9f;
+    for (int j = 0; j < 4; ++j) {
+        int rowY = iy + j - 1;
+        float rowW = wy[j];
+        for (int i = 0; i < 4; ++i) {
+            const Vec4f& s = fetch(buf, ix + i - 1, rowY, W, H);
+            float w = wx[i] * rowW;
+            acc.x += s.x * w; acc.y += s.y * w;
+            acc.z += s.z * w; acc.w += s.w * w;
+            if (i >= 1 && i <= 2 && j >= 1 && j <= 2) {
+                minX = std::min(minX, s.x); maxX = std::max(maxX, s.x);
+                minY = std::min(minY, s.y); maxY = std::max(maxY, s.y);
+                minZ = std::min(minZ, s.z); maxZ = std::max(maxZ, s.z);
+                minW = std::min(minW, s.w); maxW = std::max(maxW, s.w);
+            }
+        }
+    }
+    // Mild overshoot clamp against ringing along sharp shorelines/cliffs
+    return {
+        clampf(acc.x, minX - (maxX - minX) * 0.08f, maxX + (maxX - minX) * 0.08f),
+        clampf(acc.y, minY - (maxY - minY) * 0.08f, maxY + (maxY - minY) * 0.08f),
+        clampf(acc.z, minZ - (maxZ - minZ) * 0.08f, maxZ + (maxZ - minZ) * 0.08f),
+        clampf(acc.w, minW - (maxW - minW) * 0.08f, maxW + (maxW - minW) * 0.08f)
+    };
+}
+
+inline Vec4f sampleFiltered(const std::vector<Vec4f>& buf, float u, float v, int W, int H, int interpMode) {
+    if (interpMode <= 0) return sampleNearest(buf, u, v, W, H);
+    if (interpMode == 1) return sampleBilinear(buf, u, v, W, H);
+    return sampleBicubic(buf, u, v, W, H);
+}
+
+inline Vec4f sampleEraDetailBilinear(const std::vector<uint8_t>& rgba, float u, float v) {
+    const int W = int(kBlueprintW);
+    const int H = int(kBlueprintH);
+    const float px = u * float(W) - 0.5f;
+    const float py = v * float(H) - 0.5f;
+    const int ix = int(std::floor(px));
+    const int iy = int(std::floor(py));
+    const float fx = px - float(ix);
+    const float fy = py - float(iy);
+    auto tap = [&](int tx, int ty) -> Vec4f {
+        int cx = wrapX(tx, W);
+        int cy = clampY(ty, H);
+        size_t o = (size_t(cy) * size_t(W) + size_t(cx)) * 4u;
+        return {
+            float(rgba[o + 0]) * (1.0f / 255.0f),
+            float(rgba[o + 1]) * (1.0f / 255.0f),
+            float(rgba[o + 2]) * (1.0f / 255.0f),
+            float(rgba[o + 3]) * (1.0f / 255.0f)
+        };
+    };
+    Vec4f a = tap(ix, iy), b = tap(ix + 1, iy), c = tap(ix, iy + 1), d = tap(ix + 1, iy + 1);
+    return mix4(mix4(a, b, fx), mix4(c, d, fx), fy);
+}
+
 inline uint32_t hashU(uint32_t x) {
     x ^= x >> 16;
     x *= 0x7feb352du;
@@ -181,22 +261,51 @@ inline float stormNoise(float u, float v, float t) {
     return mixf(mixf(a, b, fx), mixf(c, d, fx), fy);
 }
 
-inline float classifyBiomeCpu(float elev, float temp, float precip, float ice) {
-    if (elev < -0.25f) return 0.0f;
-    if (elev < 0.0f) return (ice > 0.55f) ? 2.0f : 1.0f;
-    if (ice > 0.52f || temp < -10.0f) return 2.0f;
-    if (elev > 4.2f && temp < 0.0f) return 11.0f;
-    if (elev > 3.1f) return 10.0f;
-    if (temp < 1.5f) return 3.0f;
-    if (temp < 9.0f) return (precip > 0.28f) ? 4.0f : 3.0f;
-    if (temp < 19.0f) {
-        if (precip > 0.42f) return 5.0f;
-        if (precip > 0.20f) return 7.0f;
-        return 9.0f;
+// All 26 Earth biomes (IDs 0..25 matching kBiomeSpecs in Types.hpp)
+inline float classifyBiomeCpu(float elev, float temp, float precip, float ice,
+                              float riverFlow, float wetness, float absLat) {
+    const float moist = clampf(std::max(precip, wetness * 0.85f) + riverFlow * 0.22f, 0.0f, 1.0f);
+    // Marine & coastal (0..4)
+    if (elev < -5.8f) return 1.0f; // Ocean Trench
+    if (elev < 0.0f) {
+        if (ice > 0.42f || (temp < -2.2f && absLat > 0.62f)) return 4.0f; // Polar Pack Sea
+        if (elev > -0.35f && temp > 21.5f && absLat < 0.42f && riverFlow < 0.22f) return 3.0f; // Tropical Coral Reef
+        if (elev > -0.65f) return 2.0f; // Continental Shelf
+        return 0.0f; // Abyssal Ocean
     }
-    if (precip > 0.62f) return 6.0f;
-    if (precip > 0.34f) return 8.0f;
-    return 9.0f;
+    // Polar & high-alpine extremes (5, 25, 24, 17)
+    if (elev > 4.4f && (temp < 1.5f || ice > 0.35f)) return 25.0f; // Glacial Snow Peak
+    if (ice > 0.52f || temp < -10.5f) return 5.0f; // Polar Ice Sheet
+    if (elev > 3.2f) return (temp < 3.5f || moist < 0.36f) ? 24.0f : 17.0f; // Cold Rock Alpine / Montane Grassland
+    if (elev > 2.2f && temp < 11.0f && moist > 0.28f) return 17.0f; // Montane Grassland
+
+    // Wetlands & inland freshwater (18..21)
+    if (wetness > 0.88f && elev < 0.30f && riverFlow > 0.55f) return 21.0f; // Inland Lake
+    if (elev < 0.14f && riverFlow > 0.36f) return 20.0f; // River Delta
+    if (elev < 0.12f && temp > 20.5f && absLat < 0.38f && moist > 0.52f) return 19.0f; // Mangrove Coast
+    if (elev < 0.35f && wetness > 0.72f && temp > 1.5f) return 18.0f; // Flooded Wetland
+
+    // Tundra & boreal (6..7)
+    if (temp < -0.5f) return 6.0f; // Arctic Tundra
+    if (temp < 6.0f) return (moist > 0.26f) ? 7.0f : 6.0f; // Boreal Taiga / Tundra
+
+    // Temperate band (8..11, 16, 22..23)
+    if (temp < 18.0f) {
+        if (moist > 0.78f) return 10.0f; // Temperate Rainforest
+        if (moist > 0.48f) return (temp < 11.5f) ? 8.0f : 9.0f; // Temp Conifer / Broadleaf
+        if (moist > 0.28f && temp > 13.5f && absLat > 0.28f && absLat < 0.52f) return 11.0f; // Mediterranean Scrub
+        if (moist > 0.24f) return 16.0f; // Temperate Grassland
+        if (moist > 0.12f) return 22.0f; // Semi-Arid Shrubland
+        return 23.0f; // Hot Sand Desert
+    }
+
+    // Tropical / subtropical band (12..15, 22..23)
+    if (moist > 0.78f) return 13.0f; // Tropical Rainforest
+    if (moist > 0.60f) return 14.0f; // Monsoon Forest
+    if (moist > 0.40f) return 12.0f; // Subtropical Dry Forest
+    if (moist > 0.26f) return 15.0f; // Tropical Savanna
+    if (moist > 0.12f) return 22.0f; // Semi-Arid Shrubland
+    return 23.0f; // Hot Sand Desert
 }
 
 inline Vec3f heatmapFloraCpu(float biomass, float health, float ash, float scar) {
@@ -212,54 +321,55 @@ inline Vec3f heatmapFloraCpu(float biomass, float health, float ash, float scar)
 }
 
 inline Vec3f biomeColorCpu(float elev, float temp, float precip, float ice, float river, float seedVar,
-                           float biomass = 0.5f, float health = 0.5f, float ash = 0.0f, float scar = 0.0f) {
+                           float biomass = 0.5f, float health = 0.5f, float ash = 0.0f, float scar = 0.0f,
+                           float biomeIdF = 0.0f, float wetness = 0.0f, bool showRivers = true) {
+    uint32_t bid = uint32_t(std::clamp(int(biomeIdF + 0.5f), 0, int(kBiomeCount - 1u)));
+    const BiomeSpec& spec = kBiomeSpecs[bid];
+    Vec3f base = v3(spec.r, spec.g, spec.b);
+
     if (elev < 0.0f) {
         float depth = clampf(-elev / 8.0f, 0.0f, 1.0f);
-        Vec3f shallow = v3(0.235f, 0.561f, 0.639f);
-        Vec3f shelf   = v3(0.122f, 0.357f, 0.471f);
-        Vec3f abyss   = v3(0.035f, 0.102f, 0.180f);
+        Vec3f shallow = (bid == 3u) ? v3(0.11f, 0.62f, 0.67f) : v3(0.21f, 0.52f, 0.62f);
+        Vec3f shelf   = v3(0.095f, 0.31f, 0.44f);
+        Vec3f abyss   = v3(0.025f, 0.085f, 0.17f);
         Vec3f c = (depth < 0.22f) ? mix3(shallow, shelf, depth / 0.22f)
                                   : mix3(shelf, abyss, std::pow((depth - 0.22f) / 0.78f, 0.72f));
-        c = mix3(v3(0.42f, 0.74f, 0.79f), c, smoothstepf(0.0f, 0.14f, -elev));
-        if (ice > 0.35f) c = mix3(c, v3(0.84f, 0.91f, 0.95f), smoothstepf(0.35f, 0.78f, ice));
+        c = mix3(c, base, (bid == 3u) ? 0.58f : 0.25f);
+        c = mix3(v3(0.40f, 0.73f, 0.78f), c, smoothstepf(0.0f, 0.12f, -elev));
+        if (ice > 0.32f) c = mix3(c, v3(0.84f, 0.91f, 0.95f), smoothstepf(0.32f, 0.76f, ice));
         if (ash > 0.05f) c = mix3(c, v3(0.24f, 0.25f, 0.27f), clampf(ash * 0.42f, 0.0f, 0.5f));
         return c;
     }
-    Vec3f coastalOlive = v3(0.365f, 0.478f, 0.278f);
-    Vec3f tempForest   = v3(0.208f, 0.369f, 0.231f);
-    Vec3f rainforest   = v3(0.118f, 0.302f, 0.212f);
-    Vec3f boreal       = v3(0.195f, 0.295f, 0.245f);
-    Vec3f grassland    = v3(0.470f, 0.560f, 0.300f);
-    Vec3f savanna      = v3(0.585f, 0.545f, 0.290f);
-    Vec3f desert       = v3(0.769f, 0.643f, 0.420f);
-    Vec3f tundra       = v3(0.435f, 0.455f, 0.385f);
-    Vec3f alpine       = v3(0.431f, 0.424f, 0.408f);
-    Vec3f snow         = v3(0.918f, 0.949f, 0.969f);
 
-    float moist = clampf(precip + river * 0.25f, 0.0f, 1.0f);
-    Vec3f warm = mix3(desert, mix3(savanna, rainforest, smoothstepf(0.32f, 0.72f, moist)), smoothstepf(0.14f, 0.42f, moist));
-    Vec3f mid  = mix3(mul3(desert, 0.92f), mix3(grassland, tempForest, smoothstepf(0.32f, 0.68f, moist)), smoothstepf(0.12f, 0.34f, moist));
-    Vec3f cold = mix3(tundra, boreal, smoothstepf(0.22f, 0.52f, moist));
-    Vec3f col = mix3(cold, mid, smoothstepf(3.0f, 12.0f, temp));
-    col = mix3(col, warm, smoothstepf(16.0f, 26.0f, temp));
-    col = mix3(add3(mul3(coastalOlive, 0.9f), mul3(col, 0.1f)), col, smoothstepf(0.0f, 0.35f, elev));
+    Vec3f col = mul3(base, 0.93f + 0.14f * seedVar);
 
-    // Blend dynamic greenery canopy over terrain
-    if (biomass > 0.03f) {
-        Vec3f dryFlora = v3(0.44f, 0.49f, 0.22f);
-        Vec3f lushFlora = (temp > 18.0f) ? v3(0.09f, 0.28f, 0.16f) : v3(0.16f, 0.35f, 0.19f);
-        Vec3f canopyCol = mix3(dryFlora, lushFlora, smoothstepf(0.22f, 0.85f, health));
-        canopyCol = mul3(canopyCol, 0.88f + 0.22f * seedVar);
-        col = mix3(col, canopyCol, smoothstepf(0.04f, 0.88f, biomass) * 0.68f);
+    // Subtle wetland sheen where soil is saturated
+    if (wetness > 0.62f && bid != 21u) {
+        col = mix3(col, v3(0.16f, 0.36f, 0.34f), smoothstepf(0.62f, 0.95f, wetness) * 0.32f);
     }
 
-    col = mul3(col, 0.94f + 0.12f * seedVar);
-    col = mix3(col, alpine, smoothstepf(2.4f, 4.1f, elev));
+    // Blend dynamic greenery canopy over vegetated terrain
+    if (biomass > 0.03f && !spec.isAquatic && bid != 5u && bid != 25u) {
+        Vec3f dryFlora = v3(0.46f, 0.50f, 0.22f);
+        Vec3f lushFlora = (temp > 18.0f) ? v3(0.06f, 0.30f, 0.13f) : v3(0.13f, 0.35f, 0.18f);
+        Vec3f canopyCol = mix3(dryFlora, lushFlora, smoothstepf(0.20f, 0.85f, health));
+        canopyCol = mul3(canopyCol, 0.88f + 0.22f * seedVar);
+        float blendW = smoothstepf(0.04f, 0.88f, biomass) * (0.42f + 0.28f * spec.canopy);
+        col = mix3(col, canopyCol, clampf(blendW, 0.0f, 0.68f));
+    }
+
+    // Highland rock & snowline transitions
+    col = mix3(col, v3(0.48f, 0.46f, 0.44f), smoothstepf(2.6f, 4.3f, elev) * 0.55f);
     if (scar > 0.04f) col = mix3(col, v3(0.28f, 0.21f, 0.16f), clampf(scar * 0.65f, 0.0f, 0.72f));
-    float snowMask = std::max(smoothstepf(0.25f, 0.75f, ice), smoothstepf(3.6f, 5.4f, elev) * smoothstepf(6.0f, -4.0f, temp));
-    col = mix3(col, snow, snowMask);
+    float snowMask = std::max(smoothstepf(0.26f, 0.74f, ice), smoothstepf(3.7f, 5.4f, elev) * smoothstepf(6.0f, -4.0f, temp));
+    if (bid == 5u || bid == 25u) snowMask = std::max(snowMask, 0.78f);
+    col = mix3(col, v3(0.918f, 0.949f, 0.969f), snowMask);
     if (ash > 0.04f) col = mix3(col, v3(0.24f, 0.23f, 0.22f), clampf(ash * 0.78f, 0.0f, 0.85f));
-    if (river > 0.22f) col = mix3(col, v3(0.18f, 0.47f, 0.64f), smoothstepf(0.22f, 0.65f, river) * (1.0f - snowMask * 0.75f));
+    if (showRivers && river > 0.16f) {
+        Vec3f rivCol = mix3(v3(0.16f, 0.46f, 0.68f), v3(0.24f, 0.60f, 0.80f), smoothstepf(0.2f, 0.9f, river));
+        col = mix3(col, rivCol, smoothstepf(0.16f, 0.58f, river) * (1.0f - snowMask * 0.70f));
+    }
+    (void)precip;
     return col;
 }
 
@@ -505,6 +615,25 @@ void CpuBackend::seedFloraFromClimate(float seaLevelOffset) {
     flora_.curIsA = true;
 }
 
+void CpuBackend::seedHydroFromClimate(float seaLevelOffset) {
+    const size_t n = size_t(gridW_) * size_t(gridH_);
+    const auto& cc = crust_.curr();
+    const auto& lc = climate_.curr();
+    for (size_t i = 0; i < n; ++i) {
+        float elev = cc[i].w - seaLevelOffset;
+        float precip = clampf(lc[i].y, 0.0f, 1.0f);
+        float snowPhase = smoothstepf(2.5f, -2.5f, lc[i].x);
+        if (elev <= 0.0f) {
+            hydro_.a[i] = hydro_.b[i] = { 0.0f, precip, 0.0f, snowPhase };
+        } else {
+            float flow = clampf(lc[i].w + precip * 0.16f, 0.0f, 1.5f);
+            float wet = clampf(precip * 0.72f + flow * 0.35f, 0.0f, 1.0f);
+            hydro_.a[i] = hydro_.b[i] = { flow, precip, wet, snowPhase };
+        }
+    }
+    hydro_.curIsA = true;
+}
+
 float CpuBackend::sampleStormLut(float u, float v, float t) const {
     float su = u + t * (0.25f / 14.0f);
     su -= std::floor(su);
@@ -601,6 +730,7 @@ void CpuBackend::allocateSim() {
     cloud_.resize(n);
     flora_.resize(n);
     hazard_.resize(n);
+    hydro_.resize(n);
     normalBiome_.assign(n, Vec4f{});
     sliceCols_.assign(kSliceSamples, GpuSliceColumn{});
     eventQueue_.clear();
@@ -654,6 +784,7 @@ bool CpuBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const Cli
 
 void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     const bool useBp = (blueprint_ != nullptr && blueprint_->active && blueprint_->numPlates() > 0);
+    const bool useEraDetail = (useBp && blueprint_->hasEraDetail());
     if (useBp) {
         numPlates_ = std::min(blueprint_->numPlates(), kMaxPlates);
         plates_.assign(kMaxPlates, GpuPlate{});
@@ -780,22 +911,52 @@ void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
 
                 float cElev = (contThick * (3.32f - 2.72f) / 3.32f) - 4.4f + sediment * 0.45f;
                 float oElev = -4.2f + (1.0f - age) * 1.9f + (oceanThick - 6.5f) * 0.35f + sediment * 0.22f;
-                float elev = mixf(oElev, cElev, contMask);
+                float elev = clampf(mixf(oElev, cElev, contMask), -10.5f, 8.8f);
                 if (conv > 0.05f && pA.isContinental < 0.5f) elev -= bMask * clampf(conv, 0.0f, 1.4f) * 3.8f;
                 if (conv < -0.05f && contMask < 0.5f) elev += bMask * clampf(-conv, 0.0f, 1.4f) * 1.65f;
                 elev = clampf(elev + (detailNoise - 0.5f) * mixf(0.8f, 1.4f, contMask), -10.5f, 8.8f);
+
+                float eraIce = -1.0f;
+                float eraMoist = -1.0f;
+                if (useEraDetail) {
+                    Vec4f ed = sampleEraDetailBilinear(blueprint_->eraDetailRgba(), u, v);
+                    if (ed.w > 0.002f) {
+                        float baseEraElev = ed.x * 18.0f - 9.5f;
+                        float ridgeAdd = ed.y * (0.45f + 0.55f * ridgeNoise) * 1.15f;
+                        elev = clampf(baseEraElev + (detailNoise - 0.5f) * 0.45f + ridgeAdd * 0.35f, -10.5f, 8.8f);
+                        if (elev >= -0.05f) {
+                            contMask = smoothstepf(-0.35f, 0.35f, elev);
+                            contThick = clampf(26.0f + std::max(0.0f, elev) * 5.2f + ed.y * 12.0f, 18.0f, 72.0f);
+                            oceanThick = mixf(6.5f, 0.0f, contMask);
+                            sediment = clampf(0.28f + 0.55f * (1.0f - ed.y) * smoothstepf(2.5f, 0.0f, elev), 0.05f, 1.4f);
+                        } else {
+                            contMask = 0.0f;
+                            contThick = 0.0f;
+                            oceanThick = clampf(6.5f + elev * 0.25f, 3.0f, 9.5f);
+                            sediment = clampf(0.55f * smoothstepf(-2.5f, -0.1f, elev), 0.0f, 0.9f);
+                        }
+                        eraIce = ed.z;
+                        eraMoist = clampf((ed.w * 255.0f - 1.0f) / 254.0f, 0.02f, 1.0f);
+                    }
+                }
 
                 float sLat = (v - 0.5f) * kPi;
                 float absLatDeg = std::abs(sLat) * (180.0f / kPi);
                 float windU = -std::cos(absLatDeg * 0.05235988f * 3.0f) * 0.55f;
                 float windV = -std::sin(sLat * 6.0f) * 0.22f;
                 float pressure = 0.5f + 0.16f * std::cos(absLatDeg * (kPi / 30.0f)) + (contNoise - 0.5f) * 0.08f;
-                float moisture = mixf(0.72f, 0.38f, contMask) * (0.45f + 0.55f * std::cos(sLat * 1.2f));
-                float baseTemp = 30.0f * std::cos(sLat * 1.08f) - 18.0f * std::pow(std::abs(std::sin(sLat)), 2.2f) + 8.0f * (co2 - 1.0f);
+                float moisture = (eraMoist >= 0.0f)
+                    ? eraMoist
+                    : (mixf(0.72f, 0.38f, contMask) * (0.45f + 0.55f * std::cos(sLat * 1.2f)));
+                float baseTemp = 30.0f * std::cos(sLat * 1.08f) - 18.0f * std::pow(std::abs(std::sin(sLat)), 2.2f) + 9.5f * std::log(std::max(0.15f, co2));
                 float surfTemp = baseTemp - std::max(0.0f, elev) * 6.4f;
-                float precip = clampf(moisture * (0.5f + 0.5f * smoothstepf(-0.2f, 0.8f, std::cos(sLat * 3.0f))), 0.0f, 1.0f);
-                float ice = smoothstepf(0.0f, -10.0f, surfTemp) * (0.6f + 0.4f * precip);
-                if (elev < -0.1f && surfTemp > -2.5f) ice = 0.0f;
+                float precip = (eraMoist >= 0.0f)
+                    ? clampf(eraMoist, 0.02f, 1.0f)
+                    : clampf(moisture * (0.5f + 0.5f * smoothstepf(-0.2f, 0.8f, std::cos(sLat * 3.0f))), 0.0f, 1.0f);
+                float ice = (eraIce >= 0.0f)
+                    ? eraIce
+                    : (smoothstepf(0.0f, -10.0f, surfTemp) * (0.6f + 0.4f * precip));
+                if (elev < -0.1f && surfTemp > -2.5f && eraIce < 0.4f) ice = 0.0f;
                 float lowC = clampf(precip * 0.85f + smoothstepf(0.55f, 0.9f, detailNoise) * 0.25f, 0.0f, 1.0f);
                 float highC = clampf(smoothstepf(0.45f, 0.85f, periodicFbm(u + 0.25f, v + 0.5f, 10.0f, seed + 1423u)) * (0.3f + 0.7f * moisture), 0.0f, 1.0f);
 
@@ -811,9 +972,10 @@ void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
 
     crust_.curIsA = tectonic_.curIsA = mantle_.curIsA = true;
     atmo_.curIsA = climate_.curIsA = cloud_.curIsA = true;
-    flora_.curIsA = hazard_.curIsA = true;
+    flora_.curIsA = hazard_.curIsA = hydro_.curIsA = true;
     std::fill(hazard_.a.begin(), hazard_.a.end(), Vec4f{});
     std::fill(hazard_.b.begin(), hazard_.b.end(), Vec4f{});
+    seedHydroFromClimate(climate.seaLevelOffset);
     seedFloraFromClimate(climate.seaLevelOffset);
     eventQueue_.clear();
     naturalEventCooldown_ = 4.0f;
@@ -826,14 +988,16 @@ void CpuBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
 }
 
 void CpuBackend::applyBrushPass(const SimUniforms& u) {
-    if (!u.brushActive || u.brushTool == 0u) return;
+    const uint32_t rawTool = uint32_t(unpackBrushTool(u.brushTool));
+    const uint32_t paintBiomeId = unpackPaintBiome(u.brushTool);
+    if (!u.brushActive || rawTool == 0u) return;
     const int W = int(gridW_), H = int(gridH_);
     const float r = std::max(0.008f, u.brushRadius);
     const float signDir = (u.shiftHeld > 0.5f) ? -1.0f : 1.0f;
 
     auto& cc = crust_.curr(); auto& tc = tectonic_.curr(); auto& mc = mantle_.curr();
     auto& ac = atmo_.curr();  auto& lc = climate_.curr();  auto& cl = cloud_.curr();
-    auto& fc = flora_.curr(); auto& hc = hazard_.curr();
+    auto& fc = flora_.curr(); auto& hc = hazard_.curr();  auto& hy = hydro_.curr();
 
     const float bLat = (u.brushV - 0.5f) * kPi;
     const float corSign = (bLat >= 0.0f) ? -1.0f : 1.0f;
@@ -853,7 +1017,7 @@ void CpuBackend::applyBrushPass(const SimUniforms& u) {
                 float str = u.brushStrength * falloff;
                 size_t i = size_t(y) * size_t(W) + size_t(x);
 
-                switch (u.brushTool) {
+                switch (rawTool) {
                     case 1u: // Raise Crust
                         cc[i].x = clampf(cc[i].x + str * 2.8f * signDir, 0.0f, 72.0f);
                         cc[i].w = clampf(cc[i].w + str * 0.55f * signDir, -10.5f, 9.0f);
@@ -938,6 +1102,71 @@ void CpuBackend::applyBrushPass(const SimUniforms& u) {
                         cl[i].y = clampf(cl[i].y + str * 0.58f, 0.0f, 1.0f);
                         if (cc[i].w - u.seaLevelOffset < 0.25f) {
                             hc[i].y = clampf(hc[i].y + str * 0.28f, -1.0f, 1.5f);
+                        }
+                        break;
+                    }
+                    case 13u: { // Mountain Builder (ridged orogenic uplift + lapse cooling + alpine snowline)
+                        float n1 = periodicFbm(uPos, v, 32.0f, u.seed + 511u);
+                        float ridge = 1.0f - std::abs(n1 * 2.0f - 1.0f);
+                        float lift = str * (0.45f + 0.85f * ridge) * signDir;
+                        cc[i].x = clampf(cc[i].x + lift * 4.5f, 0.0f, 72.0f);
+                        cc[i].w = clampf(cc[i].w + lift * 1.15f, -10.5f, 9.0f);
+                        tc[i].z = clampf(tc[i].z + str * 0.45f * signDir, -1.0f, 1.0f);
+                        if (signDir > 0.0f) {
+                            lc[i].x = clampf(lc[i].x - lift * 3.8f, -65.0f, 60.0f);
+                            float elevRel = cc[i].w - u.seaLevelOffset;
+                            if (elevRel > 3.6f) lc[i].z = clampf(lc[i].z + str * 0.35f, 0.0f, 1.0f);
+                            fc[i].x *= (1.0f - smoothstepf(2.4f, 4.4f, elevRel) * str * 0.6f);
+                        }
+                        break;
+                    }
+                    case 14u: { // Rainforest Builder (humidify, warm cold zones, dense lush canopy + wet soil)
+                        float wStr = clampf(str * 0.72f, 0.0f, 1.0f);
+                        if (cc[i].w - u.seaLevelOffset < 0.12f && signDir > 0.0f) {
+                            cc[i].x = mixf(cc[i].x, 28.0f, wStr * 0.45f);
+                            cc[i].w = mixf(cc[i].w, u.seaLevelOffset + 0.25f, wStr * 0.45f);
+                        }
+                        if (signDir > 0.0f) {
+                            ac[i].w = clampf(mixf(ac[i].w, 1.05f, wStr * 0.65f), 0.0f, 1.5f);
+                            lc[i].y = clampf(mixf(lc[i].y, 0.94f, wStr * 0.75f), 0.0f, 1.0f);
+                            lc[i].x = clampf(mixf(lc[i].x, std::max(lc[i].x, 26.0f), wStr * 0.55f), -65.0f, 60.0f);
+                            lc[i].z = std::max(0.0f, lc[i].z - wStr * 0.65f);
+                            hy[i].y = clampf(mixf(hy[i].y, 0.92f, wStr * 0.7f), 0.0f, 1.0f);
+                            hy[i].z = clampf(mixf(hy[i].z, 0.88f, wStr * 0.65f), 0.0f, 1.0f);
+                            fc[i].x = clampf(mixf(fc[i].x, 0.99f, wStr * 0.80f), 0.0f, 1.0f);
+                            fc[i].y = clampf(mixf(fc[i].y, 0.98f, wStr * 0.80f), 0.0f, 1.0f);
+                            fc[i].z *= (1.0f - wStr * 0.65f);
+                            fc[i].w *= (1.0f - wStr * 0.55f);
+                        } else {
+                            fc[i].x *= (1.0f - wStr * 0.65f);
+                            lc[i].y = std::max(0.02f, lc[i].y - wStr * 0.55f);
+                            hy[i].z = std::max(0.0f, hy[i].z - wStr * 0.55f);
+                        }
+                        break;
+                    }
+                    case 15u: { // Biome Painter (steer crust/climate/flora/hydro toward target Earth biome)
+                        const BiomeSpec& bs = kBiomeSpecs[paintBiomeId];
+                        float pStr = clampf(str * 0.68f, 0.0f, 1.0f);
+                        float targetElev = u.seaLevelOffset + bs.targetElevKm;
+                        cc[i].w = mixf(cc[i].w, targetElev, pStr * 0.55f);
+                        if (!bs.isAquatic) {
+                            cc[i].x = mixf(cc[i].x, clampf(26.0f + std::max(0.0f, bs.targetElevKm) * 5.0f, 18.0f, 70.0f), pStr * 0.55f);
+                        } else if (paintBiomeId != 21u) {
+                            cc[i].x = mixf(cc[i].x, 0.0f, pStr * 0.55f);
+                            cc[i].y = mixf(cc[i].y, 6.2f, pStr * 0.55f);
+                        }
+                        lc[i].x = mixf(lc[i].x, bs.targetTempC, pStr * 0.65f);
+                        lc[i].y = mixf(lc[i].y, bs.targetMoist, pStr * 0.72f);
+                        lc[i].z = mixf(lc[i].z, bs.targetIce, pStr * 0.72f);
+                        ac[i].w = mixf(ac[i].w, bs.targetMoist * 1.1f, pStr * 0.65f);
+                        fc[i].x = mixf(fc[i].x, bs.canopy, pStr * 0.78f);
+                        fc[i].y = mixf(fc[i].y, clampf(bs.targetMoist * 0.85f + 0.15f, 0.0f, 1.0f), pStr * 0.75f);
+                        fc[i].z *= (1.0f - pStr * 0.5f);
+                        hy[i].y = mixf(hy[i].y, bs.targetMoist, pStr * 0.70f);
+                        hy[i].z = mixf(hy[i].z, bs.targetWet, pStr * 0.72f);
+                        if (paintBiomeId == 20u || paintBiomeId == 21u) {
+                            hy[i].x = clampf(mixf(hy[i].x, (paintBiomeId == 21u) ? 0.78f : 0.65f, pStr * 0.75f), 0.0f, 1.5f);
+                            lc[i].w = hy[i].x;
                         }
                         break;
                     }
@@ -1233,8 +1462,10 @@ void CpuBackend::stepWeatherPass(const SimUniforms& u) {
     const auto& inC = crust_.curr(); const auto& inT = tectonic_.curr();
     const auto& inA = atmo_.curr();  const auto& inL = climate_.curr(); const auto& inCL = cloud_.curr();
     const auto& inF = flora_.curr(); const auto& inH = hazard_.curr();
+    const auto& inHy = hydro_.curr();
     auto& outA = atmo_.prev(); auto& outL = climate_.prev(); auto& outCL = cloud_.prev();
     auto& outF = flora_.prev(); auto& outH = hazard_.prev();
+    auto& outHy = hydro_.prev();
 
     const float subLat = std::sin(u.seasonPhase) * u.axialTiltRad;
     const float co2Boost = 9.5f * std::log(std::max(0.15f, u.greenhouseCO2));
@@ -1313,24 +1544,39 @@ void CpuBackend::stepWeatherPass(const SimUniforms& u) {
                 else if (!isOcean && lC.w > 0.05f) evap = std::min(0.15f, lC.w * 0.12f) * dtW * 0.25f;
 
                 const float convLift = std::max(0.0f, 0.52f - pres) * 1.8f + itcz + hC.z * 0.85f;
+                const float monsoonLift = (elev > 0.0f && lr.absLat < 0.58f && surfT > 22.0f) ? 0.16f : 0.0f;
                 float moist = aAdv.w + evap + hC.z * dtW * 0.18f;
-                const float pRate = clampf(moist * (0.28f + convLift + oro - rShadow * 0.55f), 0.0f, 1.0f);
+                const float pRate = clampf(moist * (0.28f + convLift + monsoonLift + oro - rShadow * 0.58f), 0.0f, 1.0f);
                 moist = clampf(moist - pRate * dtW * 0.28f, 0.02f, 1.4f);
                 const float precip = mixf(lC.y, pRate, rBlend);
+                const float snowPhase = smoothstepf(2.5f, -2.5f, surfT);
 
                 float ice = lC.z;
                 if (surfT < 0.0f) ice = clampf(ice + smoothstepf(0.0f, -12.0f, surfT) * (0.25f + 0.75f * precip) * (dtW * 0.08f), 0.0f, 1.0f);
                 else ice = clampf(ice - smoothstepf(0.0f, 12.0f, surfT) * (dtW * 0.12f), 0.0f, 1.0f);
                 if (elev < 0.0f && surfT > -1.8f) ice = std::max(0.0f, ice - dtW * 0.2f);
 
+                // 8-neighbor downhill steepest-descent river accumulation & soil wetness
                 float inflow = 0.0f;
                 if (elev > 0.0f) {
-                    if (eL > c.w + 0.005f) inflow += fetch(inL, x - 1, y, W, H).w * 0.35f;
-                    if (eR > c.w + 0.005f) inflow += fetch(inL, x + 1, y, W, H).w * 0.35f;
-                    if (eD > c.w + 0.005f) inflow += fetch(inL, x, y - 1, W, H).w * 0.35f;
-                    if (eU > c.w + 0.005f) inflow += fetch(inL, x, y + 1, W, H).w * 0.35f;
+                    static constexpr int nOx[8] = { -1, 1, 0, 0, -1, 1, -1, 1 };
+                    static constexpr int nOy[8] = { 0, 0, -1, 1, -1, -1, 1, 1 };
+                    static constexpr float nW[8] = { 0.42f, 0.42f, 0.42f, 0.42f, 0.28f, 0.28f, 0.28f, 0.28f };
+                    for (int k = 0; k < 8; ++k) {
+                        const float nElev = fetch(inC, x + nOx[k], y + nOy[k], W, H).w;
+                        if (nElev > c.w + 0.002f) {
+                            const float nFlow = fetch(inHy, x + nOx[k], y + nOy[k], W, H).x;
+                            const float slopeW = clampf((nElev - c.w) * 1.6f + 0.35f, 0.35f, 1.35f);
+                            inflow += nFlow * nW[k] * slopeW;
+                        }
+                    }
                 }
-                const float river = mixf(lC.w, (elev > 0.0f) ? clampf(precip * 0.28f + inflow * 0.88f, 0.0f, 1.5f) : 0.0f, rivBlend);
+                const float hyFlowOld = inHy[i].x;
+                const float hyWetOld = inHy[i].z;
+                const float runoff = (elev > 0.0f) ? clampf(precip * 0.30f * (1.0f - snowPhase * 0.45f) + inflow * 0.86f, 0.0f, 1.5f) : 0.0f;
+                const float river = mixf(hyFlowOld, runoff, rivBlend);
+                const float wetTarget = (elev > 0.0f) ? clampf(precip * 0.62f + river * 0.55f + (elev < 0.28f ? 0.14f : 0.0f), 0.0f, 1.0f) : 0.0f;
+                const float wetness = mixf(hyWetOld, wetTarget, clampf(dtW * 0.28f, 0.0f, 0.5f));
 
                 const float tLow = clampf(precip * 0.95f + std::max(0.0f, moist - 0.35f) * 0.65f - rShadow * 0.3f + hC.z * 0.85f, 0.0f, 1.0f);
                 const float tHigh = clampf(smoothstepf(0.42f, 0.78f, sampleStormLut(uPos + 0.19f, v + 0.43f, u.simTimeSec * 0.7f)) * (0.25f + 0.75f * clampf(moist, 0.0f, 1.0f)) + convLift * 0.35f + hC.z * 0.65f, 0.0f, 1.0f);
@@ -1400,10 +1646,11 @@ void CpuBackend::stepWeatherPass(const SimUniforms& u) {
                 outCL[i] = { mixf(cAdv.x, tLow, cB) * polarThin, mixf(cAdv.y, tHigh, cB) * polarThin, 0.0f, 0.0f };
                 outF[i]  = { nextBio, nextHealth, nextAsh, nextScar };
                 outH[i]  = { nextSeis, nextWave, nextCyc, nextErupt };
+                outHy[i] = { river, pRate, wetness, snowPhase };
             }
         }
     });
-    atmo_.swap(); climate_.swap(); cloud_.swap(); flora_.swap(); hazard_.swap();
+    atmo_.swap(); climate_.swap(); cloud_.swap(); flora_.swap(); hazard_.swap(); hydro_.swap();
 
     // Autonomous natural disasters gated by physical state & cooldown
     if (u.autoDisasters > 0.5f && dtW > 1e-4f) {
@@ -1485,8 +1732,10 @@ void CpuBackend::stepWeatherPass(const SimUniforms& u) {
 void CpuBackend::refreshVisualCache(const SimUniforms& u) {
     const int W = int(gridW_), H = int(gridH_);
     const auto& inC = crust_.curr(); const auto& inL = climate_.curr();
+    const auto& inHy = hydro_.curr();
     parallelRows(H, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
+            const float absLat = std::abs((float(y) + 0.5f) / float(H) - 0.5f) * 2.0f;
             for (int x = 0; x < W; ++x) {
                 float eL = fetch(inC, x - 1, y, W, H).w - u.seaLevelOffset;
                 float eR = fetch(inC, x + 1, y, W, H).w - u.seaLevelOffset;
@@ -1495,7 +1744,9 @@ void CpuBackend::refreshVisualCache(const SimUniforms& u) {
                 Vec3f n = norm3(v3(-(eR - eL) * 1.15f, -(eU - eD) * 1.15f, 1.0f));
                 size_t i = size_t(y) * size_t(W) + size_t(x);
                 float elev = inC[i].w - u.seaLevelOffset;
-                normalBiome_[i] = { n.x, n.y, n.z, classifyBiomeCpu(elev, inL[i].x, inL[i].y, inL[i].z) };
+                float bid = classifyBiomeCpu(elev, inL[i].x, inL[i].y, inL[i].z,
+                                             inHy[i].x, inHy[i].z, absLat);
+                normalBiome_[i] = { n.x, n.y, n.z, bid };
             }
         }
     });
@@ -1539,6 +1790,7 @@ void CpuBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) 
     const Vec4f& cl = cloud_.curr()[i];
     const Vec4f& fl = flora_.curr()[i];
     const Vec4f& hz = hazard_.curr()[i];
+    const Vec4f& hy = hydro_.curr()[i];
     const Vec4f& nb = normalBiome_[i];
 
     telemetry_.valid = true;
@@ -1550,12 +1802,16 @@ void CpuBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) 
     telemetry_.windSpeed = std::hypot(a.x, a.y);
     telemetry_.tempC = l.x; telemetry_.precip = l.y; telemetry_.iceThick = l.z;
     telemetry_.cloud = clampf(cl.x * 0.75f + cl.y * 0.55f, 0.0f, 1.0f);
-    telemetry_.biomeId = uint32_t(std::clamp(std::lround(nb.w), 0l, 11l));
+    telemetry_.biomeId = uint32_t(std::clamp(std::lround(nb.w), 0l, long(kBiomeCount - 1u)));
     telemetry_.flora = fl.x;
     telemetry_.ash = fl.z;
     telemetry_.seismic = hz.x;
     telemetry_.waveHeight = hz.y;
     telemetry_.cyclone = hz.z;
+    telemetry_.riverFlow = hy.x;
+    telemetry_.precipRate = hy.y;
+    telemetry_.wetness = hy.z;
+    telemetry_.snowPhase = hy.w;
 }
 
 void CpuBackend::pollCursorTelemetry() {
@@ -1592,6 +1848,7 @@ bool CpuBackend::exportSnapshot(WorldSnapshot& outSnap, uint32_t seed, float tim
     packRGBA16(climate_.curr(), outSnap.climateBytes);
     packRGBA16(flora_.curr(), outSnap.floraBytes);
     packRGBA16(hazard_.curr(), outSnap.hazardBytes);
+    packRGBA16(hydro_.curr(), outSnap.hydroBytes);
 
     outSnap.cloudBytes.resize(n * 4);
     uint16_t* clOut = reinterpret_cast<uint16_t*>(outSnap.cloudBytes.data());
@@ -1634,6 +1891,9 @@ bool CpuBackend::importSnapshot(const WorldSnapshot& snap, const ClimateParams& 
         std::fill(hazard_.a.begin(), hazard_.a.end(), Vec4f{});
         std::fill(hazard_.b.begin(), hazard_.b.end(), Vec4f{});
         hazard_.curIsA = true;
+    }
+    if (!unpackRGBA16(snap.hydroBytes, hydro_)) {
+        seedHydroFromClimate(climate.seaLevelOffset);
     }
 
     if (snap.cloudBytes.size() >= n * 4) {
@@ -1740,6 +2000,9 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
     const Vec3f gUp    = v3(u.globeUp[0],    u.globeUp[1],    u.globeUp[2]);
     const Vec3f gFwd   = v3(u.globeFwd[0],   u.globeFwd[1],   u.globeFwd[2]);
     const float gDist  = std::max(1.08f, u.lensW2[1]);
+    const int interpMode = std::clamp(int(u.lensW2[2] + 0.5f), 0, 2);
+    const bool showRivers = (u.lensW2[3] > 0.5f);
+    const bool smoothAA = (interpMode == 2);
     const Vec3f ro     = mul3(gFwd, gDist);
     const float fovTan = 0.44f;
 
@@ -1756,6 +2019,7 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
     const auto& cldP   = cloud_.prev();
     const auto& flC    = flora_.curr();
     const auto& hzC    = hazard_.curr();
+    const auto& hyC    = hydro_.curr();
 
     parallelRows(fbH, [&](int y0, int y1) {
         for (int py = y0; py < y1; ++py) {
@@ -1818,28 +2082,30 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
                 const int dithY = (int(mapV * 256.0f) & 255) << 8;
 
                 const Vec4f crust = blendGeo
-                    ? mix4(sampleBilinear(crustP, mapU, mapV, W, H), sampleBilinear(crustC, mapU, mapV, W, H), aGeo)
-                    : sampleBilinear(crustC, mapU, mapV, W, H);
+                    ? mix4(sampleFiltered(crustP, mapU, mapV, W, H, interpMode), sampleFiltered(crustC, mapU, mapV, W, H, interpMode), aGeo)
+                    : sampleFiltered(crustC, mapU, mapV, W, H, interpMode);
                 const Vec4f& tectN = tectC[size_t(nearY) * size_t(W) + size_t(nearX)];
                 const Vec4f tectS = blendGeo
-                    ? mix4(sampleBilinear(tectP, mapU, mapV, W, H), sampleBilinear(tectC, mapU, mapV, W, H), aGeo)
-                    : sampleBilinear(tectC, mapU, mapV, W, H);
-                const Vec4f mant = sampleBilinear(mantC, mapU, mapV, W, H);
-                const Vec4f fl   = sampleBilinear(flC, mapU, mapV, W, H);
-                const Vec4f hz   = sampleBilinear(hzC, mapU, mapV, W, H);
+                    ? mix4(sampleFiltered(tectP, mapU, mapV, W, H, interpMode), sampleFiltered(tectC, mapU, mapV, W, H, interpMode), aGeo)
+                    : sampleFiltered(tectC, mapU, mapV, W, H, interpMode);
+                const Vec4f mant = sampleFiltered(mantC, mapU, mapV, W, H, interpMode);
+                const Vec4f fl   = sampleFiltered(flC, mapU, mapV, W, H, interpMode);
+                const Vec4f hz   = sampleFiltered(hzC, mapU, mapV, W, H, interpMode);
+                const Vec4f hy   = sampleFiltered(hyC, mapU, mapV, W, H, interpMode);
                 const Vec4f atmo = needAtmo
-                    ? (blendWth ? mix4(sampleBilinear(atmoP, mapU, mapV, W, H), sampleBilinear(atmoC, mapU, mapV, W, H), aWth)
-                                : sampleBilinear(atmoC, mapU, mapV, W, H))
+                    ? (blendWth ? mix4(sampleFiltered(atmoP, mapU, mapV, W, H, interpMode), sampleFiltered(atmoC, mapU, mapV, W, H, interpMode), aWth)
+                                : sampleFiltered(atmoC, mapU, mapV, W, H, interpMode))
                     : Vec4f{};
                 const Vec4f clim = needClim
-                    ? (blendWth ? mix4(sampleBilinear(climP, mapU, mapV, W, H), sampleBilinear(climC, mapU, mapV, W, H), aWth)
-                                : sampleBilinear(climC, mapU, mapV, W, H))
+                    ? (blendWth ? mix4(sampleFiltered(climP, mapU, mapV, W, H, interpMode), sampleFiltered(climC, mapU, mapV, W, H, interpMode), aWth)
+                                : sampleFiltered(climC, mapU, mapV, W, H, interpMode))
                     : Vec4f{};
                 const Vec4f cld = needClouds
-                    ? (blendWth ? mix4(sampleBilinear(cldP, mapU, mapV, W, H), sampleBilinear(cldC, mapU, mapV, W, H), aWth)
-                                : sampleBilinear(cldC, mapU, mapV, W, H))
+                    ? (blendWth ? mix4(sampleFiltered(cldP, mapU, mapV, W, H, interpMode), sampleFiltered(cldC, mapU, mapV, W, H, interpMode), aWth)
+                                : sampleFiltered(cldC, mapU, mapV, W, H, interpMode))
                     : Vec4f{};
-                const Vec4f nb = sampleBilinear(normalBiome_, mapU, mapV, W, H);
+                const Vec4f nb = sampleFiltered(normalBiome_, mapU, mapV, W, H, (interpMode == 0) ? 0 : 1);
+                const float biomeIdNear = normalBiome_[size_t(nearY) * size_t(W) + size_t(nearX)].w;
 
                 const float elev = crust.w - u.seaLevelOffset;
                 const float nz = std::max(0.08f, nb.z);
@@ -1874,14 +2140,20 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
 
                 if (needRelief) {
                     const float seedVar = float(ditherLut_[size_t(dithY | (int(mapU * 256.0f) & 255))]) * (1.0f / 255.0f);
-                    Vec3f lR = mul3(biomeColorCpu(elev, clim.x, clim.y, clim.z, clim.w, seedVar, fl.x, fl.y, fl.z, fl.w), shade);
+                    Vec3f lR = mul3(biomeColorCpu(elev, clim.x, clim.y, clim.z, hy.x, seedVar,
+                                                  fl.x, fl.y, fl.z, fl.w, biomeIdNear, hy.z, showRivers), shade);
+                    if (smoothAA) {
+                        // Crisp analytic shoreline anti-aliasing in AA+BC mode
+                        float coastBand = 1.0f - smoothstepf(0.0f, 0.09f, std::abs(elev));
+                        lR = mix3(lR, mul3(v3(0.42f, 0.68f, 0.72f), 0.78f + 0.25f * ndl), coastBand * 0.22f);
+                    }
                     if (tectS.w > 0.32f) lR = add3(lR, mul3(lavaCol, smoothstepf(0.32f, 1.0f, tectS.w) * 0.42f * flicker));
                     if (needClouds) {
                         float shu, shv;
                         wrapSphereUV(mapU - 0.004f, mapV - 0.004f, shu, shv);
                         const Vec4f sh = blendWth
-                            ? mix4(sampleBilinear(cldP, shu, shv, W, H), sampleBilinear(cldC, shu, shv, W, H), aWth)
-                            : sampleBilinear(cldC, shu, shv, W, H);
+                            ? mix4(sampleFiltered(cldP, shu, shv, W, H, interpMode), sampleFiltered(cldC, shu, shv, W, H, interpMode), aWth)
+                            : sampleFiltered(cldC, shu, shv, W, H, interpMode);
                         lR = mul3(lR, 1.0f - clampf(sh.x * 0.72f + sh.y * 0.42f, 0.0f, 1.0f) * 0.30f);
                         const float cd = clampf(cld.x * 0.76f + cld.y * 0.55f + hz.z * 0.35f, 0.0f, 0.94f);
                         if (cd > 0.18f) {
@@ -1912,7 +2184,11 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
                     color = add3(color, mul3(lTe, u.lensW0[3]));
                 }
                 if (needRain) {
-                    Vec3f lRa = mul3(heatmapRainCpu(clim.y), 0.76f + 0.28f * ndl);
+                    Vec3f lRa = mul3(heatmapRainCpu(std::max(clim.y, hy.y)), 0.76f + 0.28f * ndl);
+                    if (hy.w > 0.15f) lRa = mix3(lRa, v3(0.84f, 0.91f, 0.99f), smoothstepf(0.15f, 0.85f, hy.w) * 0.52f);
+                    if (showRivers && elev > 0.0f && hy.x > 0.14f) {
+                        lRa = mix3(lRa, v3(0.28f, 0.88f, 1.0f), smoothstepf(0.14f, 0.62f, hy.x) * 0.85f);
+                    }
                     if (std::abs(elev) < 0.05f) lRa = mix3(lRa, v3(0.06f, 0.12f, 0.18f), 0.6f);
                     color = add3(color, mul3(lRa, u.lensW1[0]));
                 }
@@ -1944,7 +2220,10 @@ void CpuBackend::rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u) 
                 color = mul3(color, invWSum);
 
                 if (u.showBoundaries > 0.5f && u.lensW0[1] < 0.85f && bEdge > 0.5f) {
-                    color = mix3(color, mix3(v3(0.85f, 0.22f, 0.23f), v3(0.95f, 0.65f, 0.22f), clampf(tectS.w + 0.2f, 0.0f, 1.0f)), 0.58f);
+                    color = mix3(color, mix3(v3(0.85f, 0.22f, 0.23f), v3(0.95f, 0.65f, 0.22f), clampf(tectS.w + 0.2f, 0.0f, 1.0f)), smoothAA ? 0.66f : 0.58f);
+                }
+                if (showRivers && needRelief == false && elev > 0.0f && hy.x > 0.22f && !needRain) {
+                    color = mix3(color, v3(0.22f, 0.74f, 0.94f), smoothstepf(0.22f, 0.72f, hy.x) * 0.45f);
                 }
 
                 // Live disaster visual overlays (visible in both Flat & Globe views)

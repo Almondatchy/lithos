@@ -9,7 +9,7 @@ struct Plate {
     vec4 colorType;
 };
 
-// Set 2: Fragment read-only resources (samplers 0..13, then storage buffer 14)
+// Set 2: Fragment read-only resources (samplers 0..14, then storage buffer 15)
 layout(set = 2, binding = 0)  uniform sampler2D texCrustPrev;
 layout(set = 2, binding = 1)  uniform sampler2D texCrustCurr;
 layout(set = 2, binding = 2)  uniform sampler2D texTectPrev;
@@ -24,8 +24,9 @@ layout(set = 2, binding = 10) uniform sampler2D texCloudCurr;
 layout(set = 2, binding = 11) uniform sampler2D texNormalBiome;
 layout(set = 2, binding = 12) uniform sampler2D texFlora;
 layout(set = 2, binding = 13) uniform sampler2D texHazard;
+layout(set = 2, binding = 14) uniform sampler2D texHydro;
 
-layout(set = 2, binding = 14, std430) readonly buffer PlateBuffer {
+layout(set = 2, binding = 15, std430) readonly buffer PlateBuffer {
     Plate plates[];
 } plateBuf;
 
@@ -40,7 +41,7 @@ layout(set = 3, binding = 0, std140) uniform WorldUniforms {
     vec4 brushMeta;  // x=radius, y=visible, z=active, w=isGlobe
     vec4 lensW0;     // Relief, Tectonics, Elevation, Temp
     vec4 lensW1;     // Moisture, Wind, Crust, Volcanism
-    vec4 lensW2;     // x=Flora, y=globeDist, z=pad, w=pad
+    vec4 lensW2;     // x=Flora, y=globeDist, z=interpMode(0..2), w=showRivers
     vec4 globeRight;
     vec4 globeUp;
     vec4 globeFwd;
@@ -89,49 +90,108 @@ float sphereWrapDist(vec2 a, vec2 b) {
     return sqrt(dx * dx + dy * dy);
 }
 
-vec3 biomeColor(float elev, float temp, float precip, float ice, float river, float seedVar,
-                float floraBio, float floraHealth, float ash, float scar) {
+// Fast 5-tap Catmull-Rom bicubic upsampler using hardware bilinear taps
+vec4 sampleBicubicFast(sampler2D tex, vec2 uv, vec2 texSize) {
+    vec2 samplePos = uv * texSize;
+    vec2 tc1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-4));
+
+    vec2 uv0 = (tc1 - 1.0) / texSize;
+    vec2 uv3 = (tc1 + 2.0) / texSize;
+    vec2 uv12 = (tc1 + offset12) / texSize;
+
+    vec4 c00 = texture(tex, vec2(uv12.x, uv0.y)) * (w12.x * w0.y);
+    vec4 c10 = texture(tex, vec2(uv0.x,  uv12.y)) * (w0.x * w12.y);
+    vec4 c11 = texture(tex, vec2(uv12.x, uv12.y)) * (w12.x * w12.y);
+    vec4 c12 = texture(tex, vec2(uv3.x,  uv12.y)) * (w3.x * w12.y);
+    vec4 c20 = texture(tex, vec2(uv12.x, uv3.y)) * (w12.x * w3.y);
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return (c00 + c10 + c11 + c12 + c20) / max(wSum, 1e-4);
+}
+
+vec4 sampleMode(sampler2D tex, vec2 uv, int W, int H, int mode) {
+    if (mode <= 0) return sampleWrapNearest(tex, uv, W, H);
+    if (mode == 1) return texture(tex, uv);
+    return sampleBicubicFast(tex, uv, vec2(float(W), float(H)));
+}
+
+// 26 Earth Biome Base Albedo LUT (exact match to kBiomeSpecs in Types.hpp)
+vec3 getBiomeBaseColor(int bid) {
+    switch (bid) {
+        case 0:  return vec3(0.028, 0.095, 0.215); // Abyssal Ocean
+        case 1:  return vec3(0.014, 0.045, 0.125); // Ocean Trench
+        case 2:  return vec3(0.075, 0.285, 0.445); // Continental Shelf
+        case 3:  return vec3(0.095, 0.560, 0.620); // Tropical Coral Reef
+        case 4:  return vec3(0.340, 0.485, 0.595); // Polar Pack Sea
+        case 5:  return vec3(0.865, 0.905, 0.945); // Polar Ice Sheet
+        case 6:  return vec3(0.445, 0.470, 0.350); // Arctic Tundra
+        case 7:  return vec3(0.165, 0.295, 0.205); // Boreal Taiga
+        case 8:  return vec3(0.145, 0.335, 0.190); // Temp Conifer Forest
+        case 9:  return vec3(0.220, 0.425, 0.195); // Temp Broadleaf
+        case 10: return vec3(0.085, 0.365, 0.175); // Temp Rainforest
+        case 11: return vec3(0.480, 0.455, 0.265); // Mediterranean Scrub
+        case 12: return vec3(0.340, 0.420, 0.195); // Subtrop Dry Forest
+        case 13: return vec3(0.065, 0.315, 0.115); // Tropical Rainforest
+        case 14: return vec3(0.130, 0.395, 0.135); // Monsoon Forest
+        case 15: return vec3(0.585, 0.530, 0.235); // Tropical Savanna
+        case 16: return vec3(0.470, 0.520, 0.250); // Temp Grassland
+        case 17: return vec3(0.415, 0.460, 0.285); // Montane Grassland
+        case 18: return vec3(0.195, 0.385, 0.275); // Flooded Wetland
+        case 19: return vec3(0.135, 0.350, 0.235); // Mangrove Coast
+        case 20: return vec3(0.245, 0.450, 0.330); // River Delta
+        case 21: return vec3(0.105, 0.385, 0.575); // Inland Lake
+        case 22: return vec3(0.630, 0.515, 0.330); // Semi-Arid Shrubland
+        case 23: return vec3(0.780, 0.655, 0.435); // Hot Sand Desert
+        case 24: return vec3(0.495, 0.475, 0.455); // Cold Rock Alpine
+        default: return vec3(0.905, 0.930, 0.965); // Glacial Snow Peak
+    }
+}
+
+vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
+                float floraBio, float floraHealth, float ash, float scar,
+                int bid, float wetness, bool showRivers) {
+    vec3 base = getBiomeBaseColor(bid);
     if (elev < 0.0) {
         float depth = clamp(-elev / 8.0, 0.0, 1.0);
-        vec3 shallow = vec3(0.235, 0.561, 0.639);
-        vec3 shelf   = vec3(0.122, 0.357, 0.471);
-        vec3 abyss   = vec3(0.035, 0.102, 0.180);
+        vec3 shallow = (bid == 3) ? vec3(0.11, 0.62, 0.67) : vec3(0.21, 0.52, 0.62);
+        vec3 shelf   = vec3(0.095, 0.31, 0.44);
+        vec3 abyss   = vec3(0.025, 0.085, 0.17);
         vec3 c = (depth < 0.22) ? mix(shallow, shelf, depth / 0.22) : mix(shelf, abyss, pow((depth - 0.22) / 0.78, 0.72));
-        c = mix(vec3(0.42, 0.74, 0.79), c, smoothstep(0.0, 0.14, -elev));
-        if (ice > 0.35) c = mix(c, vec3(0.84, 0.91, 0.95), smoothstep(0.35, 0.78, ice));
+        c = mix(c, base, (bid == 3) ? 0.58 : 0.25);
+        c = mix(vec3(0.40, 0.73, 0.78), c, smoothstep(0.0, 0.12, -elev));
+        if (ice > 0.32) c = mix(c, vec3(0.84, 0.91, 0.95), smoothstep(0.32, 0.76, ice));
         if (ash > 0.08) c = mix(c, vec3(0.26, 0.25, 0.26), clamp(ash * 0.48, 0.0, 0.55));
         return c;
     }
-    vec3 coastalOlive = vec3(0.365, 0.478, 0.278);
-    vec3 tempForest   = vec3(0.208, 0.369, 0.231);
-    vec3 rainforest   = vec3(0.118, 0.302, 0.212);
-    vec3 boreal       = vec3(0.195, 0.295, 0.245);
-    vec3 grassland    = vec3(0.470, 0.560, 0.300);
-    vec3 savanna      = vec3(0.585, 0.545, 0.290);
-    vec3 desert       = vec3(0.769, 0.643, 0.420);
-    vec3 tundra       = vec3(0.435, 0.455, 0.385);
-    vec3 alpine       = vec3(0.431, 0.424, 0.408);
-    vec3 snow         = vec3(0.918, 0.949, 0.969);
 
-    float moist = clamp(precip + (river * 0.25), 0.0, 1.0);
-    vec3 warm = mix(desert, mix(savanna, rainforest, smoothstep(0.32, 0.72, moist)), smoothstep(0.14, 0.42, moist));
-    vec3 mid  = mix(desert * 0.92, mix(grassland, tempForest, smoothstep(0.32, 0.68, moist)), smoothstep(0.12, 0.34, moist));
-    vec3 cold = mix(tundra, boreal, smoothstep(0.22, 0.52, moist));
-    vec3 col = mix(cold, mid, smoothstep(3.0, 12.0, temp));
-    col = mix(col, warm, smoothstep(16.0, 26.0, temp));
-    col = mix(coastalOlive * 0.9 + col * 0.1, col, smoothstep(0.0, 0.35, elev));
-
-    if (floraBio > 0.04) {
-        vec3 lush = mix(vec3(0.32, 0.48, 0.20), vec3(0.09, 0.32, 0.14), clamp(floraHealth, 0.0, 1.0));
-        col = mix(col, lush, clamp(floraBio * 0.62, 0.0, 0.62));
+    vec3 col = base * (0.93 + 0.14 * seedVar);
+    if (wetness > 0.62 && bid != 21) {
+        col = mix(col, vec3(0.16, 0.36, 0.34), smoothstep(0.62, 0.95, wetness) * 0.32);
     }
-    col *= (0.94 + 0.12 * seedVar);
-    col = mix(col, alpine, smoothstep(2.4, 4.1, elev));
-    float snowMask = max(smoothstep(0.25, 0.75, ice), smoothstep(3.6, 5.4, elev) * smoothstep(6.0, -4.0, temp));
-    col = mix(col, snow, snowMask);
+    if (floraBio > 0.04 && bid != 5 && bid != 21 && bid != 25) {
+        vec3 lush = mix(vec3(0.46, 0.50, 0.22), (temp > 18.0) ? vec3(0.06, 0.30, 0.13) : vec3(0.13, 0.35, 0.18), clamp(floraHealth, 0.0, 1.0));
+        col = mix(col, lush, clamp(floraBio * 0.58, 0.0, 0.62));
+    }
+    col = mix(col, vec3(0.48, 0.46, 0.44), smoothstep(2.6, 4.3, elev) * 0.55);
+    float snowMask = max(smoothstep(0.26, 0.74, ice), smoothstep(3.7, 5.4, elev) * smoothstep(6.0, -4.0, temp));
+    if (bid == 5 || bid == 25) snowMask = max(snowMask, 0.78);
+    col = mix(col, vec3(0.918, 0.949, 0.969), snowMask);
     if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
     if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
-    if (river > 0.22) col = mix(col, vec3(0.18, 0.47, 0.64), smoothstep(0.22, 0.65, river) * (1.0 - snowMask * 0.75));
+    if (showRivers && river > 0.16) {
+        vec3 rivCol = mix(vec3(0.16, 0.46, 0.68), vec3(0.24, 0.60, 0.80), smoothstep(0.2, 0.9, river));
+        col = mix(col, rivCol, smoothstep(0.16, 0.58, river) * (1.0 - snowMask * 0.70));
+    }
     return col;
 }
 
@@ -246,22 +306,32 @@ void main() {
     bool needCrust  = (u.lensW1.z > 0.005);
     bool needMagma  = (u.lensW1.w > 0.005);
     bool needFlora  = (u.lensW2.x > 0.005);
+    int interpMode  = int(clamp(round(u.lensW2.z), 0.0, 2.0));
+    bool showRivers = (u.lensW2.w > 0.5);
+    bool smoothAA   = (interpMode == 2);
 
-    vec4 crust   = blendGeo ? mix(texture(texCrustPrev, uv), texture(texCrustCurr, uv), aGeo) : texture(texCrustCurr, uv);
+    vec4 crust   = blendGeo ? mix(sampleMode(texCrustPrev, uv, W, H, interpMode), sampleMode(texCrustCurr, uv, W, H, interpMode), aGeo)
+                            : sampleMode(texCrustCurr, uv, W, H, interpMode);
     vec4 tectN   = sampleWrapNearest(texTectCurr, uv, W, H);
     vec4 tectS   = blendGeo ? mix(sampleWrapBilinear(texTectPrev, uv, W, H), sampleWrapBilinear(texTectCurr, uv, W, H), aGeo)
                             : sampleWrapBilinear(texTectCurr, uv, W, H);
-    vec4 mantle  = texture(texMantle, uv);
-    vec4 flora   = texture(texFlora, uv);
-    vec4 haz     = texture(texHazard, uv);
-    vec4 atmo    = needWind ? (blendWth ? mix(texture(texAtmoPrev, uv), texture(texAtmoCurr, uv), aWth) : texture(texAtmoCurr, uv)) : vec4(0.0);
+    vec4 mantle  = sampleMode(texMantle, uv, W, H, (interpMode == 0) ? 0 : 1);
+    vec4 flora   = sampleMode(texFlora, uv, W, H, interpMode);
+    vec4 haz     = sampleMode(texHazard, uv, W, H, (interpMode == 0) ? 0 : 1);
+    vec4 hydro   = sampleMode(texHydro, uv, W, H, interpMode);
+    vec4 atmo    = needWind ? (blendWth ? mix(sampleMode(texAtmoPrev, uv, W, H, (interpMode == 0) ? 0 : 1), sampleMode(texAtmoCurr, uv, W, H, (interpMode == 0) ? 0 : 1), aWth)
+                                        : sampleMode(texAtmoCurr, uv, W, H, (interpMode == 0) ? 0 : 1))
+                            : vec4(0.0);
     vec4 clim    = (needRelief || needTemp || needRain)
-                 ? (blendWth ? mix(texture(texClimatePrev, uv), texture(texClimateCurr, uv), aWth) : texture(texClimateCurr, uv))
+                 ? (blendWth ? mix(sampleMode(texClimatePrev, uv, W, H, interpMode), sampleMode(texClimateCurr, uv, W, H, interpMode), aWth)
+                             : sampleMode(texClimateCurr, uv, W, H, interpMode))
                  : vec4(0.0);
     vec2 cloud   = (needRelief && u.toggles0.y > 0.5)
-                 ? (blendWth ? mix(texture(texCloudPrev, uv).xy, texture(texCloudCurr, uv).xy, aWth) : texture(texCloudCurr, uv).xy)
+                 ? (blendWth ? mix(sampleMode(texCloudPrev, uv, W, H, interpMode).xy, sampleMode(texCloudCurr, uv, W, H, interpMode).xy, aWth)
+                             : sampleMode(texCloudCurr, uv, W, H, interpMode).xy)
                  : vec2(0.0);
-    vec4 normBio = texture(texNormalBiome, uv);
+    vec4 normBio = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
+    int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w)), 0, 25);
 
     float elev = crust.w - seaLevel;
     vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
@@ -289,7 +359,12 @@ void main() {
     vec3 color = vec3(0.0);
     if (needRelief) {
         float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-        vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar, flora.x, flora.y, flora.z, flora.w) * shade;
+        vec3 lRelief = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers) * shade;
+        if (smoothAA) {
+            float fwElev = max(fwidth(elev), 0.015);
+            float coastAA = 1.0 - smoothstep(0.0, fwElev * 1.4, abs(elev));
+            lRelief = mix(lRelief, vec3(0.40, 0.68, 0.74) * (0.76 + 0.28 * ndl), coastAA * 0.24);
+        }
         if (elev < 0.0 && clim.z < 0.4) {
             vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
             lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
@@ -330,7 +405,11 @@ void main() {
         color += lTemp * u.lensW0.w;
     }
     if (needRain) {
-        vec3 lRain = heatmapRain(clim.y) * (0.76 + 0.28 * ndl);
+        vec3 lRain = heatmapRain(max(clim.y, hydro.y)) * (0.76 + 0.28 * ndl);
+        if (hydro.w > 0.15) lRain = mix(lRain, vec3(0.84, 0.91, 0.99), smoothstep(0.15, 0.85, hydro.w) * 0.52);
+        if (showRivers && elev > 0.0 && hydro.x > 0.14) {
+            lRain = mix(lRain, vec3(0.28, 0.88, 1.0), smoothstep(0.14, 0.62, hydro.x) * 0.85);
+        }
         if (abs(elev) < 0.05) lRain = mix(lRain, vec3(0.06, 0.12, 0.18), 0.6);
         color += lRain * u.lensW1.x;
     }
@@ -366,7 +445,10 @@ void main() {
     color /= wSum;
 
     if (u.toggles0.w > 0.5 && u.lensW0.y < 0.85) {
-        color = mix(color, mix(vec3(0.85, 0.22, 0.23), vec3(0.95, 0.65, 0.22), clamp(tectS.w + 0.2, 0.0, 1.0)), bEdge * 0.58);
+        color = mix(color, mix(vec3(0.85, 0.22, 0.23), vec3(0.95, 0.65, 0.22), clamp(tectS.w + 0.2, 0.0, 1.0)), bEdge * (smoothAA ? 0.66 : 0.58));
+    }
+    if (showRivers && !needRelief && !needRain && elev > 0.0 && hydro.x > 0.22) {
+        color = mix(color, vec3(0.22, 0.74, 0.94), smoothstep(0.22, 0.72, hydro.x) * 0.45);
     }
 
     // Live disaster visual overlays (Flat & Globe)
@@ -407,7 +489,12 @@ void main() {
         }
     }
     if (u.toggles1.x > 0.5) {
-        float gMask = (abs(fract(uv.x * 12.0) - 0.5) < 0.006 || abs(fract(uv.y * 6.0) - 0.5) < 0.008) ? 1.0 : 0.0;
+        float gx = abs(fract(uv.x * 12.0) - 0.5);
+        float gy = abs(fract(uv.y * 6.0) - 0.5);
+        float gMask = smoothAA
+            ? max(1.0 - smoothstep(0.004, 0.004 + max(fwidth(uv.x * 12.0), 0.002) * 1.4, gx),
+                  1.0 - smoothstep(0.006, 0.006 + max(fwidth(uv.y * 6.0), 0.002) * 1.4, gy))
+            : ((gx < 0.006 || gy < 0.008) ? 1.0 : 0.0);
         color = mix(color, vec3(0.65, 0.80, 0.92), gMask * 0.25);
         if (abs(uv.y - 0.5) < 0.0016) color = mix(color, vec3(0.95, 0.72, 0.30), 0.38);
     }

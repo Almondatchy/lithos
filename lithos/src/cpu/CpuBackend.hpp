@@ -124,6 +124,7 @@ private:
     void rebuildLatLut();
     float sampleStormLut(float u, float v, float t) const;
     void seedFloraFromClimate(float seaLevelOffset);
+    void seedHydroFromClimate(float seaLevelOffset);
     void pushDisasterEvent(DisasterKind kind, float u, float v, float magnitude, const char* label);
 
     void allocateSim();
@@ -187,6 +188,7 @@ private:
     CpuPingPong cloud_;
     CpuPingPong flora_;               // R=biomass, G=health, B=ash, A=scar
     CpuPingPong hazard_;              // R=seismic, G=tsunami, B=cyclone, A=eruption
+    CpuPingPong hydro_;               // R=riverFlow, G=precipRate, B=wetness, A=snowPhase
     std::vector<Vec4f> normalBiome_;
 
     float naturalEventCooldown_ = 4.0f;

@@ -98,6 +98,9 @@ struct AppSettings {
     float simSpeed = 1.0f;
     bool globeView = false;
     bool autoDisasters = true;
+    InterpMode interpMode = InterpMode::BicubicAA;
+    bool showRivers = true;
+    uint32_t lastEarthEra = uint32_t(EarthEra::Modern);
     int windowWidth = 1440;
     int windowHeight = 860;
 

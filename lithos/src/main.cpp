@@ -1,6 +1,7 @@
 #include "core/BackendFactory.hpp"
 #include "core/Camera.hpp"
 #include "core/Config.hpp"
+#include "core/EarthPresets.hpp"
 #include "core/FrameProfiler.hpp"
 #include "core/ISandboxBackend.hpp"
 #include "core/Snapshot.hpp"
@@ -291,6 +292,10 @@ int main(int /*argc*/, char** /*argv*/) {
     HudState hudState{};
     hudState.simSpeed = settings.simSpeed;
     hudState.toggles.globeView = settings.globeView;
+    hudState.toggles.showRivers = settings.showRivers;
+    hudState.interpMode = settings.interpMode;
+    hudState.activeEarthEra = EarthEra(std::min<uint32_t>(settings.lastEarthEra, kEarthEraCount - 1));
+    hudState.eraModal.selected = hudState.activeEarthEra;
     hudState.climate.autoDisasters = settings.autoDisasters;
     hudState.config.gpuDriverName = backend->driverName();
     hudState.config.activeBackendLabel = std::string(backendKindShortName(backend->kind()));
@@ -312,6 +317,8 @@ int main(int /*argc*/, char** /*argv*/) {
     bool running = true;
     bool textInputActive = false;
     bool launchedWithBlueprint = false;
+    bool launchedWithEarthEra = false;
+    float initialTimeMa = 0.0f;
 
     auto syncTextInput = [&](bool needText) {
         if (needText && !textInputActive) {
@@ -366,7 +373,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         }
                         break;
                     case SDL_EVENT_TEXT_INPUT:
-                        if (!hudState.help.open) {
+                        if (!hudState.help.open && !hudState.eraModal.open) {
                             handleConfigTextInput(hudState.config, ev.text.text);
                         }
                         break;
@@ -375,10 +382,12 @@ int main(int /*argc*/, char** /*argv*/) {
                             hudState.help.open = !hudState.help.open;
                         } else if (ev.key.key == SDLK_ESCAPE) {
                             if (hudState.help.open) hudState.help.open = false;
+                            else if (hudState.eraModal.open) hudState.eraModal.open = false;
                             else running = false;
-                        } else if (!hudState.help.open && ev.key.key == SDLK_BACKSPACE) {
+                        } else if (!hudState.help.open && !hudState.eraModal.open && ev.key.key == SDLK_BACKSPACE) {
                             handleConfigBackspace(hudState.config);
-                        } else if (!hudState.help.open && (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER)) {
+                        } else if (!hudState.help.open && !hudState.eraModal.open &&
+                                   (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER)) {
                             hudState.config.launchRequested = true;
                         }
                         break;
@@ -387,7 +396,8 @@ int main(int /*argc*/, char** /*argv*/) {
             }
 
             hud.buildLauncher(backend->hudCanvas(), viewW, viewH, hudState);
-            syncTextInput(!hudState.help.open && hudState.config.focusedField != TextFieldId::None);
+            syncTextInput(!hudState.help.open && !hudState.eraModal.open &&
+                          hudState.config.focusedField != TextFieldId::None);
 
             if (hudState.config.randomizeSeedRequested) {
                 hudState.config.randomizeSeedRequested = false;
@@ -399,12 +409,28 @@ int main(int /*argc*/, char** /*argv*/) {
                 hudState.config.defaultsRequested = false;
                 hudState.config.syncFromSettings(AppSettings::defaults());
             }
+            if (hudState.eraModal.loadRequested) {
+                hudState.eraModal.loadRequested = false;
+                hudState.eraModal.open = false;
+                EarthEra era = hudState.eraModal.selected;
+                buildEarthEraBlueprint(era, blueprint, hudState.climate, initialTimeMa);
+                uint32_t eraSeed = getEarthEraConfig(era).seed;
+                hudState.config.draft.seed = eraSeed;
+                hudState.config.seedText = std::to_string(eraSeed);
+                hudState.config.draft.lastEarthEra = uint32_t(era);
+                hudState.activeEarthEra = era;
+                launchedWithBlueprint = true;
+                launchedWithEarthEra = true;
+                hudState.config.launchRequested = true;
+            }
             if (hudState.config.designWorldRequested) {
                 hudState.config.designWorldRequested = false;
                 hudState.config.commitTextFields();
                 syncTextInput(false);
                 if (runBlueprintEditorModal(*backend, blueprint, bpEditor, hudState.config.draft.seed, seedRng, running)) {
                     launchedWithBlueprint = true;
+                    launchedWithEarthEra = false;
+                    initialTimeMa = 0.0f;
                     hudState.config.launchRequested = true;
                 }
             }
@@ -470,12 +496,20 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.config.syncFromSettings(settings);
     hudState.simSpeed = settings.simSpeed;
     hudState.toggles.globeView = settings.globeView;
+    hudState.toggles.showRivers = settings.showRivers;
+    hudState.interpMode = settings.interpMode;
+    hudState.activeEarthEra = EarthEra(std::min<uint32_t>(settings.lastEarthEra, kEarthEraCount - 1));
+    hudState.eraModal.selected = hudState.activeEarthEra;
     hudState.climate.autoDisasters = settings.autoDisasters;
     hudState.seed = settings.seed;
     hudState.gridW = sessionGridW;
     hudState.gridH = sessionGridH;
 
-    if (backend->isFallback()) {
+    if (launchedWithEarthEra) {
+        backend->regenerate(hudState.seed, hudState.climate);
+        hudState.showToast(std::string("Earth Era: ") + std::string(earthEraName(hudState.activeEarthEra)) +
+                           "  |  " + std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH), 4.0f);
+    } else if (backend->isFallback()) {
         hudState.showToast(backend->fallbackReason() + "  |  " +
                            std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH) +
                            "  |  F1 Help  F10 Config", 5.0f);
@@ -497,7 +531,7 @@ int main(int /*argc*/, char** /*argv*/) {
     const double weatherStepInterval = 1.0 / 30.0;
 
     float simTimeSec = 0.0f;
-    float timeMa = 0.0f;
+    float timeMa = initialTimeMa;
     float seasonPhase = 0.3f;
     uint32_t frameIndex = 0;
 
@@ -505,6 +539,7 @@ int main(int /*argc*/, char** /*argv*/) {
     bool leftDown = false;
     bool needsVisualRefresh = true;
     float prevSeaLevel = hudState.climate.seaLevelOffset;
+    bool prevShowRivers = hudState.toggles.showRivers;
     float prevMouseU = 0.5f;
     float prevMouseV = 0.5f;
     float lastMouseX = 0.0f;
@@ -543,6 +578,33 @@ int main(int /*argc*/, char** /*argv*/) {
         saveAppSettings(settings);
         hudState.showToast(hudState.toggles.globeView ? "View: 3D Globe (G to flatten)"
                                                       : "View: 2D Flat Map (G for globe)");
+    };
+
+    auto cycleInterpMode = [&]() {
+        uint32_t next = (uint32_t(hudState.interpMode) + 1u) % kInterpModeCount;
+        hudState.interpMode = InterpMode(next);
+        settings.interpMode = hudState.interpMode;
+        saveAppSettings(settings);
+        std::string label = "Interpolation: ";
+        label += interpModeName(hudState.interpMode);
+        label += " (I to cycle)";
+        hudState.showToast(label);
+    };
+
+    auto loadEarthEra = [&](EarthEra era) {
+        buildEarthEraBlueprint(era, blueprint, hudState.climate, timeMa);
+        uint32_t eraSeed = getEarthEraConfig(era).seed;
+        hudState.seed = eraSeed;
+        settings.seed = eraSeed;
+        hudState.activeEarthEra = era;
+        hudState.eraModal.selected = era;
+        settings.lastEarthEra = uint32_t(era);
+        seasonPhase = 0.3f;
+        backend->setWorldBlueprint(&blueprint);
+        backend->regenerate(hudState.seed, hudState.climate);
+        needsVisualRefresh = true;
+        saveAppSettings(settings);
+        hudState.showToast(std::string("Loaded Earth Era: ") + std::string(earthEraName(era)), 3.2f);
     };
 
     while (running) {
@@ -592,7 +654,7 @@ int main(int /*argc*/, char** /*argv*/) {
                     bool dragOrbit = (cam.mode == ProjectionMode::Globe3D && leftDown &&
                                       hudState.activeBrush == BrushTool::Inspect &&
                                       slice.draggingEndpoint < 0 && !hudState.wantCaptureMouse);
-                    if ((panning || dragOrbit) && !hudState.config.open && !hudState.help.open) {
+                    if ((panning || dragOrbit) && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) {
                         float dx = mx - lastMouseX;
                         float dy = my - lastMouseY;
                         float aspect = viewW / viewH;
@@ -616,7 +678,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         hudState.mouseDown = true;
                         hudState.mousePressed = true;
                     } else if ((ev.button.button == SDL_BUTTON_RIGHT || ev.button.button == SDL_BUTTON_MIDDLE) &&
-                               !hudState.config.open && !hudState.help.open) {
+                               !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) {
                         panning = true;
                     }
                     break;
@@ -633,7 +695,7 @@ int main(int /*argc*/, char** /*argv*/) {
                     break;
                 }
                 case SDL_EVENT_MOUSE_WHEEL: {
-                    if (!hudState.wantCaptureMouse && !hudState.config.open && !hudState.help.open) {
+                    if (!hudState.wantCaptureMouse && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) {
                         float anchorU = cam.centerU, anchorV = cam.centerV;
                         if (!cam.screenToUVPick(hudState.mouseX, hudState.mouseY, viewW, viewH, anchorU, anchorV)) {
                             anchorU = cam.centerU;
@@ -652,7 +714,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         bool touchOrbit = (cam.mode == ProjectionMode::Globe3D &&
                                            hudState.activeBrush == BrushTool::Inspect &&
                                            slice.draggingEndpoint < 0 && !hudState.config.open &&
-                                           !hudState.help.open && !hudState.wantCaptureMouse);
+                                           !hudState.help.open && !hudState.eraModal.open && !hudState.wantCaptureMouse);
                         if (touchOrbit) {
                             float dx = tx - lastMouseX;
                             float dy = ty - lastMouseY;
@@ -683,7 +745,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         hudState.mouseY = ty;
                         lastMouseX = tx;
                         lastMouseY = ty;
-                    } else if (touch.activeCount() == 2 && !hudState.config.open && !hudState.help.open) {
+                    } else if (touch.activeCount() == 2 && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) {
                         float dist = std::hypot(touch.fingers[1].x - touch.fingers[0].x,
                                                 touch.fingers[1].y - touch.fingers[0].y);
                         float midX = 0.5f * (touch.fingers[0].x + touch.fingers[1].x);
@@ -719,7 +781,7 @@ int main(int /*argc*/, char** /*argv*/) {
                     break;
                 }
                 case SDL_EVENT_TEXT_INPUT:
-                    if (hudState.config.open && !hudState.help.open) {
+                    if (hudState.config.open && !hudState.help.open && !hudState.eraModal.open) {
                         handleConfigTextInput(hudState.config, ev.text.text);
                     }
                     break;
@@ -733,10 +795,15 @@ int main(int /*argc*/, char** /*argv*/) {
                         }
                     } else if (k == SDLK_F10) {
                         hudState.help.open = false;
+                        hudState.eraModal.open = false;
                         toggleConfigModal();
                     } else if (hudState.help.open) {
                         if (k == SDLK_ESCAPE) {
                             hudState.help.open = false;
+                        }
+                    } else if (hudState.eraModal.open) {
+                        if (k == SDLK_ESCAPE) {
+                            hudState.eraModal.open = false;
                         }
                     } else if (hudState.config.open) {
                         if (k == SDLK_ESCAPE) {
@@ -750,6 +817,7 @@ int main(int /*argc*/, char** /*argv*/) {
                         if (k == SDLK_ESCAPE) running = false;
                         else if (k == SDLK_SPACE) hudState.paused = !hudState.paused;
                         else if (k == SDLK_G) toggleGlobeMode();
+                        else if (k == SDLK_I) cycleInterpMode();
                         else if (k == SDLK_TAB) hudState.toggles.sliceOpen = !hudState.toggles.sliceOpen;
                         else if (k == SDLK_C) hudState.toggles.climatePanelOpen = !hudState.toggles.climatePanelOpen;
                         else if (k == SDLK_R) hudState.regenerateRequested = true;
@@ -769,7 +837,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
         const bool* keys = SDL_GetKeyboardState(nullptr);
         bool shiftHeld = keys[SDL_SCANCODE_LSHIFT] || keys[SDL_SCANCODE_RSHIFT];
-        if (!hudState.config.open && !hudState.help.open) {
+        if (!hudState.config.open && !hudState.help.open && !hudState.eraModal.open) {
             float panSpeed = (0.45f / cam.zoom) * frameDt;
             if (keys[SDL_SCANCODE_A] || keys[SDL_SCANCODE_LEFT])  cam.pan(-panSpeed, 0.0f);
             if (keys[SDL_SCANCODE_D] || keys[SDL_SCANCODE_RIGHT]) cam.pan(panSpeed, 0.0f);
@@ -779,7 +847,8 @@ int main(int /*argc*/, char** /*argv*/) {
 
         float mouseU = cam.centerU, mouseV = cam.centerV;
         bool hitSphere = cam.screenToUVPick(hudState.mouseX, hudState.mouseY, viewW, viewH, mouseU, mouseV);
-        bool pointerOnMap = !hudState.config.open && !hudState.help.open && !hudState.wantCaptureMouse && hitSphere;
+        bool pointerOnMap = !hudState.config.open && !hudState.help.open && !hudState.eraModal.open &&
+                            !hudState.wantCaptureMouse && hitSphere;
 
         // ------------------------------------------------------------------
         // HUD Build & Control Handling
@@ -795,11 +864,29 @@ int main(int /*argc*/, char** /*argv*/) {
             backend->pollCursorTelemetry();
         }
         hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState, backend->telemetry());
-        syncTextInput(hudState.config.open && !hudState.help.open && hudState.config.focusedField != TextFieldId::None);
+        syncTextInput(hudState.config.open && !hudState.help.open && !hudState.eraModal.open &&
+                      hudState.config.focusedField != TextFieldId::None);
 
+        if (hudState.toggles.showRivers != prevShowRivers) {
+            prevShowRivers = hudState.toggles.showRivers;
+            settings.showRivers = hudState.toggles.showRivers;
+            saveAppSettings(settings);
+        }
         if (hudState.toggleGlobeRequested) {
             hudState.toggleGlobeRequested = false;
             toggleGlobeMode();
+        }
+        if (hudState.cycleInterpRequested) {
+            hudState.cycleInterpRequested = false;
+            cycleInterpMode();
+        }
+        if (hudState.eraModal.loadRequested) {
+            hudState.eraModal.loadRequested = false;
+            hudState.eraModal.open = false;
+            hudState.config.open = false;
+            hudState.config.focusedField = TextFieldId::None;
+            syncTextInput(false);
+            loadEarthEra(hudState.eraModal.selected);
         }
         if (hudState.jumpToEventRequested) {
             hudState.jumpToEventRequested = false;
@@ -860,6 +947,9 @@ int main(int /*argc*/, char** /*argv*/) {
             settings = hudState.config.draft;
             hudState.simSpeed = settings.simSpeed;
             hudState.climate.autoDisasters = settings.autoDisasters;
+            hudState.interpMode = settings.interpMode;
+            hudState.toggles.showRivers = settings.showRivers;
+            prevShowRivers = settings.showRivers;
             if (settings.globeView != prev.globeView) {
                 cam.setMode(settings.globeView ? ProjectionMode::Globe3D : ProjectionMode::Flat2D);
                 hudState.toggles.globeView = settings.globeView;
@@ -986,7 +1076,7 @@ int main(int /*argc*/, char** /*argv*/) {
         // ------------------------------------------------------------------
         bool sliceChanged = false;
         slice.active = hudState.toggles.sliceOpen;
-        if (slice.active && hitSphere && !hudState.config.open && !hudState.help.open &&
+        if (slice.active && hitSphere && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open &&
             !hudState.wantCaptureMouse && hudState.activeSliderId < 0) {
             float dA = std::hypot(Camera::signedDeltaU(mouseU, slice.startU) * 2.0f, mouseV - slice.startV);
             float dB = std::hypot(Camera::signedDeltaU(mouseU, slice.endU) * 2.0f, mouseV - slice.endV);
@@ -1030,7 +1120,7 @@ int main(int /*argc*/, char** /*argv*/) {
         simU.brushV = std::clamp(mouseV, 0.0f, 1.0f);
         simU.brushRadius = hudState.brushRadius;
         simU.brushStrength = hudState.brushStrength;
-        simU.brushTool = uint32_t(hudState.activeBrush);
+        simU.brushTool = packBrushTool(hudState.activeBrush, hudState.paintBiomeId);
         simU.brushDeltaU = Camera::signedDeltaU(mouseU, prevMouseU);
         simU.brushDeltaV = mouseV - prevMouseV;
         simU.shiftHeld = shiftHeld ? 1.0f : 0.0f;
@@ -1072,7 +1162,8 @@ int main(int /*argc*/, char** /*argv*/) {
         regimeRates(hudState.regime, hudState.timeWarp * settings.simSpeed, geoRate, weatherRate, seasonRate);
 
         bool didAnyStep = false;
-        if ((!hudState.paused && !hudState.config.open && !hudState.help.open) || hudState.stepOnceRequested) {
+        if ((!hudState.paused && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) ||
+            hudState.stepOnceRequested) {
             float dtEff = hudState.stepOnceRequested ? float(geoStepInterval) : frameDt;
             geoAccum += double(dtEff);
             weatherAccum += double(dtEff);
@@ -1130,8 +1221,8 @@ int main(int /*argc*/, char** /*argv*/) {
             lensWeights[i] += (target - lensWeights[i]) * blendRate;
         }
 
-        float geoAlpha = (hudState.paused || hudState.config.open || hudState.help.open) ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
-        float weatherAlpha = (hudState.paused || hudState.config.open || hudState.help.open) ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
+        float geoAlpha = (hudState.paused || hudState.config.open || hudState.help.open || hudState.eraModal.open) ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
+        float weatherAlpha = (hudState.paused || hudState.config.open || hudState.help.open || hudState.eraModal.open) ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
 
         WorldRenderUniforms worldU{};
         worldU.camCenterU = cam.centerU;
@@ -1163,7 +1254,7 @@ int main(int /*argc*/, char** /*argv*/) {
         worldU.brushActive = sculpting ? 1.0f : 0.0f;
         worldU.lensW0 = { lensWeights[0], lensWeights[1], lensWeights[2], lensWeights[3] };
         worldU.lensW1 = { lensWeights[4], lensWeights[5], lensWeights[6], lensWeights[7] };
-        worldU.lensW2 = { lensWeights[8], 0.0f, 0.0f, 0.0f };
+        worldU.lensW2 = { lensWeights[8], 0.0f, float(hudState.interpMode), hudState.toggles.showRivers ? 1.0f : 0.0f };
         cam.writeGlobeUniforms(worldU);
 
         SliceDrawerRect sliceRect = hud.computeSliceRect(viewW, viewH, hudState.toggles);

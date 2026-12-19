@@ -60,6 +60,8 @@ void WorldBlueprint::clear() {
     hotspotField_.assign(N, 0);
     plates_.fill(GpuPlate{});
     hotspots_.clear();
+    eraDetailRgba_.clear();
+    hasEraDetail_ = false;
 
     // Start with one neutral oceanic plate until borders are drawn or auto-seeded
     numPlates_ = 1;
@@ -486,6 +488,31 @@ void WorldBlueprint::packRgba8(std::vector<uint8_t>& outRgba) const {
         outRgba[i * 4 + 1] = borderMask_[i] ? 255 : 0;
         outRgba[i * 4 + 2] = hotspotField_[i];
         outRgba[i * 4 + 3] = isCont;
+    }
+}
+
+void WorldBlueprint::setEraDetail(std::vector<uint8_t> rgba512x256) {
+    if (rgba512x256.size() == size_t(kBlueprintW) * size_t(kBlueprintH) * 4u) {
+        eraDetailRgba_ = std::move(rgba512x256);
+        hasEraDetail_ = true;
+        ++version;
+    }
+}
+
+void WorldBlueprint::clearEraDetail() {
+    eraDetailRgba_.clear();
+    hasEraDetail_ = false;
+    ++version;
+}
+
+void WorldBlueprint::packRgba8Stacked(std::vector<uint8_t>& outRgba512x512) const {
+    const size_t halfBytes = size_t(kBlueprintW) * size_t(kBlueprintH) * 4u;
+    std::vector<uint8_t> top;
+    packRgba8(top);
+    outRgba512x512.assign(halfBytes * 2u, 0u);
+    std::copy(top.begin(), top.end(), outRgba512x512.begin());
+    if (hasEraDetail()) {
+        std::copy(eraDetailRgba_.begin(), eraDetailRgba_.end(), outRgba512x512.begin() + std::ptrdiff_t(halfBytes));
     }
 }
 

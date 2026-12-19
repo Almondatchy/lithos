@@ -95,6 +95,7 @@ if(LITHOS_ENABLE_VULKAN)
         isostasy_volcanism.comp
         weather_climate.comp
         erosion_hydro.comp
+        hydro_river.comp
         bio_hazard.comp
         biome_relief.comp
         slice_sample.comp
@@ -142,6 +143,7 @@ set(LITHOS_SOURCES
     src/core/Config.cpp
     src/core/Snapshot.cpp
     src/core/WorldBlueprint.cpp
+    src/core/EarthPresets.cpp
     src/core/BackendFactory.cpp
     src/cpu/CpuBackend.cpp
     src/ui/Hud.cpp

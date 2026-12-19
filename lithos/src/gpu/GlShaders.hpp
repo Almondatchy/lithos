@@ -115,19 +115,36 @@ void main() {
     float edgeDist = 0.08;
     float boundaryMask = 0.0;
     float hotspotBoost = 0.0;
+    vec4 eraDetail = vec4(0.0);
 
     if (useBlueprint) {
         ivec2 bpSize = textureSize(texBlueprint, 0);
-        ivec2 bpC = ivec2(int(floor(uv.x * float(bpSize.x))) % bpSize.x, clamp(int(floor(uv.y * float(bpSize.y))), 0, bpSize.y - 1));
+        int bpW = bpSize.x;
+        int bpH = bpSize.y / 2; // stacked 512x512: top=blueprint, bottom=era detail
+        ivec2 bpC = ivec2(int(floor(uv.x * float(bpW))) % bpW, clamp(int(floor(uv.y * float(bpH))), 0, bpH - 1));
         vec4 bp = texelFetch(texBlueprint, bpC, 0);
+        // Bilinear sample era detail from bottom half
+        vec2 dp = vec2(uv.x * float(bpW) - 0.5, uv.y * float(bpH) - 0.5);
+        ivec2 di = ivec2(floor(dp));
+        vec2 df = fract(dp);
+        int x0 = (di.x % bpW + bpW) % bpW;
+        int x1 = (x0 + 1) % bpW;
+        int y0 = clamp(di.y, 0, bpH - 1) + bpH;
+        int y1 = clamp(di.y + 1, 0, bpH - 1) + bpH;
+        vec4 d00 = texelFetch(texBlueprint, ivec2(x0, y0), 0);
+        vec4 d10 = texelFetch(texBlueprint, ivec2(x1, y0), 0);
+        vec4 d01 = texelFetch(texBlueprint, ivec2(x0, y1), 0);
+        vec4 d11 = texelFetch(texBlueprint, ivec2(x1, y1), 0);
+        eraDetail = mix(mix(d00, d10, df.x), mix(d01, d11, df.x), df.y);
+
         bestId = min(uint(round(bp.r * 255.0 / 8.0)), numPlates - 1u);
         boundaryMask = (bp.g > 0.5) ? 0.92 : 0.0;
         hotspotBoost = bp.b;
         secondId = bestId;
         for (int dy = -2; dy <= 2 && secondId == bestId; ++dy) {
-            int yy = clamp(bpC.y + dy, 0, bpSize.y - 1);
+            int yy = clamp(bpC.y + dy, 0, bpH - 1);
             for (int dx = -2; dx <= 2; ++dx) {
-                int xx = (bpC.x + dx + bpSize.x) % bpSize.x;
+                int xx = (bpC.x + dx + bpW) % bpW;
                 uint nb = min(uint(round(texelFetch(texBlueprint, ivec2(xx, yy), 0).r * 255.0 / 8.0)), numPlates - 1u);
                 if (nb != bestId) {
                     secondId = nb;
@@ -233,18 +250,39 @@ void main() {
     elev += (detailNoise - 0.5) * mix(0.8, 1.4, contMask);
     elev = clamp(elev, -10.5, 8.8);
 
+    float eraIce = -1.0;
+    float eraMoist = -1.0;
+    if (useBlueprint && eraDetail.a > 0.002) {
+        float baseEraElev = eraDetail.r * 18.0 - 9.5;
+        float ridgeAdd = eraDetail.g * (0.45 + 0.55 * ridgeNoise) * 1.15;
+        elev = clamp(baseEraElev + (detailNoise - 0.5) * 0.45 + ridgeAdd * 0.35, -10.5, 8.8);
+        if (elev >= -0.05) {
+            contMask = smoothstep(-0.35, 0.35, elev);
+            contThick = clamp(26.0 + max(0.0, elev) * 5.2 + eraDetail.g * 12.0, 18.0, 72.0);
+            oceanThick = mix(6.5, 0.0, contMask);
+            sediment = clamp(0.28 + 0.55 * (1.0 - eraDetail.g) * smoothstep(2.5, 0.0, elev), 0.05, 1.4);
+        } else {
+            contMask = 0.0;
+            contThick = 0.0;
+            oceanThick = clamp(6.5 + elev * 0.25, 3.0, 9.5);
+            sediment = clamp(0.55 * smoothstep(-2.5, -0.1, elev), 0.0, 0.9);
+        }
+        eraIce = eraDetail.b;
+        eraMoist = clamp((eraDetail.a * 255.0 - 1.0) / 254.0, 0.02, 1.0);
+    }
+
     float signedLat = (uv.y - 0.5) * PI;
     float absLatDeg = abs(signedLat) * (180.0 / PI);
     float windU = -cos(absLatDeg * 0.05235988 * 3.0) * 0.55;
     float windV = -sin(signedLat * 6.0) * 0.22;
     float pressure = 0.5 + 0.16 * cos(absLatDeg * (PI / 30.0)) + (contNoise - 0.5) * 0.08;
-    float moisture = mix(0.72, 0.38, contMask) * (0.45 + 0.55 * cos(signedLat * 1.2));
+    float moisture = (eraMoist >= 0.0) ? eraMoist : (mix(0.72, 0.38, contMask) * (0.45 + 0.55 * cos(signedLat * 1.2)));
 
-    float baseTemp = 30.0 * cos(signedLat * 1.08) - 18.0 * pow(abs(sin(signedLat)), 2.2) + 8.0 * (u.climate0.z - 1.0);
+    float baseTemp = 30.0 * cos(signedLat * 1.08) - 18.0 * pow(abs(sin(signedLat)), 2.2) + 9.5 * log(max(0.15, u.climate0.z));
     float surfTemp = baseTemp - max(0.0, elev) * 6.4;
-    float precip = clamp(moisture * (0.5 + 0.5 * smoothstep(-0.2, 0.8, cos(signedLat * 3.0))), 0.0, 1.0);
-    float ice = smoothstep(0.0, -10.0, surfTemp) * (0.6 + 0.4 * precip);
-    if (elev < -0.1 && surfTemp > -2.5) ice = 0.0;
+    float precip = (eraMoist >= 0.0) ? clamp(eraMoist, 0.02, 1.0) : clamp(moisture * (0.5 + 0.5 * smoothstep(-0.2, 0.8, cos(signedLat * 3.0))), 0.0, 1.0);
+    float ice = (eraIce >= 0.0) ? eraIce : (smoothstep(0.0, -10.0, surfTemp) * (0.6 + 0.4 * precip));
+    if (elev < -0.1 && surfTemp > -2.5 && eraIce < 0.4) ice = 0.0;
 
     float lowCloud = clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0);
     float highCloud = clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0);
@@ -321,6 +359,55 @@ float sphereWrapDist(vec2 a, vec2 b) {
     return sqrt(dx * dx + dy * dy);
 }
 
+float hashB(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+
+float ridgeNoiseB(vec2 uv) {
+    vec2 p = uv * vec2(32.0, 16.0);
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hashB(i);
+    float b = hashB(i + vec2(1.0, 0.0));
+    float c = hashB(i + vec2(0.0, 1.0));
+    float d = hashB(i + vec2(1.0, 1.0));
+    float v = mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    return 1.0 - abs(v * 2.0 - 1.0);
+}
+
+// Target biome params: vec4(elevKm, tempC, moist, ice), second: vec4(canopy, wet, isAquatic, riverHint)
+void getBiomeTarget(uint bid, out vec4 p0, out vec4 p1) {
+    switch (bid) {
+        case 0u:  p0 = vec4(-4.5,   4.0, 0.50, 0.00); p1 = vec4(0.00, 0.00, 1.0, 0.00); break;
+        case 1u:  p0 = vec4(-7.8,   2.0, 0.50, 0.00); p1 = vec4(0.00, 0.00, 1.0, 0.00); break;
+        case 2u:  p0 = vec4(-0.35, 14.0, 0.60, 0.00); p1 = vec4(0.00, 0.00, 1.0, 0.00); break;
+        case 3u:  p0 = vec4(-0.14, 27.0, 0.72, 0.00); p1 = vec4(0.05, 0.00, 1.0, 0.00); break;
+        case 4u:  p0 = vec4(-1.2,  -9.0, 0.30, 0.68); p1 = vec4(0.00, 0.00, 1.0, 0.00); break;
+        case 5u:  p0 = vec4( 1.2, -22.0, 0.18, 0.96); p1 = vec4(0.00, 0.02, 0.0, 0.00); break;
+        case 6u:  p0 = vec4( 0.4,  -3.5, 0.34, 0.20); p1 = vec4(0.18, 0.28, 0.0, 0.00); break;
+        case 7u:  p0 = vec4( 0.5,   2.5, 0.52, 0.05); p1 = vec4(0.64, 0.42, 0.0, 0.00); break;
+        case 8u:  p0 = vec4( 0.8,   9.5, 0.62, 0.00); p1 = vec4(0.74, 0.50, 0.0, 0.00); break;
+        case 9u:  p0 = vec4( 0.35, 13.5, 0.66, 0.00); p1 = vec4(0.80, 0.56, 0.0, 0.00); break;
+        case 10u: p0 = vec4( 0.40, 12.5, 0.92, 0.00); p1 = vec4(0.94, 0.82, 0.0, 0.00); break;
+        case 11u: p0 = vec4( 0.30, 18.5, 0.34, 0.00); p1 = vec4(0.38, 0.22, 0.0, 0.00); break;
+        case 12u: p0 = vec4( 0.35, 23.5, 0.44, 0.00); p1 = vec4(0.58, 0.32, 0.0, 0.00); break;
+        case 13u: p0 = vec4( 0.25, 27.0, 0.95, 0.00); p1 = vec4(0.99, 0.88, 0.0, 0.00); break;
+        case 14u: p0 = vec4( 0.30, 26.0, 0.78, 0.00); p1 = vec4(0.86, 0.70, 0.0, 0.00); break;
+        case 15u: p0 = vec4( 0.35, 26.5, 0.36, 0.00); p1 = vec4(0.34, 0.26, 0.0, 0.00); break;
+        case 16u: p0 = vec4( 0.45, 12.5, 0.32, 0.00); p1 = vec4(0.32, 0.26, 0.0, 0.00); break;
+        case 17u: p0 = vec4( 2.6,   4.0, 0.56, 0.04); p1 = vec4(0.28, 0.44, 0.0, 0.00); break;
+        case 18u: p0 = vec4( 0.09, 19.0, 0.86, 0.00); p1 = vec4(0.66, 0.92, 0.0, 0.22); break;
+        case 19u: p0 = vec4( 0.05, 26.5, 0.86, 0.00); p1 = vec4(0.78, 0.90, 0.0, 0.16); break;
+        case 20u: p0 = vec4( 0.07, 19.5, 0.80, 0.00); p1 = vec4(0.60, 0.96, 0.0, 0.65); break;
+        case 21u: p0 = vec4( 0.18, 13.0, 0.72, 0.00); p1 = vec4(0.00, 1.00, 1.0, 0.78); break;
+        case 22u: p0 = vec4( 0.65, 22.0, 0.19, 0.00); p1 = vec4(0.14, 0.12, 0.0, 0.00); break;
+        case 23u: p0 = vec4( 0.45, 31.0, 0.05, 0.00); p1 = vec4(0.02, 0.02, 0.0, 0.00); break;
+        case 24u: p0 = vec4( 3.8,  -1.5, 0.26, 0.14); p1 = vec4(0.05, 0.18, 0.0, 0.00); break;
+        default:  p0 = vec4( 5.6, -14.0, 0.38, 0.88); p1 = vec4(0.00, 0.06, 0.0, 0.00); break;
+    }
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -337,7 +424,9 @@ void main() {
     vec4 haz   = texelFetch(inHazard, gid, 0);
 
     uint brushActive = floatBitsToUint(u.brush1.y);
-    uint tool = floatBitsToUint(u.brush1.x);
+    uint packedTool  = floatBitsToUint(u.brush1.x);
+    uint tool        = packedTool & 0xFFu;
+    uint paintId     = min((packedTool >> 8u) & 0xFFu, 25u);
 
     if (brushActive != 0u && tool != 0u) {
         vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
@@ -429,6 +518,59 @@ void main() {
                 if (crust.w - u.climate0.w < 0.25) {
                     haz.y = clamp(haz.y + str * 0.28, -1.0, 1.5);
                 }
+            } else if (tool == 13u) {
+                // Mountain Builder (ridged orogenic uplift + lapse cooling + snowline)
+                float ridge = ridgeNoiseB(uv);
+                float lift = str * (0.45 + 0.85 * ridge) * signDir;
+                crust.x = clamp(crust.x + lift * 4.5, 0.0, 72.0);
+                crust.w = clamp(crust.w + lift * 1.15, -10.5, 9.0);
+                tect.z = clamp(tect.z + str * 0.45 * signDir, -1.0, 1.0);
+                if (signDir > 0.0) {
+                    clim.x = clamp(clim.x - lift * 3.8, -65.0, 60.0);
+                    float er = crust.w - u.climate0.w;
+                    if (er > 3.6) clim.z = clamp(clim.z + str * 0.35, 0.0, 1.0);
+                    flora.x *= (1.0 - smoothstep(2.4, 4.4, er) * str * 0.6);
+                }
+            } else if (tool == 14u) {
+                // Rainforest Builder (humidify, warm cold pockets, dense lush canopy)
+                float wStr = clamp(str * 0.72, 0.0, 1.0);
+                if (crust.w - u.climate0.w < 0.12 && signDir > 0.0) {
+                    crust.x = mix(crust.x, 28.0, wStr * 0.45);
+                    crust.w = mix(crust.w, u.climate0.w + 0.25, wStr * 0.45);
+                }
+                if (signDir > 0.0) {
+                    atmo.w = clamp(mix(atmo.w, 1.05, wStr * 0.65), 0.0, 1.5);
+                    clim.y = clamp(mix(clim.y, 0.94, wStr * 0.75), 0.0, 1.0);
+                    clim.x = clamp(mix(clim.x, max(clim.x, 26.0), wStr * 0.55), -65.0, 60.0);
+                    clim.z = max(0.0, clim.z - wStr * 0.65);
+                    flora.x = clamp(mix(flora.x, 0.99, wStr * 0.80), 0.0, 1.0);
+                    flora.y = clamp(mix(flora.y, 0.98, wStr * 0.80), 0.0, 1.0);
+                    flora.z *= (1.0 - wStr * 0.65);
+                    flora.w *= (1.0 - wStr * 0.55);
+                } else {
+                    flora.x *= (1.0 - wStr * 0.65);
+                    clim.y = max(0.02, clim.y - wStr * 0.55);
+                }
+            } else if (tool == 15u) {
+                // Biome Painter (26 Earth biomes)
+                vec4 p0, p1;
+                getBiomeTarget(paintId, p0, p1);
+                float pStr = clamp(str * 0.68, 0.0, 1.0);
+                crust.w = mix(crust.w, u.climate0.w + p0.x, pStr * 0.55);
+                if (p1.z < 0.5) {
+                    crust.x = mix(crust.x, clamp(26.0 + max(0.0, p0.x) * 5.0, 18.0, 70.0), pStr * 0.55);
+                } else if (paintId != 21u) {
+                    crust.x = mix(crust.x, 0.0, pStr * 0.55);
+                    crust.y = mix(crust.y, 6.2, pStr * 0.55);
+                }
+                clim.x = mix(clim.x, p0.y, pStr * 0.65);
+                clim.y = mix(clim.y, p0.z, pStr * 0.72);
+                clim.z = mix(clim.z, p0.w, pStr * 0.72);
+                if (p1.w > 0.05) clim.w = clamp(mix(clim.w, p1.w, pStr * 0.75), 0.0, 1.5);
+                atmo.w = mix(atmo.w, p0.z * 1.1, pStr * 0.65);
+                flora.x = mix(flora.x, p1.x, pStr * 0.78);
+                flora.y = mix(flora.y, clamp(p0.z * 0.85 + 0.15, 0.0, 1.0), pStr * 0.75);
+                flora.z *= (1.0 - pStr * 0.5);
             }
         }
     }
@@ -1338,10 +1480,124 @@ void main() {
 )GLSL";
 
 // ==============================================================================
-// 7. biome_relief.comp (GLSL 430 core)
+// 6C. hydro_river.comp (GLSL 430 core)
+//     Dedicated river accumulation (R), precip rate (G), wetness (B), snowPhase (A)
+//     Samplers 0..3: texCrust, texAtmo, texClimate, texHazard
+//     Images 0..1:   inHydro, outHydro (only 2 image units!)
+// ==============================================================================
+inline constexpr const char* kHydroComp = R"GLSL(#version 430 core
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D texCrust;
+layout(binding = 1) uniform sampler2D texAtmo;
+layout(binding = 2) uniform sampler2D texClimate;
+layout(binding = 3) uniform sampler2D texHazard;
+
+layout(binding = 0, rgba16f) uniform readonly image2D inHydro;
+layout(binding = 1, rgba16f) uniform writeonly image2D outHydro;
+
+layout(std140, binding = 0) uniform SimUniforms {
+    uvec4 gridInfo;
+    vec4 timeInfo;
+    vec4 climate0;
+    vec4 climate1;
+    vec4 brush0;
+    vec4 brush1;
+    vec4 sliceInfo;
+    vec4 extra;
+} u;
+
+const float PI = 3.14159265359;
+
+ivec2 wrapSphere(ivec2 p, int W, int H) {
+    int x = p.x;
+    int y = p.y;
+    if (y < 0) { y = min(H - 1, -1 - y); x += W / 2; }
+    else if (y >= H) { y = max(0, 2 * H - 1 - y); x += W / 2; }
+    x %= W;
+    if (x < 0) x += W;
+    return ivec2(x, y);
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int W = int(u.gridInfo.x);
+    int H = int(u.gridInfo.y);
+    if (gid.x >= W || gid.y >= H) return;
+
+    float dtW = u.timeInfo.y;
+    float seaLevel = u.climate0.w;
+    vec4 crust = texelFetch(texCrust, gid, 0);
+    vec4 atmo  = texelFetch(texAtmo, gid, 0);
+    vec4 clim  = texelFetch(texClimate, gid, 0);
+    vec4 haz   = texelFetch(texHazard, gid, 0);
+    float elev = crust.w - seaLevel;
+    float snowPhase = smoothstep(2.5, -2.5, clim.x);
+
+    // Seed mode on planet genesis / regenerate (dtW <= 0)
+    if (dtW <= 0.00001) {
+        if (elev <= 0.0) {
+            imageStore(outHydro, gid, vec4(0.0, clamp(clim.y, 0.0, 1.0), 0.0, snowPhase));
+        } else {
+            float flow = clamp(clim.w + clim.y * 0.16, 0.0, 1.5);
+            float wet = clamp(clim.y * 0.72 + flow * 0.35, 0.0, 1.0);
+            imageStore(outHydro, gid, vec4(flow, clamp(clim.y, 0.0, 1.0), wet, snowPhase));
+        }
+        return;
+    }
+
+    vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float sLat = (uv.y - 0.5) * PI;
+    float absLat = abs(sLat);
+    float eL = texelFetch(texCrust, wrapSphere(gid + ivec2(-1, 0), W, H), 0).w;
+    float eR = texelFetch(texCrust, wrapSphere(gid + ivec2(1, 0), W, H), 0).w;
+    float eD = texelFetch(texCrust, wrapSphere(gid + ivec2(0, -1), W, H), 0).w;
+    float eU = texelFetch(texCrust, wrapSphere(gid + ivec2(0, 1), W, H), 0).w;
+    vec2 gradE = vec2((eR - eL) * 0.5, (eU - eD) * 0.5);
+    float oro = max(0.0, dot(atmo.xy, gradE)) * 2.2;
+    float rSh = max(0.0, -dot(atmo.xy, gradE)) * 1.1;
+    float itcz = exp(-pow(sLat * 5.0, 2.0)) * 0.22;
+    float monsoon = (elev > 0.0 && absLat < 0.58 && clim.x > 22.0) ? 0.16 : 0.0;
+    float pRate = clamp(atmo.w * (0.28 + max(0.0, 0.52 - atmo.z) * 1.8 + itcz + monsoon + haz.z * 0.85 + oro - rSh * 0.58), 0.0, 1.0);
+
+    vec4 prevH = imageLoad(inHydro, gid);
+    float inflow = 0.0;
+    if (elev > 0.0) {
+        const ivec2 nOff[8] = ivec2[8](
+            ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1),
+            ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1)
+        );
+        const float nW[8] = float[8](0.42, 0.42, 0.42, 0.42, 0.28, 0.28, 0.28, 0.28);
+        for (int k = 0; k < 8; ++k) {
+            ivec2 nc = wrapSphere(gid + nOff[k], W, H);
+            float nElev = texelFetch(texCrust, nc, 0).w;
+            if (nElev > crust.w + 0.002) {
+                float nFlow = imageLoad(inHydro, nc).x;
+                float slopeW = clamp((nElev - crust.w) * 1.6 + 0.35, 0.35, 1.35);
+                inflow += nFlow * nW[k] * slopeW;
+            }
+        }
+    }
+
+    float baseSeed = max(clim.y * 0.30 * (1.0 - snowPhase * 0.45), clim.w * 0.28);
+    float runoff = (elev > 0.0) ? clamp(baseSeed + inflow * 0.86, 0.0, 1.5) : 0.0;
+    float river = mix(prevH.x, runoff, clamp(dtW * 0.22, 0.0, 0.5));
+    float wetTarget = (elev > 0.0) ? clamp(pRate * 0.62 + river * 0.55 + ((elev < 0.28) ? 0.14 : 0.0), 0.0, 1.0) : 0.0;
+    float wetness = mix(prevH.z, wetTarget, clamp(dtW * 0.28, 0.0, 0.5));
+
+    imageStore(outHydro, gid, vec4(river, pRate, wetness, snowPhase));
+}
+)GLSL";
+
+// ==============================================================================
+// 7. biome_relief.comp (GLSL 430 core) — All 26 Earth biomes
+//    Sampler 0: texHydro
+//    Images 0..2: inCrust, inClimate, outNormalBiome
 // ==============================================================================
 inline constexpr const char* kBiomeComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D texHydro;
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 1, rgba16f) uniform readonly image2D inClimate;
@@ -1368,22 +1624,43 @@ ivec2 wrapSphere(ivec2 p, int W, int H) {
     return ivec2(x, y);
 }
 
-float classifyBiome(float elev, float temp, float precip, float ice) {
-    if (elev < -0.25) return 0.0;
-    if (elev < 0.0) return (ice > 0.55) ? 2.0 : 1.0;
-    if (ice > 0.52 || temp < -10.0) return 2.0;
-    if (elev > 4.2 && temp < 0.0) return 11.0;
-    if (elev > 3.1) return 10.0;
-    if (temp < 1.5) return 3.0;
-    if (temp < 9.0) return (precip > 0.28) ? 4.0 : 3.0;
-    if (temp < 19.0) {
-        if (precip > 0.42) return 5.0;
-        if (precip > 0.20) return 7.0;
-        return 9.0;
+float classifyBiome(float elev, float temp, float precip, float ice,
+                    float riverFlow, float wetness, float absLat) {
+    float moist = clamp(max(precip, wetness * 0.85) + riverFlow * 0.22, 0.0, 1.0);
+    if (elev < -5.8) return 1.0;
+    if (elev < 0.0) {
+        if (ice > 0.42 || (temp < -2.2 && absLat > 0.62)) return 4.0;
+        if (elev > -0.35 && temp > 21.5 && absLat < 0.42 && riverFlow < 0.22) return 3.0;
+        if (elev > -0.65) return 2.0;
+        return 0.0;
     }
-    if (precip > 0.62) return 6.0;
-    if (precip > 0.34) return 8.0;
-    return 9.0;
+    if (elev > 4.4 && (temp < 1.5 || ice > 0.35)) return 25.0;
+    if (ice > 0.52 || temp < -10.5) return 5.0;
+    if (elev > 3.2) return (temp < 3.5 || moist < 0.36) ? 24.0 : 17.0;
+    if (elev > 2.2 && temp < 11.0 && moist > 0.28) return 17.0;
+
+    if (wetness > 0.88 && elev < 0.30 && riverFlow > 0.55) return 21.0;
+    if (elev < 0.14 && riverFlow > 0.36) return 20.0;
+    if (elev < 0.12 && temp > 20.5 && absLat < 0.38 && moist > 0.52) return 19.0;
+    if (elev < 0.35 && wetness > 0.72 && temp > 1.5) return 18.0;
+
+    if (temp < -0.5) return 6.0;
+    if (temp < 6.0) return (moist > 0.26) ? 7.0 : 6.0;
+
+    if (temp < 18.0) {
+        if (moist > 0.78) return 10.0;
+        if (moist > 0.48) return (temp < 11.5) ? 8.0 : 9.0;
+        if (moist > 0.28 && temp > 13.5 && absLat > 0.28 && absLat < 0.52) return 11.0;
+        if (moist > 0.24) return 16.0;
+        if (moist > 0.12) return 22.0;
+        return 23.0;
+    }
+    if (moist > 0.78) return 13.0;
+    if (moist > 0.60) return 14.0;
+    if (moist > 0.40) return 12.0;
+    if (moist > 0.26) return 15.0;
+    if (moist > 0.12) return 22.0;
+    return 23.0;
 }
 
 void main() {
@@ -1401,7 +1678,9 @@ void main() {
     vec3 n = normalize(vec3(-(eR - eL) * 1.15, -(eU - eD) * 1.15, 1.0));
     float elev = imageLoad(inCrust, gid).w - seaLevel;
     vec4 clim = imageLoad(inClimate, gid);
-    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z)));
+    vec4 hydro = texelFetch(texHydro, gid, 0);
+    float absLat = abs((float(gid.y) + 0.5) / float(H) - 0.5) * 2.0;
+    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat)));
 }
 )GLSL";
 
@@ -1517,6 +1796,7 @@ layout(binding = 10) uniform sampler2D texCloudCurr;
 layout(binding = 11) uniform sampler2D texNormalBiome;
 layout(binding = 12) uniform sampler2D texFlora;
 layout(binding = 13) uniform sampler2D texHazard;
+layout(binding = 14) uniform sampler2D texHydro;
 
 layout(std430, binding = 0) readonly buffer PlateBuffer {
     Plate plates[];
@@ -1532,7 +1812,7 @@ layout(std140, binding = 0) uniform WorldUniforms {
     vec4 brushMeta;  // x=radius, y=visible, z=active, w=isGlobe
     vec4 lensW0;     // Relief, Tectonics, Elevation, Temp
     vec4 lensW1;     // Moisture, Wind, Crust, Volcanism
-    vec4 lensW2;     // x=Flora, y=globeDist, z=pad, w=pad
+    vec4 lensW2;     // x=Flora, y=globeDist, z=interpMode(0..2), w=showRivers
     vec4 globeRight;
     vec4 globeUp;
     vec4 globeFwd;
@@ -1581,50 +1861,108 @@ float sphereWrapDist(vec2 a, vec2 b) {
     return sqrt(dx * dx + dy * dy);
 }
 
-vec3 biomeColor(float elev, float temp, float precip, float ice, float river, float seedVar,
-                float floraBio, float floraHealth, float ash, float scar) {
+// Fast 4-tap Catmull-Rom bicubic upsampler using hardware bilinear taps
+vec4 sampleBicubicFast(sampler2D tex, vec2 uv, vec2 texSize) {
+    vec2 samplePos = uv * texSize;
+    vec2 tc1 = floor(samplePos - 0.5) + 0.5;
+    vec2 f = samplePos - tc1;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+
+    vec2 w0 = f2 - 0.5 * (f3 + f);
+    vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    vec2 w3 = 0.5 * (f3 - f2);
+    vec2 w2 = 1.0 - w0 - w1 - w3;
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-4));
+
+    vec2 uv0 = (tc1 - 1.0) / texSize;
+    vec2 uv3 = (tc1 + 2.0) / texSize;
+    vec2 uv12 = (tc1 + offset12) / texSize;
+
+    vec4 c00 = texture(tex, vec2(uv12.x, uv0.y)) * (w12.x * w0.y);
+    vec4 c10 = texture(tex, vec2(uv0.x,  uv12.y)) * (w0.x * w12.y);
+    vec4 c11 = texture(tex, vec2(uv12.x, uv12.y)) * (w12.x * w12.y);
+    vec4 c12 = texture(tex, vec2(uv3.x,  uv12.y)) * (w3.x * w12.y);
+    vec4 c20 = texture(tex, vec2(uv12.x, uv3.y)) * (w12.x * w3.y);
+    float wSum = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return (c00 + c10 + c11 + c12 + c20) / max(wSum, 1e-4);
+}
+
+vec4 sampleMode(sampler2D tex, vec2 uv, int W, int H, int mode) {
+    if (mode <= 0) return sampleWrapNearest(tex, uv, W, H);
+    if (mode == 1) return texture(tex, uv);
+    return sampleBicubicFast(tex, uv, vec2(float(W), float(H)));
+}
+
+// 26 Earth Biome Base Albedo LUT (exact match to kBiomeSpecs in Types.hpp)
+vec3 getBiomeBaseColor(int bid) {
+    switch (bid) {
+        case 0:  return vec3(0.028, 0.095, 0.215); // Abyssal Ocean
+        case 1:  return vec3(0.014, 0.045, 0.125); // Ocean Trench
+        case 2:  return vec3(0.075, 0.285, 0.445); // Continental Shelf
+        case 3:  return vec3(0.095, 0.560, 0.620); // Tropical Coral Reef
+        case 4:  return vec3(0.340, 0.485, 0.595); // Polar Pack Sea
+        case 5:  return vec3(0.865, 0.905, 0.945); // Polar Ice Sheet
+        case 6:  return vec3(0.445, 0.470, 0.350); // Arctic Tundra
+        case 7:  return vec3(0.165, 0.295, 0.205); // Boreal Taiga
+        case 8:  return vec3(0.145, 0.335, 0.190); // Temp Conifer Forest
+        case 9:  return vec3(0.220, 0.425, 0.195); // Temp Broadleaf
+        case 10: return vec3(0.085, 0.365, 0.175); // Temp Rainforest
+        case 11: return vec3(0.480, 0.455, 0.265); // Mediterranean Scrub
+        case 12: return vec3(0.340, 0.420, 0.195); // Subtrop Dry Forest
+        case 13: return vec3(0.065, 0.315, 0.115); // Tropical Rainforest
+        case 14: return vec3(0.130, 0.395, 0.135); // Monsoon Forest
+        case 15: return vec3(0.585, 0.530, 0.235); // Tropical Savanna
+        case 16: return vec3(0.470, 0.520, 0.250); // Temp Grassland
+        case 17: return vec3(0.415, 0.460, 0.285); // Montane Grassland
+        case 18: return vec3(0.195, 0.385, 0.275); // Flooded Wetland
+        case 19: return vec3(0.135, 0.350, 0.235); // Mangrove Coast
+        case 20: return vec3(0.245, 0.450, 0.330); // River Delta
+        case 21: return vec3(0.105, 0.385, 0.575); // Inland Lake
+        case 22: return vec3(0.630, 0.515, 0.330); // Semi-Arid Shrubland
+        case 23: return vec3(0.780, 0.655, 0.435); // Hot Sand Desert
+        case 24: return vec3(0.495, 0.475, 0.455); // Cold Rock Alpine
+        default: return vec3(0.905, 0.930, 0.965); // Glacial Snow Peak
+    }
+}
+
+vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
+                float floraBio, float floraHealth, float ash, float scar,
+                int bid, float wetness, bool showRivers) {
+    vec3 base = getBiomeBaseColor(bid);
     if (elev < 0.0) {
         float depth = clamp(-elev / 8.0, 0.0, 1.0);
-        vec3 shallow = vec3(0.235, 0.561, 0.639);
-        vec3 shelf   = vec3(0.122, 0.357, 0.471);
-        vec3 abyss   = vec3(0.035, 0.102, 0.180);
+        vec3 shallow = (bid == 3) ? vec3(0.11, 0.62, 0.67) : vec3(0.21, 0.52, 0.62);
+        vec3 shelf   = vec3(0.095, 0.31, 0.44);
+        vec3 abyss   = vec3(0.025, 0.085, 0.17);
         vec3 c = (depth < 0.22) ? mix(shallow, shelf, depth / 0.22) : mix(shelf, abyss, pow((depth - 0.22) / 0.78, 0.72));
-        c = mix(vec3(0.42, 0.74, 0.79), c, smoothstep(0.0, 0.14, -elev));
-        if (ice > 0.35) c = mix(c, vec3(0.84, 0.91, 0.95), smoothstep(0.35, 0.78, ice));
+        c = mix(c, base, (bid == 3) ? 0.58 : 0.25);
+        c = mix(vec3(0.40, 0.73, 0.78), c, smoothstep(0.0, 0.12, -elev));
+        if (ice > 0.32) c = mix(c, vec3(0.84, 0.91, 0.95), smoothstep(0.32, 0.76, ice));
         if (ash > 0.08) c = mix(c, vec3(0.26, 0.25, 0.26), clamp(ash * 0.48, 0.0, 0.55));
         return c;
     }
-    vec3 coastalOlive = vec3(0.365, 0.478, 0.278);
-    vec3 tempForest   = vec3(0.208, 0.369, 0.231);
-    vec3 rainforest   = vec3(0.118, 0.302, 0.212);
-    vec3 boreal       = vec3(0.195, 0.295, 0.245);
-    vec3 grassland    = vec3(0.470, 0.560, 0.300);
-    vec3 savanna      = vec3(0.585, 0.545, 0.290);
-    vec3 desert       = vec3(0.769, 0.643, 0.420);
-    vec3 tundra       = vec3(0.435, 0.455, 0.385);
-    vec3 alpine       = vec3(0.431, 0.424, 0.408);
-    vec3 snow         = vec3(0.918, 0.949, 0.969);
 
-    float moist = clamp(precip + (river * 0.25), 0.0, 1.0);
-    vec3 warm = mix(desert, mix(savanna, rainforest, smoothstep(0.32, 0.72, moist)), smoothstep(0.14, 0.42, moist));
-    vec3 mid  = mix(desert * 0.92, mix(grassland, tempForest, smoothstep(0.32, 0.68, moist)), smoothstep(0.12, 0.34, moist));
-    vec3 cold = mix(tundra, boreal, smoothstep(0.22, 0.52, moist));
-    vec3 col = mix(cold, mid, smoothstep(3.0, 12.0, temp));
-    col = mix(col, warm, smoothstep(16.0, 26.0, temp));
-    col = mix(coastalOlive * 0.9 + col * 0.1, col, smoothstep(0.0, 0.35, elev));
-
-    // Blend dynamic living canopy tint driven by flora field
-    if (floraBio > 0.04) {
-        vec3 lush = mix(vec3(0.32, 0.48, 0.20), vec3(0.09, 0.32, 0.14), clamp(floraHealth, 0.0, 1.0));
-        col = mix(col, lush, clamp(floraBio * 0.62, 0.0, 0.62));
+    vec3 col = base * (0.93 + 0.14 * seedVar);
+    if (wetness > 0.62 && bid != 21) {
+        col = mix(col, vec3(0.16, 0.36, 0.34), smoothstep(0.62, 0.95, wetness) * 0.32);
     }
-    col *= (0.94 + 0.12 * seedVar);
-    col = mix(col, alpine, smoothstep(2.4, 4.1, elev));
-    float snowMask = max(smoothstep(0.25, 0.75, ice), smoothstep(3.6, 5.4, elev) * smoothstep(6.0, -4.0, temp));
-    col = mix(col, snow, snowMask);
+    if (floraBio > 0.04 && bid != 5 && bid != 21 && bid != 25) {
+        vec3 lush = mix(vec3(0.46, 0.50, 0.22), (temp > 18.0) ? vec3(0.06, 0.30, 0.13) : vec3(0.13, 0.35, 0.18), clamp(floraHealth, 0.0, 1.0));
+        col = mix(col, lush, clamp(floraBio * 0.58, 0.0, 0.62));
+    }
+    col = mix(col, vec3(0.48, 0.46, 0.44), smoothstep(2.6, 4.3, elev) * 0.55);
+    float snowMask = max(smoothstep(0.26, 0.74, ice), smoothstep(3.7, 5.4, elev) * smoothstep(6.0, -4.0, temp));
+    if (bid == 5 || bid == 25) snowMask = max(snowMask, 0.78);
+    col = mix(col, vec3(0.918, 0.949, 0.969), snowMask);
     if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
     if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
-    if (river > 0.22) col = mix(col, vec3(0.18, 0.47, 0.64), smoothstep(0.22, 0.65, river) * (1.0 - snowMask * 0.75));
+    if (showRivers && river > 0.16) {
+        vec3 rivCol = mix(vec3(0.16, 0.46, 0.68), vec3(0.24, 0.60, 0.80), smoothstep(0.2, 0.9, river));
+        col = mix(col, rivCol, smoothstep(0.16, 0.58, river) * (1.0 - snowMask * 0.70));
+    }
     return col;
 }
 
@@ -1739,22 +2077,32 @@ void main() {
     bool needCrust  = (u.lensW1.z > 0.005);
     bool needMagma  = (u.lensW1.w > 0.005);
     bool needFlora  = (u.lensW2.x > 0.005);
+    int interpMode  = int(clamp(round(u.lensW2.z), 0.0, 2.0));
+    bool showRivers = (u.lensW2.w > 0.5);
+    bool smoothAA   = (interpMode == 2);
 
-    vec4 crust   = blendGeo ? mix(texture(texCrustPrev, uv), texture(texCrustCurr, uv), aGeo) : texture(texCrustCurr, uv);
+    vec4 crust   = blendGeo ? mix(sampleMode(texCrustPrev, uv, W, H, interpMode), sampleMode(texCrustCurr, uv, W, H, interpMode), aGeo)
+                            : sampleMode(texCrustCurr, uv, W, H, interpMode);
     vec4 tectN   = sampleWrapNearest(texTectCurr, uv, W, H);
     vec4 tectS   = blendGeo ? mix(sampleWrapBilinear(texTectPrev, uv, W, H), sampleWrapBilinear(texTectCurr, uv, W, H), aGeo)
                             : sampleWrapBilinear(texTectCurr, uv, W, H);
-    vec4 mantle  = texture(texMantle, uv);
-    vec4 flora   = texture(texFlora, uv);
-    vec4 haz     = texture(texHazard, uv);
-    vec4 atmo    = needWind ? (blendWth ? mix(texture(texAtmoPrev, uv), texture(texAtmoCurr, uv), aWth) : texture(texAtmoCurr, uv)) : vec4(0.0);
+    vec4 mantle  = sampleMode(texMantle, uv, W, H, (interpMode == 0) ? 0 : 1);
+    vec4 flora   = sampleMode(texFlora, uv, W, H, interpMode);
+    vec4 haz     = sampleMode(texHazard, uv, W, H, (interpMode == 0) ? 0 : 1);
+    vec4 hydro   = sampleMode(texHydro, uv, W, H, interpMode);
+    vec4 atmo    = needWind ? (blendWth ? mix(sampleMode(texAtmoPrev, uv, W, H, (interpMode == 0) ? 0 : 1), sampleMode(texAtmoCurr, uv, W, H, (interpMode == 0) ? 0 : 1), aWth)
+                                        : sampleMode(texAtmoCurr, uv, W, H, (interpMode == 0) ? 0 : 1))
+                            : vec4(0.0);
     vec4 clim    = (needRelief || needTemp || needRain)
-                 ? (blendWth ? mix(texture(texClimatePrev, uv), texture(texClimateCurr, uv), aWth) : texture(texClimateCurr, uv))
+                 ? (blendWth ? mix(sampleMode(texClimatePrev, uv, W, H, interpMode), sampleMode(texClimateCurr, uv, W, H, interpMode), aWth)
+                             : sampleMode(texClimateCurr, uv, W, H, interpMode))
                  : vec4(0.0);
     vec2 cloud   = (needRelief && u.toggles0.y > 0.5)
-                 ? (blendWth ? mix(texture(texCloudPrev, uv).xy, texture(texCloudCurr, uv).xy, aWth) : texture(texCloudCurr, uv).xy)
+                 ? (blendWth ? mix(sampleMode(texCloudPrev, uv, W, H, interpMode).xy, sampleMode(texCloudCurr, uv, W, H, interpMode).xy, aWth)
+                             : sampleMode(texCloudCurr, uv, W, H, interpMode).xy)
                  : vec2(0.0);
-    vec4 normBio = texture(texNormalBiome, uv);
+    vec4 normBio = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
+    int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w)), 0, 25);
 
     float elev = crust.w - seaLevel;
     vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
@@ -1783,7 +2131,12 @@ void main() {
     vec3 color = vec3(0.0);
     if (needRelief) {
         float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
-        vec3 lRelief = biomeColor(elev, clim.x, clim.y, clim.z, clim.w, seedVar, flora.x, flora.y, flora.z, flora.w) * shade;
+        vec3 lRelief = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers) * shade;
+        if (smoothAA) {
+            float fwElev = max(fwidth(elev), 0.015);
+            float coastAA = 1.0 - smoothstep(0.0, fwElev * 1.4, abs(elev));
+            lRelief = mix(lRelief, vec3(0.40, 0.68, 0.74) * (0.76 + 0.28 * ndl), coastAA * 0.24);
+        }
         if (elev < 0.0 && clim.z < 0.4) {
             vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
             lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
@@ -1824,7 +2177,11 @@ void main() {
         color += lTemp * u.lensW0.w;
     }
     if (needRain) {
-        vec3 lRain = heatmapRain(clim.y) * (0.76 + 0.28 * ndl);
+        vec3 lRain = heatmapRain(max(clim.y, hydro.y)) * (0.76 + 0.28 * ndl);
+        if (hydro.w > 0.15) lRain = mix(lRain, vec3(0.84, 0.91, 0.99), smoothstep(0.15, 0.85, hydro.w) * 0.52);
+        if (showRivers && elev > 0.0 && hydro.x > 0.14) {
+            lRain = mix(lRain, vec3(0.28, 0.88, 1.0), smoothstep(0.14, 0.62, hydro.x) * 0.85);
+        }
         if (abs(elev) < 0.05) lRain = mix(lRain, vec3(0.06, 0.12, 0.18), 0.6);
         color += lRain * u.lensW1.x;
     }
@@ -1860,7 +2217,10 @@ void main() {
     color /= wSum;
 
     if (u.toggles0.w > 0.5 && u.lensW0.y < 0.85) {
-        color = mix(color, mix(vec3(0.85, 0.22, 0.23), vec3(0.95, 0.65, 0.22), clamp(tectS.w + 0.2, 0.0, 1.0)), bEdge * 0.58);
+        color = mix(color, mix(vec3(0.85, 0.22, 0.23), vec3(0.95, 0.65, 0.22), clamp(tectS.w + 0.2, 0.0, 1.0)), bEdge * (smoothAA ? 0.66 : 0.58));
+    }
+    if (showRivers && !needRelief && !needRain && elev > 0.0 && hydro.x > 0.22) {
+        color = mix(color, vec3(0.22, 0.74, 0.94), smoothstep(0.22, 0.72, hydro.x) * 0.45);
     }
 
     // Live disaster visual overlays (Flat & Globe)
@@ -1901,7 +2261,12 @@ void main() {
         }
     }
     if (u.toggles1.x > 0.5) {
-        float gMask = (abs(fract(uv.x * 12.0) - 0.5) < 0.006 || abs(fract(uv.y * 6.0) - 0.5) < 0.008) ? 1.0 : 0.0;
+        float gx = abs(fract(uv.x * 12.0) - 0.5);
+        float gy = abs(fract(uv.y * 6.0) - 0.5);
+        float gMask = smoothAA
+            ? max(1.0 - smoothstep(0.004, 0.004 + max(fwidth(uv.x * 12.0), 0.002) * 1.4, gx),
+                  1.0 - smoothstep(0.006, 0.006 + max(fwidth(uv.y * 6.0), 0.002) * 1.4, gy))
+            : ((gx < 0.006 || gy < 0.008) ? 1.0 : 0.0);
         color = mix(color, vec3(0.65, 0.80, 0.92), gMask * 0.25);
         if (abs(uv.y - 0.5) < 0.0016) color = mix(color, vec3(0.95, 0.72, 0.30), 0.38);
     }

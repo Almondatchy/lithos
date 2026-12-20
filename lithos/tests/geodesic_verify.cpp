@@ -28,32 +28,68 @@ int main() {
                     m.cellCount(), m.hexagonCount(), areaSum);
     }
 
-    // Test 2: High-Res Random World Stability (NO continental collapse & North/South polar symmetry!)
+    // Test 2: High-Res Hadean-to-Modern Long-Run Stability (520 steps / ~47 Ma!)
+    // Verifies molten start -> cooling -> deluge rain -> ocean/lakes -> volcanic islands -> plate split -> zero NaNs!
     {
         GeodesicSim sim;
         sim.init(40, 2026, false, 512, 256); // 16,002 geodesic cells
-        const float initCont = sim.metrics().continentFrac;
-        std::printf("  Initial f=40 (%u cells): cont=%.3f land=%.3f ocean=%.3f lake=%.3f\n",
-                    sim.cellCount(), initCont, sim.metrics().landFrac,
-                    sim.metrics().oceanFrac, sim.metrics().lakeFrac);
+        const auto m0 = sim.metrics();
+        const float initCont = m0.continentFrac;
+        const uint32_t initPlates = m0.plateCount;
+        std::printf("  Initial Hadean f=40 (%u cells, %u plates): cont=%.3f temp=%.1fC magma=%.3f precip=%.3f ice=%.3f\n",
+                    sim.cellCount(), initPlates, initCont, m0.meanTempC, m0.magmaFrac, m0.meanPrecip, m0.iceFrac);
+
+        // Must start molten with steam aloft and zero ice/rain
+        assert(m0.meanTempC > 140.0f);
+        assert(m0.magmaFrac > 0.40f);
+        assert(m0.iceFrac == 0.0f);
+        assert(m0.meanPrecip < 0.01f);
 
         ClimateParams cp{};
         cp.tectonicScale = 1.0f;
         cp.erosionRate = 1.0f;
-        for (int s = 0; s < 120; ++s) {
+        float peakPrecip = 0.0f;
+        float cooledTemp = 999.0f;
+        for (int s = 0; s < 520; ++s) {
             sim.step(0.18f, cp, false);
+            const auto& ms = sim.metrics();
+            peakPrecip = std::fmax(peakPrecip, ms.meanPrecip);
+            if (s == 120) cooledTemp = ms.meanTempC;
         }
         const auto& m = sim.metrics();
-        std::printf("  After 120 steps (%.1f Ma): cont=%.3f land=%.3f ocean=%.3f lake=%.3f subSeaLake=%.3f evap=%.3f ice=%.3f peak=%.2fkm seaShift=%+.3fkm N=%.3f S=%.3f\n",
-                    sim.timeMa(), m.continentFrac, m.landFrac, m.oceanFrac,
-                    m.lakeFrac, m.lakeBelowSeaFrac, m.evaporiteFrac, m.iceFrac,
+        std::printf("  After 520 steps (%.1f Ma, %u plates): cont=%.3f land=%.3f ocean=%.3f lake=%.3f subSeaLake=%.3f evap=%.3f ice=%.3f\n",
+                    sim.timeMa(), m.plateCount, m.continentFrac, m.landFrac, m.oceanFrac,
+                    m.lakeFrac, m.lakeBelowSeaFrac, m.evaporiteFrac, m.iceFrac);
+        std::printf("    temp=%.1fC (at 120=%.1fC) peakPrecip=%.3f magma=%.3f hotspotIslands=%u peak=%.2fkm seaShift=%+.3fkm N=%.3f S=%.3f\n",
+                    m.meanTempC, cooledTemp, peakPrecip, m.magmaFrac, m.hotspotIslandCount,
                     m.maxPeakKm, m.seaLevelShiftKm, m.northPolarRough, m.southPolarRough);
 
-        // Continental crust must NEVER collapse!
-        assert(m.continentFrac >= initCont * 0.72f);
+        // Strict NaN / Inf guard across every single cell
+        for (uint32_t i = 0; i < sim.cellCount(); ++i) {
+            const auto& c = sim.cells()[i];
+            assert(std::isfinite(c.contThick) && std::isfinite(c.oceanThick) && std::isfinite(c.sediment));
+            assert(std::isfinite(c.bedrock) && std::isfinite(c.iceDeflect) && std::isfinite(c.elev));
+            assert(std::isfinite(c.magma) && std::isfinite(c.mantleHeat) && std::isfinite(c.lithoTemp));
+            assert(std::isfinite(c.tempC) && std::isfinite(c.precip) && std::isfinite(c.steamMoist));
+            assert(std::isfinite(c.iceThick) && std::isfinite(c.riverFlow) && std::isfinite(c.lakeDepth));
+            assert(c.plateId < sim.plates().size());
+        }
+
+        // Hadean cooling & steam condensation deluge rain
+        assert(cooledTemp < 40.0f);
+        assert(m.meanTempC < 35.0f);
+        assert(m.magmaFrac < m0.magmaFrac * 0.40f);
+        assert(peakPrecip > 0.50f);
+        assert(m.oceanFrac > 0.25f);
+        // Mid-ocean volcanic hotspot islands emerged above sea level!
+        assert(m.hotspotIslandCount > 0u);
+        // Automatic plate breakaway triggered!
+        assert(m.plateCount > initPlates);
+        // Continental crust must NEVER collapse even after 520 steps (~47 Ma)!
+        assert(m.continentFrac >= initCont * 0.70f);
         // Southern pole roughness must stay comparable to North Pole (no chaotic South Pole stripes!)
         assert(m.southPolarRough < m.northPolarRough * 3.0f + 0.65f);
-        std::printf("[PASS] Continental preservation & North/South polar symmetry verified!\n");
+        std::printf("[PASS] 520-step Hadean cooling, deluge rain, volcanic islands, plate split, zero-NaN & polar symmetry verified!\n");
     }
 
     // Test 3: Continent-Continent Head-On Collision -> Tall Mountain Building (> 3.5 km!)

@@ -74,24 +74,6 @@ vec2 sampleCloud(vec2 uv, int W, int H) {
     );
 }
 
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float stormNoise(vec2 uv, float t) {
-    vec2 p = vec2(uv.x * 14.0 + t * 0.25, uv.y * 7.0);
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(vec2(mod(i.x, 14.0), i.y));
-    float b = hash21(vec2(mod(i.x + 1.0, 14.0), i.y));
-    float c = hash21(vec2(mod(i.x, 14.0), i.y + 1.0));
-    float d = hash21(vec2(mod(i.x + 1.0, 14.0), i.y + 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -141,8 +123,11 @@ void main() {
     float ashCool = flora.z * 4.5 + min(3.5, freshLipSulfur);
     float sstCoupling = isOcean ? (oc.z * 0.85) : (oc.z * 0.25);
     float thermalInertia = isOcean ? 0.55 : 1.0;
-    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 - ashCool + sstCoupling, -65.0, 58.0);
-    float surfTemp = mix(climC.x, targetTemp, clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6));
+    // Rapid cooling from Hadean Magma Earth (climC.x > 60C) down to temperate climate
+    float hadeanHeat = (climC.x > 58.0) ? 0.0 : max(0.0, (tect.w - 0.55) * 18.0);
+    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 + hadeanHeat - ashCool + sstCoupling, -65.0, 320.0);
+    float coolRate = (climC.x > 58.0) ? clamp(dtW * 0.92 + u.timeInfo.x * 1.85, 0.05, 0.72) : clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6);
+    float surfTemp = mix(climC.x, targetTemp, coolRate);
 
     float pL = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(-2, 0), W, H)).z;
     float pR = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(2, 0), W, H)).z;
@@ -185,8 +170,15 @@ void main() {
     float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22 + haz.z * 0.85;
     float monsoonLift = (elev > 0.0 && absLat < 0.58 && surfTemp > 22.0) ? 0.16 : 0.0;
     float moisture = atmoAdv.w + evap + haz.z * dtW * 0.18;
-    float precipRate = clamp(moisture * (0.28 + convLift + monsoonLift + orographicLift - rainShadow * 0.58), 0.0, 1.0);
-    moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
+    // Steam stays aloft above 100C, then condenses into global Hadean deluge between 100C and 35C!
+    float precipRate = 0.0;
+    if (surfTemp > 100.0) {
+        moisture = clamp(moisture + dtW * 0.06, 0.85, 1.35);
+    } else {
+        float deluge = smoothstep(100.0, 62.0, surfTemp) * smoothstep(26.0, 52.0, surfTemp) * 0.55;
+        precipRate = clamp(moisture * (0.28 + convLift + monsoonLift + orographicLift - rainShadow * 0.58) + deluge, 0.0, 1.0);
+        moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
+    }
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 
     // Grey ocean mist removed — cloud channel stores only intense convective storms/cyclones

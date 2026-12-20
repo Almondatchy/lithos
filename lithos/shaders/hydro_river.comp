@@ -55,11 +55,11 @@ void main() {
     // Seed mode on planet genesis / regenerate / legacy snapshot load (dtW <= 0)
     if (dtW <= 0.00001) {
         if (elev <= 0.0) {
-            imageStore(outHydro, gid, vec4(0.0, clamp(clim.y, 0.0, 1.0), 0.0, snowPhase));
+            imageStore(outHydro, gid, vec4(0.0, clamp(clim.y, 0.0, 1.0), 0.0, 0.0));
         } else {
             float flow = clamp(clim.w + clim.y * 0.16, 0.0, 1.5);
             float wet = clamp(clim.y * 0.72 + flow * 0.35, 0.0, 1.0);
-            imageStore(outHydro, gid, vec4(flow, clamp(clim.y, 0.0, 1.0), wet, snowPhase));
+            imageStore(outHydro, gid, vec4(flow, clamp(clim.y, 0.0, 1.0), wet, 0.0));
         }
         return;
     }

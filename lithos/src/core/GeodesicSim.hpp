@@ -38,6 +38,8 @@ struct GeodesicCellState {
 
     // Trimmed hydro & climate (NO grey ocean mist / redundant cloud deck)
     float tempC = 14.0f;
+    float lithoTemp = 0.30f;    // 0..1 deep lithosphere heat (Hadean > 0.52 -> molten crust)
+    float steamMoist = 0.50f;   // 0..1.3 atmospheric steam/vapor reservoir during Hadean cooling
     float precip = 0.45f;       // 0..1
     float iceThick = 0.0f;      // 0..1 normalized (1.0 ~= 3.5 km ice sheet)
     float riverFlow = 0.0f;     // 0..2.5
@@ -46,7 +48,16 @@ struct GeodesicCellState {
     float evaporite = 0.0f;     // 0..1 evaporite salt pan mineral accumulation in dry closed basins
     float lowstandCut = 0.0f;   // cumulative incised valley depth on continental shelves -> drowned estuaries
     uint8_t isOpenOcean = 1;    // 1 if connected to global ocean below seaLevel, 0 if land/closed basin
+    uint8_t isHotspotCrust = 0; // 1 if built by mid-ocean mantle plume volcanic island growth
     uint8_t biomeId = 0;        // 0..25 Earth biome
+};
+
+struct GeodesicHotspot {
+    Vec3d dir{ 1, 0, 0 };
+    Vec3d driftAxis{ 0, 1, 0 };
+    float driftRate = 0.002f;   // slow rad/Ma hotspot drift
+    float radiusRad = 0.085f;   // angular plume radius
+    float strength = 1.0f;
 };
 
 struct GeodesicMetrics {
@@ -59,13 +70,17 @@ struct GeodesicMetrics {
     float lakeBelowSeaFrac = 0.0f;// Area fraction covered by lakes BELOW global sea level
     float evaporiteFrac = 0.0f;   // Area fraction with dry endorheic salt pans
     float iceFrac = 0.0f;         // Area fraction covered by continental ice sheets
+    float magmaFrac = 0.0f;       // Area fraction with active molten magma (> 0.35)
     float meanTempC = 14.0f;
+    float meanPrecip = 0.45f;     // Area-weighted global precipitation (0..1)
     float meanReboundRate = 0.0f; // Mean active glacial rebound rate (km/Myr)
     float maxPeakKm = 0.0f;       // Highest mountain elevation above sea level (km)
     float maxTrenchKm = 0.0f;     // Deepest oceanic trench below sea level (km)
     float activeRiftFrac = 0.0f;  // Area fraction of active rifting / young ocean basalt
     float northPolarRough = 0.0f; // Diagnostic roughness metric near North Pole
     float southPolarRough = 0.0f; // Diagnostic roughness metric near South Pole
+    uint32_t plateCount = 0;      // Current active plate count (grows via auto breakaway up to 32)
+    uint32_t hotspotIslandCount = 0; // Emergent mid-ocean volcanic island cells above sea level
 };
 
 // High-speed, polar-singularity-free planetary tectonics & hydrology simulation
@@ -95,6 +110,7 @@ public:
 private:
     void rebuildStaticClimateLuts();
     void updateOpenOceanMask(float seaLevel);
+    void trySplitPlate(float dtGeo);
     void stepTectonics(float dtGeo, float tectScale);
     void stepIsostasyAndRebound(float dtGeo, float seaLevel, bool riftLabOnly);
     void stepClimateAndHydro(float dtGeo, const ClimateParams& climate, bool riftLabOnly);
@@ -103,6 +119,7 @@ private:
 
     GeodesicMesh mesh_;
     std::vector<GeodesicPlate> plates_;
+    std::vector<GeodesicHotspot> hotspots_;
     std::vector<GeodesicCellState> curr_;
     std::vector<GeodesicCellState> next_;
 
@@ -121,6 +138,9 @@ private:
     uint32_t stepCount_ = 0;
     uint32_t seed_ = 1337;
     float autoSeaLevelShift_ = 0.0f;
+    float splitAccumMa_ = 0.0f;
+    uint32_t splitCount_ = 0;
+    bool enableAutoSplit_ = false;
     GeodesicMetrics metrics_{};
 };
 

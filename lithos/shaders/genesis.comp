@@ -188,25 +188,29 @@ void main() {
     float ridgeNoise = 1.0 - abs(periodicFbm(uv, 16.0, seed + 701u) * 2.0 - 1.0);
     float lat = abs(uv.y - 0.5) * 2.0;
 
-    // Multi-octave coastal domain warp for natural peninsulas, fjords, and island chains
-    float cwU = (periodicFbm(uv + vec2(0.11, 0.43), 10.0, seed + 307u) - 0.5) * 0.055;
-    float cwV = (periodicFbm(uv + vec2(0.71, 0.19), 10.0, seed + 613u) - 0.5) * 0.042;
-    vec2 cuv = vec2(fract(uv.x + cwU + 1.0), clamp(uv.y + cwV, 0.002, 0.998));
-    float cratonMacro = periodicFbm(cuv, 8.0, seed + 211u);
-    float cratonCluster = periodicFbm(cuv + vec2(0.37, 0.61), 16.0, seed + 521u);
+    // Two-stage curved domain warp for organic, consistent continents, peninsulas, and archipelagos
+    float cwU1 = (periodicFbm(uv + vec2(0.11, 0.43), 6.0, seed + 307u) - 0.5) * 0.095;
+    float cwV1 = (periodicFbm(uv + vec2(0.71, 0.19), 6.0, seed + 613u) - 0.5) * 0.070;
+    vec2 cuv1 = vec2(fract(uv.x + cwU1 + 1.0), clamp(uv.y + cwV1, 0.002, 0.998));
+    float cwU2 = (periodicFbm(cuv1 + vec2(0.29, 0.67), 12.0, seed + 811u) - 0.5) * 0.042;
+    float cwV2 = (periodicFbm(cuv1 + vec2(0.83, 0.13), 12.0, seed + 947u) - 0.5) * 0.032;
+    vec2 cuv = vec2(fract(cuv1.x + cwU2 + 1.0), clamp(cuv1.y + cwV2, 0.002, 0.998));
+    float cratonMacro = periodicFbm(cuv, 6.0, seed + 211u);
+    float cratonCluster = periodicFbm(cuv + vec2(0.37, 0.61), 14.0, seed + 521u);
+    float beltRidge = 1.0 - abs(periodicFbm(cuv, 10.0, seed + 1301u) * 2.0 - 1.0);
     float arcSplinter = (convergence > 0.06 && pA.colorType.w < 0.5)
-        ? boundaryMask * clamp(convergence, 0.0, 1.4) * (0.12 + 0.16 * ridgeNoise)
+        ? boundaryMask * clamp(convergence, 0.0, 1.4) * (0.14 + 0.18 * ridgeNoise)
         : 0.0;
 
-    // Primitive Archean Earth: compact ancient shield cratons (~14-20% emergent land) + submerged granite shelves
-    float contScore = pA.phys.y * 0.42 + cratonMacro * 0.50 + cratonCluster * 0.24 + (detailNoise - 0.5) * 0.18 - 0.18 + arcSplinter;
+    // Coherent protocratons + curved coastal shelves + oceanic basin spacing
+    float contScore = pA.phys.y * 0.38 + cratonMacro * 0.44 + cratonCluster * 0.22 + (beltRidge - 0.5) * 0.14 + (detailNoise - 0.5) * 0.14 - 0.15 + arcSplinter;
     if (useBlueprint) {
         contScore = ((pA.colorType.w > 0.5) ? 0.72 : 0.18) + (contNoise - 0.5) * 0.28 + (detailNoise - 0.5) * 0.14;
     }
     contScore += smoothstep(0.78, 1.0, lat) * 0.06 * (detailNoise - 0.40);
 
-    float contMask = smoothstep(0.42, 0.51, contScore);
-    float shelfMask = smoothstep(0.30, 0.44, contScore);
+    float contMask = smoothstep(0.41, 0.51, contScore);
+    float shelfMask = smoothstep(0.29, 0.43, contScore);
     float sunkenMask = shelfMask * (1.0 - contMask);
 
     float contThick = contMask * (27.0 + 17.0 * smoothstep(0.46, 0.78, contScore) + 7.5 * ridgeNoise)
@@ -245,6 +249,13 @@ void main() {
         uplift += hotspotBoost * 0.35;
     }
     float lithoTemp = clamp(0.28 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
+    // All new procedural worlds begin as a molten Hadean Magma Earth cooling rapidly into crust & rain
+    if (!useBlueprint) {
+        float crackNet = smoothstep(0.40, 0.78, ridgeNoise);
+        mantleHeat = clamp(0.74 + 0.24 * plumeField + 0.18 * (1.0 - contMask), 0.72, 1.15);
+        lithoTemp = clamp(0.84 + 0.14 * (1.0 - contMask) + 0.08 * crackNet, 0.80, 1.0);
+        magma = clamp(max(magma, 0.48 + 0.58 * crackNet * (1.0 - contMask * 0.55) + 0.25 * boundaryMask), 0.38, 1.38);
+    }
 
     float crustAge = mix(clamp(edgeDist * 5.2 + detailNoise * 0.15, 0.02, 0.98), 0.75, contMask);
     if (convergence < -0.05) crustAge *= smoothstep(0.0, 0.09, edgeDist);
@@ -316,13 +327,21 @@ void main() {
     float ice = (eraIce >= 0.0) ? eraIce : (smoothstep(0.0, -10.0, surfTemp) * (0.6 + 0.4 * precip));
     if (elev < -0.1 && surfTemp > -2.5 && eraIce < 0.4) ice = 0.0;
 
-    float lowCloud = clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0);
-    float highCloud = clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0);
+    // Hadean Magma Earth: superheated steam atmosphere, zero ice, rain begins once crust cools below ~100C
+    if (!useBlueprint) {
+        surfTemp = clamp(165.0 + 75.0 * lithoTemp + 35.0 * (1.0 - contMask) - max(0.0, elev) * 4.0, 155.0, 290.0);
+        moisture = clamp(0.96 + 0.24 * detailNoise, 0.90, 1.28);
+        precip = 0.0;
+        ice = 0.0;
+    }
 
-    // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar)
+    float lowCloud = useBlueprint ? clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0) : 0.18;
+    float highCloud = useBlueprint ? clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0) : 0.0;
+
+    // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar) — sterile on molten Hadean Earth
     vec4 flora = vec4(0.0);
     float relElev = elev - u.climate0.w;
-    if (relElev > 0.02 && ice <= 0.45) {
+    if (useBlueprint && relElev > 0.02 && ice <= 0.45) {
         float tempFit = smoothstep(-4.0, 10.0, surfTemp) * (1.0 - smoothstep(38.0, 52.0, surfTemp));
         float moistFit = smoothstep(0.08, 0.65, precip);
         float elevFit = 1.0 - smoothstep(2.2, 4.2, relElev);

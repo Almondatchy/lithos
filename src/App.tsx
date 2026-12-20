@@ -157,9 +157,9 @@ const OPTIMIZATIONS = [
   },
   {
     stage: 'OpenGL 4.3 · Compute & Telemetry',
-    bottleneck: 'Blocking glGetBufferSubData readback stalled the GPU pipeline and >8 image slots fail on Mesa/NVIDIA.',
-    fix: '2-slot SSBO + GLsync fence ring (non-blocking cursor & vitals polling) with strict <= 8 image bindings per compute pass.',
-    impact: 'Zero pipeline stalls during live inspection & vitals charts',
+    bottleneck: 'Undeclared inCrust binding in hydrology shader broke GL compute; blocking readbacks stalled frames.',
+    fix: 'Switched hydrology crust reads to texelFetch(texCrust), audited all 20 GL/Vulkan shaders for <= 8 image slots & parity, and kept 2-slot GLsync telemetry.',
+    impact: 'Full GL 4.3 parity & zero pipeline stalls',
   },
   {
     stage: 'OpenGL 4.3 & Vulkan · world.frag',
@@ -213,10 +213,22 @@ const NEW_SYSTEMS = [
     desc: 'Integrated land-ice volume automatically shifts global sea level while glacial loads depress lithosphere and slowly rebound viscoelastically — carving lowstand shelf canyons and drowning coastal estuaries.',
   },
   {
-    title: 'Rift Lab & Headless Suite',
-    tag: 'RIFT Toggle · CTest Verify',
+    title: 'Hadean Magma & Cooling Genesis',
+    tag: 'Molten Start · Steam Deluge',
     accent: 'text-[#F59E0B]',
-    desc: 'Minimal in-app RIFT / RIFT LAB mode isolates continental rifting and mountain collision dynamics, paired with a standalone headless high-res geodesic_verify suite (topology, collisions, rifting, lakes, rebound).',
+    desc: 'New procedural worlds start molten (160–290 °C, glowing lava veins, steam atmosphere, zero ice), cooling rapidly into solid crust, deluge rain (100°C → 35°C), oceans, and lakes.',
+  },
+  {
+    title: 'Volcanic Islands & Auto Breakaway',
+    tag: '8 Hotspots · 32-Plate Pool',
+    accent: 'text-[#38BDF8]',
+    desc: '2-stage warped continents pair with 8 drifting oceanic mantle plumes that raise permanent basaltic volcanic islands and chains, while major rifts auto-split plates into diverging daughters.',
+  },
+  {
+    title: 'Rift Lab & 520-Step Verify',
+    tag: 'RIFT Toggle · Zero-NaN Suite',
+    accent: 'text-[#F59E0B]',
+    desc: 'Minimal in-app RIFT / RIFT LAB mode isolates rifting and collisions, paired with a 520-step (~47 Ma) headless geodesic_verify suite validating cooling, deluge rain, islands, splits, lakes, and polar symmetry.',
   },
   {
     title: 'Mist-Free Focused Weather',
@@ -302,11 +314,11 @@ export function App() {
               Lithos is a native C++20 simulation built directly on SDL3 with zero external UI or GL-loader dependencies.
               It automatically selects <strong className="text-white">Vulkan</strong>, falls back to{' '}
               <strong className="text-white">OpenGL 4.3 Compute</strong>, or runs on a persistent{' '}
-              <strong className="text-white">CPU thread pool</strong> — backed by a geodesic hex-pentagon Goldberg mesh
-              (12 pentagons + hexagons), buoyancy-ordered continental genesis and mountain collisions, automatic Priority-Flood
-              lakes above and below sea level, glacio-eustatic sea level and viscoelastic rebound, mist-free focused weather,
-              an in-app <strong className="text-white">RIFT LAB</strong> with headless verification tests, and a default-off
-              collapsible Cross-Section drawer.
+              <strong className="text-white">CPU thread pool</strong> — starting every new world as a molten Hadean Magma
+              Earth that cools into solid crust and deluge rain, backed by a geodesic hex-pentagon mesh, permanent mid-ocean
+              volcanic islands, automatic plate breakaway, Priority-Flood lakes above and below sea level, glacio-eustatic
+              rebound, an in-app <strong className="text-white">RIFT LAB</strong> with 520-step headless tests, and a default-off
+              Cross-Section drawer.
             </p>
 
             <div className="grid grid-cols-2 gap-px border border-[#1E293B] bg-[#1E293B] sm:grid-cols-4">

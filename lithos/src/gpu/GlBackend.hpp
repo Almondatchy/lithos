@@ -150,6 +150,9 @@ private:
     uint32_t gridW_ = kDefaultGridWidth;
     uint32_t gridH_ = kDefaultGridHeight;
     uint32_t numPlates_ = 14;
+    uint32_t worldSeed_ = 0;
+    float splitAccumMa_ = 0.0f;
+    uint32_t splitCount_ = 0;
     std::vector<GpuPlate> plates_;
 
     GlPingPong crust_;

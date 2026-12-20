@@ -124,9 +124,35 @@ void main() {
     float srcPidF = imageLoad(inTectonic, srcCoord).x;
     uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
     vec4 srcCrust = imageLoad(inCrust, srcCoord);
+    // Zero-VRAM automatic plate breakaway along curved great-circle fracture (magic tag 0xB17E0001u)
+    uint splitTag = floatBitsToUint(u.brush1.y);
+    bool splitActive = (dtGeo > 1e-6 && splitTag == 0xB17E0001u);
+    uint splitParent = floatBitsToUint(u.brush1.x);
+    uint splitChild  = floatBitsToUint(u.brush1.z);
+    float splitSeedF = u.brush1.w;
+
     float newPidF = tectC.x;
     uint newPid = pid;
     bool riftGap = false;
+    bool onSplitSeam = false;
+    if (splitActive && pid == splitParent && splitChild < u.gridInfo.z) {
+        vec2 sp = u.brush0.xy;
+        vec2 sn = u.brush0.zw;
+        float duS = uv.x - sp.x;
+        duS -= floor(duS + 0.5);
+        float dvS = uv.y - sp.y;
+        float wobble = 0.032 * sin((uv.y * 5.0 + splitSeedF * 0.017) * PI)
+                     + 0.018 * sin((uv.x * 6.0 - uv.y * 3.0 + splitSeedF * 0.031) * PI);
+        float side = duS * 2.0 * cosLat * sn.x + dvS * sn.y + wobble;
+        if (side > 0.0) {
+            newPid = splitChild;
+            newPidF = float(splitChild);
+        }
+        if (abs(side) < 0.045) {
+            onSplitSeam = true;
+            riftGap = true;
+        }
+    }
     if (dtGeo > 1e-6 && srcPid != pid) {
         Plate pS = plateBuf.plates[srcPid];
         vec2 back = vec2(-dispU * cosLat * 2.0, -dispV);
@@ -192,8 +218,11 @@ void main() {
 
     if (dtGeo > 1e-6) {
         mant.z = clamp(mant.z + dtGeo * 0.008, 0.0, 1.0);
-        mant.x = max(0.0, mant.x - dtGeo * 0.012);
-        mant.y = mix(mant.y, 0.25 + 0.55 * mant.x, clamp(dtGeo * 0.15, 0.0, 1.0));
+        // Fast cooling from Hadean molten earth toward steady geodynamic mantle range
+        float heatCool = (mant.y > 0.52) ? 0.14 : 0.012;
+        mant.x = max(0.0, mant.x - dtGeo * heatCool);
+        float lithoCool = (mant.y > 0.52) ? 0.42 : 0.16;
+        mant.y = mix(mant.y, 0.24 + 0.54 * clamp(mant.x, 0.0, 1.0), clamp(dtGeo * lithoCool, 0.0, 0.65));
 
         if (riftGap) {
             // Preserve continental crust flanks; only birth young oceanic basalt along thin/oceanic gaps!
@@ -205,11 +234,11 @@ void main() {
                 crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
             } else {
                 // Passive margin stretching floor keeps continental blocks intact
-                crust.x = max(14.0, crust.x - heal * 1.6);
+                crust.x = max(onSplitSeam ? 10.0 : 14.0, crust.x - heal * (onSplitSeam ? 5.2 : 1.6));
             }
-            mant.x = clamp(mant.x + 0.08 * dtGeo, 0.0, 1.2);
-            magma = clamp(magma + 0.18 * dtGeo, 0.0, 1.15);
-            uplift = mix(uplift, 0.12, 0.2);
+            mant.x = clamp(mant.x + (onSplitSeam ? 0.45 : 0.08 * dtGeo), 0.0, 1.25);
+            magma = clamp(magma + (onSplitSeam ? 0.55 : 0.18 * dtGeo), 0.0, 1.35);
+            uplift = mix(uplift, 0.18, 0.25);
         }
 
         if (isBoundary) {

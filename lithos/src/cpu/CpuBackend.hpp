@@ -182,6 +182,9 @@ private:
     uint32_t gridW_ = 512;
     uint32_t gridH_ = 256;
     uint32_t numPlates_ = 14;
+    uint32_t worldSeed_ = 0;
+    float splitAccumMa_ = 0.0f;
+    uint32_t splitCount_ = 0;
     std::vector<GpuPlate> plates_;
     std::vector<GpuSliceColumn> sliceCols_;
 

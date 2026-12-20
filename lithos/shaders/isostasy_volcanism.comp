@@ -33,6 +33,30 @@ ivec2 wrapSphere(ivec2 p, int W, int H) {
     return ivec2(x, y);
 }
 
+const float PI = 3.14159265359;
+
+uint hashP(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float hashUnit(uint s) {
+    return float(hashP(s) & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+float sphereHotspotDist(vec2 a, vec2 b) {
+    float du = abs(a.x - b.x);
+    du = min(du, 1.0 - du);
+    float midLat = (0.5 * (a.y + b.y) - 0.5) * PI;
+    float dx = du * 2.0 * max(0.28, cos(midLat));
+    float dy = a.y - b.y;
+    return sqrt(dx * dx + dy * dy);
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -53,14 +77,38 @@ void main() {
     );
 
     if (dtGeo > 1e-6) {
-        float relax = clamp(dtGeo * 0.055, 0.0, 0.08);
+        float relax = clamp(dtGeo * 0.045, 0.0, 0.07);
         crust.x = mix(crust.x, cAvg.x, relax);
         crust.y = mix(crust.y, cAvg.y, relax);
 
-        if (mant.x > 0.62) {
-            float plumeDrive = (mant.x - 0.62) * dtGeo * 0.62;
+        // Persistent deterministic oceanic mantle plumes build permanent buoyant volcanic islands & chains!
+        vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+        uint seed = u.gridInfo.w;
+        float plumeBoost = 0.0;
+        for (uint p = 0u; p < 8u; ++p) {
+            float pu = fract(hashUnit(seed * 37u + p * 1013u + 17u) + u.timeInfo.z * 0.00022 * (float(p & 1u) * 2.0 - 1.0));
+            float pv = 0.14 + 0.72 * hashUnit(seed * 53u + p * 2027u + 41u);
+            float d = sphereHotspotDist(uv, vec2(pu, pv));
+            if (d < 0.052) {
+                float w = 1.0 - d / 0.052;
+                plumeBoost = max(plumeBoost, w * w);
+            }
+        }
+        if (plumeBoost > 0.02) {
+            tect.w = clamp(tect.w + plumeBoost * dtGeo * 1.45, 0.0, 1.45);
+            // Permanent buoyant volcanic crust root (22..34 km) lets islands emerge mid-ocean and persist as chains
+            if (crust.x < 33.0) {
+                crust.x = clamp(crust.x + plumeBoost * dtGeo * 6.5, 0.0, 34.0);
+            }
+            crust.y = clamp(crust.y + plumeBoost * dtGeo * 1.6, 2.0, 10.5);
+        }
+
+        if (mant.x > 0.62 && mant.y < 0.72) {
+            float plumeDrive = (mant.x - 0.62) * dtGeo * 0.58;
             tect.w = clamp(tect.w + plumeDrive, 0.0, 1.4);
-            crust.x = clamp(crust.x + plumeDrive * 1.9, 0.0, 74.0);
+            if (crust.x < 32.0) {
+                crust.x = clamp(crust.x + plumeDrive * 2.4, 0.0, 74.0);
+            }
         }
 
         if (crust.z > 2.2) {
@@ -74,7 +122,7 @@ void main() {
         float contMask = smoothstep(2.0, 12.0, crust.x);
         float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.35 + crust.z * 0.46;
         float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
-        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.80;
+        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.85 + plumeBoost * 1.65;
         if (tect.z < -0.15 && contMask < 0.4) {
             targetElev += tect.z * 3.2;
         } else if (tect.z > 0.12 && contMask > 0.45) {
@@ -82,7 +130,7 @@ void main() {
         }
 
         crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.34, 0.0, 0.38));
-        tect.w *= exp(-dtGeo * 0.25);
+        tect.w *= exp(-dtGeo * (mant.y > 0.52 ? 0.38 : 0.22));
     }
 
     imageStore(outCrust, gid, crust);

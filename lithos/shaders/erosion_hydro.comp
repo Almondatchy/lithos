@@ -70,16 +70,20 @@ void main() {
     float temp = clim.x;
     float precip = clim.y;
     float ice = clim.z;
-    if (temp < 0.0) ice = clamp(ice + smoothstep(0.0, -12.0, temp) * (0.25 + 0.75 * precip) * (dtW * 0.08 + dtGeo * 0.45), 0.0, 1.0);
+    if (temp > 55.0) ice = 0.0;
+    else if (temp < 0.0) ice = clamp(ice + smoothstep(0.0, -12.0, temp) * (0.25 + 0.75 * precip) * (dtW * 0.08 + dtGeo * 0.45), 0.0, 1.0);
     else ice = clamp(ice - smoothstep(0.0, 12.0, temp) * (dtW * 0.12 + dtGeo * 0.65), 0.0, 1.0);
     if (elev < 0.0 && temp > -1.8) ice = max(0.0, ice - (dtW * 0.2 + dtGeo * 0.8));
 
-    if (dtGeo > 1e-6 && erosionRate > 0.001) {
+    if (dtGeo > 1e-6 && erosionRate > 0.001 && temp < 110.0) {
         float stepE = min(0.18, dtGeo * erosionRate * 0.35);
         if (elev > 0.0) {
             // Crystalline granite mountains resist erosion strongly; soft sediment erodes faster
             float sedFrac = clamp(crust.z / max(0.35, crust.z + crust.x * 0.15), 0.0, 1.0);
             float erodibility = mix(0.48, 1.62, sedFrac);
+            if (crust.x >= 12.0 && crust.x <= 30.0 && crust.z < 0.6) {
+                erodibility *= 0.62;
+            }
             float hydroCut = slope * (0.28 + precip * 0.65 + river * 0.80) * erodibility;
             float glacialCut = (ice > 0.28) ? (ice * (0.20 + slope * 0.82)) : 0.0;
             // Lowstand shelf canyon incision when glacio-eustatic sea level drops below 0

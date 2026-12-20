@@ -192,25 +192,29 @@ void main() {
     float ridgeNoise = 1.0 - abs(periodicFbm(uv, 16.0, seed + 701u) * 2.0 - 1.0);
     float lat = abs(uv.y - 0.5) * 2.0;
 
-    // Multi-octave coastal domain warp for natural peninsulas, fjords, and island chains
-    float cwU = (periodicFbm(uv + vec2(0.11, 0.43), 10.0, seed + 307u) - 0.5) * 0.055;
-    float cwV = (periodicFbm(uv + vec2(0.71, 0.19), 10.0, seed + 613u) - 0.5) * 0.042;
-    vec2 cuv = vec2(fract(uv.x + cwU + 1.0), clamp(uv.y + cwV, 0.002, 0.998));
-    float cratonMacro = periodicFbm(cuv, 8.0, seed + 211u);
-    float cratonCluster = periodicFbm(cuv + vec2(0.37, 0.61), 16.0, seed + 521u);
+    // Two-stage curved domain warp for organic, consistent continents, peninsulas, and archipelagos
+    float cwU1 = (periodicFbm(uv + vec2(0.11, 0.43), 6.0, seed + 307u) - 0.5) * 0.095;
+    float cwV1 = (periodicFbm(uv + vec2(0.71, 0.19), 6.0, seed + 613u) - 0.5) * 0.070;
+    vec2 cuv1 = vec2(fract(uv.x + cwU1 + 1.0), clamp(uv.y + cwV1, 0.002, 0.998));
+    float cwU2 = (periodicFbm(cuv1 + vec2(0.29, 0.67), 12.0, seed + 811u) - 0.5) * 0.042;
+    float cwV2 = (periodicFbm(cuv1 + vec2(0.83, 0.13), 12.0, seed + 947u) - 0.5) * 0.032;
+    vec2 cuv = vec2(fract(cuv1.x + cwU2 + 1.0), clamp(cuv1.y + cwV2, 0.002, 0.998));
+    float cratonMacro = periodicFbm(cuv, 6.0, seed + 211u);
+    float cratonCluster = periodicFbm(cuv + vec2(0.37, 0.61), 14.0, seed + 521u);
+    float beltRidge = 1.0 - abs(periodicFbm(cuv, 10.0, seed + 1301u) * 2.0 - 1.0);
     float arcSplinter = (convergence > 0.06 && pA.colorType.w < 0.5)
-        ? boundaryMask * clamp(convergence, 0.0, 1.4) * (0.12 + 0.16 * ridgeNoise)
+        ? boundaryMask * clamp(convergence, 0.0, 1.4) * (0.14 + 0.18 * ridgeNoise)
         : 0.0;
 
-    // Primitive Archean Earth: compact ancient shield cratons (~14-20% emergent land) + submerged granite shelves
-    float contScore = pA.phys.y * 0.42 + cratonMacro * 0.50 + cratonCluster * 0.24 + (detailNoise - 0.5) * 0.18 - 0.18 + arcSplinter;
+    // Coherent protocratons + curved coastal shelves + oceanic basin spacing
+    float contScore = pA.phys.y * 0.38 + cratonMacro * 0.44 + cratonCluster * 0.22 + (beltRidge - 0.5) * 0.14 + (detailNoise - 0.5) * 0.14 - 0.15 + arcSplinter;
     if (useBlueprint) {
         contScore = ((pA.colorType.w > 0.5) ? 0.72 : 0.18) + (contNoise - 0.5) * 0.28 + (detailNoise - 0.5) * 0.14;
     }
     contScore += smoothstep(0.78, 1.0, lat) * 0.06 * (detailNoise - 0.40);
 
-    float contMask = smoothstep(0.42, 0.51, contScore);
-    float shelfMask = smoothstep(0.30, 0.44, contScore);
+    float contMask = smoothstep(0.41, 0.51, contScore);
+    float shelfMask = smoothstep(0.29, 0.43, contScore);
     float sunkenMask = shelfMask * (1.0 - contMask);
 
     float contThick = contMask * (27.0 + 17.0 * smoothstep(0.46, 0.78, contScore) + 7.5 * ridgeNoise)
@@ -249,6 +253,13 @@ void main() {
         uplift += hotspotBoost * 0.35;
     }
     float lithoTemp = clamp(0.28 + 0.55 * mantleHeat + (1.0 - contMask) * 0.12, 0.0, 1.0);
+    // All new procedural worlds begin as a molten Hadean Magma Earth cooling rapidly into crust & rain
+    if (!useBlueprint) {
+        float crackNet = smoothstep(0.40, 0.78, ridgeNoise);
+        mantleHeat = clamp(0.74 + 0.24 * plumeField + 0.18 * (1.0 - contMask), 0.72, 1.15);
+        lithoTemp = clamp(0.84 + 0.14 * (1.0 - contMask) + 0.08 * crackNet, 0.80, 1.0);
+        magma = clamp(max(magma, 0.48 + 0.58 * crackNet * (1.0 - contMask * 0.55) + 0.25 * boundaryMask), 0.38, 1.38);
+    }
 
     float crustAge = mix(clamp(edgeDist * 5.2 + detailNoise * 0.15, 0.02, 0.98), 0.75, contMask);
     if (convergence < -0.05) crustAge *= smoothstep(0.0, 0.09, edgeDist);
@@ -318,13 +329,21 @@ void main() {
     float ice = (eraIce >= 0.0) ? eraIce : (smoothstep(0.0, -10.0, surfTemp) * (0.6 + 0.4 * precip));
     if (elev < -0.1 && surfTemp > -2.5 && eraIce < 0.4) ice = 0.0;
 
-    float lowCloud = clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0);
-    float highCloud = clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0);
+    // Hadean Magma Earth: superheated steam atmosphere, zero ice, rain begins once crust cools below ~100C
+    if (!useBlueprint) {
+        surfTemp = clamp(165.0 + 75.0 * lithoTemp + 35.0 * (1.0 - contMask) - max(0.0, elev) * 4.0, 155.0, 290.0);
+        moisture = clamp(0.96 + 0.24 * detailNoise, 0.90, 1.28);
+        precip = 0.0;
+        ice = 0.0;
+    }
 
-    // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar)
+    float lowCloud = useBlueprint ? clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0) : 0.18;
+    float highCloud = useBlueprint ? clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0) : 0.0;
+
+    // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar) — sterile on molten Hadean Earth
     vec4 flora = vec4(0.0);
     float relElev = elev - u.climate0.w;
-    if (relElev > 0.02 && ice <= 0.45) {
+    if (useBlueprint && relElev > 0.02 && ice <= 0.45) {
         float tempFit = smoothstep(-4.0, 10.0, surfTemp) * (1.0 - smoothstep(38.0, 52.0, surfTemp));
         float moistFit = smoothstep(0.08, 0.65, precip);
         float elevFit = 1.0 - smoothstep(2.2, 4.2, relElev);
@@ -767,9 +786,35 @@ void main() {
     float srcPidF = imageLoad(inTectonic, srcCoord).x;
     uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
     vec4 srcCrust = imageLoad(inCrust, srcCoord);
+    // Zero-VRAM automatic plate breakaway along curved great-circle fracture (magic tag 0xB17E0001u)
+    uint splitTag = floatBitsToUint(u.brush1.y);
+    bool splitActive = (dtGeo > 1e-6 && splitTag == 0xB17E0001u);
+    uint splitParent = floatBitsToUint(u.brush1.x);
+    uint splitChild  = floatBitsToUint(u.brush1.z);
+    float splitSeedF = u.brush1.w;
+
     float newPidF = tectC.x;
     uint newPid = pid;
     bool riftGap = false;
+    bool onSplitSeam = false;
+    if (splitActive && pid == splitParent && splitChild < u.gridInfo.z) {
+        vec2 sp = u.brush0.xy;
+        vec2 sn = u.brush0.zw;
+        float duS = uv.x - sp.x;
+        duS -= floor(duS + 0.5);
+        float dvS = uv.y - sp.y;
+        float wobble = 0.032 * sin((uv.y * 5.0 + splitSeedF * 0.017) * PI)
+                     + 0.018 * sin((uv.x * 6.0 - uv.y * 3.0 + splitSeedF * 0.031) * PI);
+        float side = duS * 2.0 * cosLat * sn.x + dvS * sn.y + wobble;
+        if (side > 0.0) {
+            newPid = splitChild;
+            newPidF = float(splitChild);
+        }
+        if (abs(side) < 0.045) {
+            onSplitSeam = true;
+            riftGap = true;
+        }
+    }
     if (dtGeo > 1e-6 && srcPid != pid) {
         Plate pS = plateBuf.plates[srcPid];
         vec2 back = vec2(-dispU * cosLat * 2.0, -dispV);
@@ -826,8 +871,11 @@ void main() {
 
     if (dtGeo > 1e-6) {
         mant.z = clamp(mant.z + dtGeo * 0.008, 0.0, 1.0);
-        mant.x = max(0.0, mant.x - dtGeo * 0.012);
-        mant.y = mix(mant.y, 0.25 + 0.55 * mant.x, clamp(dtGeo * 0.15, 0.0, 1.0));
+        // Fast cooling from Hadean molten earth toward steady geodynamic mantle range
+        float heatCool = (mant.y > 0.52) ? 0.14 : 0.012;
+        mant.x = max(0.0, mant.x - dtGeo * heatCool);
+        float lithoCool = (mant.y > 0.52) ? 0.42 : 0.16;
+        mant.y = mix(mant.y, 0.24 + 0.54 * clamp(mant.x, 0.0, 1.0), clamp(dtGeo * lithoCool, 0.0, 0.65));
 
         if (riftGap) {
             float heal = clamp(dtGeo * 1.1 + 0.08, 0.04, 0.35);
@@ -837,11 +885,11 @@ void main() {
                 float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
                 crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
             } else {
-                crust.x = max(14.0, crust.x - heal * 1.6);
+                crust.x = max(onSplitSeam ? 10.0 : 14.0, crust.x - heal * (onSplitSeam ? 5.2 : 1.6));
             }
-            mant.x = clamp(mant.x + 0.08 * dtGeo, 0.0, 1.2);
-            magma = clamp(magma + 0.18 * dtGeo, 0.0, 1.15);
-            uplift = mix(uplift, 0.12, 0.2);
+            mant.x = clamp(mant.x + (onSplitSeam ? 0.45 : 0.08 * dtGeo), 0.0, 1.25);
+            magma = clamp(magma + (onSplitSeam ? 0.55 : 0.18 * dtGeo), 0.0, 1.35);
+            uplift = mix(uplift, 0.18, 0.25);
         }
 
         if (isBoundary) {
@@ -1024,6 +1072,30 @@ ivec2 wrapSphere(ivec2 p, int W, int H) {
     return ivec2(x, y);
 }
 
+const float PI = 3.14159265359;
+
+uint hashP(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float hashUnit(uint s) {
+    return float(hashP(s) & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+float sphereHotspotDist(vec2 a, vec2 b) {
+    float du = abs(a.x - b.x);
+    du = min(du, 1.0 - du);
+    float midLat = (0.5 * (a.y + b.y) - 0.5) * PI;
+    float dx = du * 2.0 * max(0.28, cos(midLat));
+    float dy = a.y - b.y;
+    return sqrt(dx * dx + dy * dy);
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -1043,14 +1115,37 @@ void main() {
     );
 
     if (dtGeo > 1e-6) {
-        float relax = clamp(dtGeo * 0.055, 0.0, 0.08);
+        float relax = clamp(dtGeo * 0.045, 0.0, 0.07);
         crust.x = mix(crust.x, cAvg.x, relax);
         crust.y = mix(crust.y, cAvg.y, relax);
 
-        if (mant.x > 0.62) {
-            float plumeDrive = (mant.x - 0.62) * dtGeo * 0.62;
+        // Persistent deterministic oceanic mantle plumes build permanent buoyant volcanic islands & chains!
+        vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+        uint seed = u.gridInfo.w;
+        float plumeBoost = 0.0;
+        for (uint p = 0u; p < 8u; ++p) {
+            float pu = fract(hashUnit(seed * 37u + p * 1013u + 17u) + u.timeInfo.z * 0.00022 * (float(p & 1u) * 2.0 - 1.0));
+            float pv = 0.14 + 0.72 * hashUnit(seed * 53u + p * 2027u + 41u);
+            float d = sphereHotspotDist(uv, vec2(pu, pv));
+            if (d < 0.052) {
+                float w = 1.0 - d / 0.052;
+                plumeBoost = max(plumeBoost, w * w);
+            }
+        }
+        if (plumeBoost > 0.02) {
+            tect.w = clamp(tect.w + plumeBoost * dtGeo * 1.45, 0.0, 1.45);
+            if (crust.x < 33.0) {
+                crust.x = clamp(crust.x + plumeBoost * dtGeo * 6.5, 0.0, 34.0);
+            }
+            crust.y = clamp(crust.y + plumeBoost * dtGeo * 1.6, 2.0, 10.5);
+        }
+
+        if (mant.x > 0.62 && mant.y < 0.72) {
+            float plumeDrive = (mant.x - 0.62) * dtGeo * 0.58;
             tect.w = clamp(tect.w + plumeDrive, 0.0, 1.4);
-            crust.x = clamp(crust.x + plumeDrive * 1.9, 0.0, 74.0);
+            if (crust.x < 32.0) {
+                crust.x = clamp(crust.x + plumeDrive * 2.4, 0.0, 74.0);
+            }
         }
 
         if (crust.z > 2.2) {
@@ -1064,12 +1159,12 @@ void main() {
         float contMask = smoothstep(2.0, 12.0, crust.x);
         float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.35 + crust.z * 0.46;
         float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
-        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.80;
+        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.85 + plumeBoost * 1.65;
         if (tect.z < -0.15 && contMask < 0.4) targetElev += tect.z * 3.2;
         else if (tect.z > 0.12 && contMask > 0.45) targetElev += tect.z * 1.25;
 
         crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.34, 0.0, 0.38));
-        tect.w *= exp(-dtGeo * 0.25);
+        tect.w *= exp(-dtGeo * (mant.y > 0.52 ? 0.38 : 0.22));
     }
 
     imageStore(outCrust, gid, crust);
@@ -1415,24 +1510,6 @@ vec2 sampleCloud(vec2 uv, int W, int H) {
     );
 }
 
-float hash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float stormNoise(vec2 uv, float t) {
-    vec2 p = vec2(uv.x * 14.0 + t * 0.25, uv.y * 7.0);
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = hash21(vec2(mod(i.x, 14.0), i.y));
-    float b = hash21(vec2(mod(i.x + 1.0, 14.0), i.y));
-    float c = hash21(vec2(mod(i.x, 14.0), i.y + 1.0));
-    float d = hash21(vec2(mod(i.x + 1.0, 14.0), i.y + 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -1482,8 +1559,11 @@ void main() {
     float ashCool = flora.z * 4.5 + min(3.5, freshLipSulfur);
     float sstCoupling = isOcean ? (oc.z * 0.85) : (oc.z * 0.25);
     float thermalInertia = isOcean ? 0.55 : 1.0;
-    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 - ashCool + sstCoupling, -65.0, 58.0);
-    float surfTemp = mix(climC.x, targetTemp, clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6));
+    // Rapid cooling from Hadean Magma Earth (climC.x > 60C) down to temperate climate
+    float hadeanHeat = (climC.x > 58.0) ? 0.0 : max(0.0, (tect.w - 0.55) * 18.0);
+    float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 + hadeanHeat - ashCool + sstCoupling, -65.0, 320.0);
+    float coolRate = (climC.x > 58.0) ? clamp(dtW * 0.92 + u.timeInfo.x * 1.85, 0.05, 0.72) : clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6);
+    float surfTemp = mix(climC.x, targetTemp, coolRate);
 
     float pL = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(-2, 0), W, H)).z;
     float pR = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(2, 0), W, H)).z;
@@ -1525,8 +1605,15 @@ void main() {
     float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22 + haz.z * 0.85;
     float monsoonLift = (elev > 0.0 && absLat < 0.58 && surfTemp > 22.0) ? 0.16 : 0.0;
     float moisture = atmoAdv.w + evap + haz.z * dtW * 0.18;
-    float precipRate = clamp(moisture * (0.28 + convLift + monsoonLift + orographicLift - rainShadow * 0.58), 0.0, 1.0);
-    moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
+    // Steam stays aloft above 100C, then condenses into global Hadean deluge between 100C and 35C!
+    float precipRate = 0.0;
+    if (surfTemp > 100.0) {
+        moisture = clamp(moisture + dtW * 0.06, 0.85, 1.35);
+    } else {
+        float deluge = smoothstep(100.0, 62.0, surfTemp) * smoothstep(26.0, 52.0, surfTemp) * 0.55;
+        precipRate = clamp(moisture * (0.28 + convLift + monsoonLift + orographicLift - rainShadow * 0.58) + deluge, 0.0, 1.0);
+        moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
+    }
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 
     float stormCore = clamp(haz.z * 0.90 + max(0.0, precip - 0.72) * 1.4, 0.0, 1.0);
@@ -1605,15 +1692,19 @@ void main() {
     float river = mix(clim.w, targetRiver, clamp(dtW * 0.22 + dtGeo * 0.8, 0.0, 0.5));
 
     float temp = clim.x, precip = clim.y, ice = clim.z;
-    if (temp < 0.0) ice = clamp(ice + smoothstep(0.0, -12.0, temp) * (0.25 + 0.75 * precip) * (dtW * 0.08 + dtGeo * 0.45), 0.0, 1.0);
+    if (temp > 55.0) ice = 0.0;
+    else if (temp < 0.0) ice = clamp(ice + smoothstep(0.0, -12.0, temp) * (0.25 + 0.75 * precip) * (dtW * 0.08 + dtGeo * 0.45), 0.0, 1.0);
     else ice = clamp(ice - smoothstep(0.0, 12.0, temp) * (dtW * 0.12 + dtGeo * 0.65), 0.0, 1.0);
     if (elev < 0.0 && temp > -1.8) ice = max(0.0, ice - (dtW * 0.2 + dtGeo * 0.8));
 
-    if (dtGeo > 1e-6 && erosionRate > 0.001) {
+    if (dtGeo > 1e-6 && erosionRate > 0.001 && temp < 110.0) {
         float stepE = min(0.18, dtGeo * erosionRate * 0.35);
         if (elev > 0.0) {
             float sedFrac = clamp(crust.z / max(0.35, crust.z + crust.x * 0.15), 0.0, 1.0);
             float erodibility = mix(0.48, 1.62, sedFrac);
+            if (crust.x >= 12.0 && crust.x <= 30.0 && crust.z < 0.6) {
+                erodibility *= 0.62;
+            }
             float hydroCut = slope * (0.28 + precip * 0.65 + river * 0.80) * erodibility;
             float glacialCut = (ice > 0.28) ? (ice * (0.20 + slope * 0.82)) : 0.0;
             float lowCut = (seaLevel < -0.05 && crust.x >= 4.0 && crust.x <= 22.0 && river > 0.20)
@@ -1904,11 +1995,11 @@ void main() {
     // Seed mode on planet genesis / regenerate (dtW <= 0)
     if (dtW <= 0.00001) {
         if (elev <= 0.0) {
-            imageStore(outHydro, gid, vec4(0.0, clamp(clim.y, 0.0, 1.0), 0.0, snowPhase));
+            imageStore(outHydro, gid, vec4(0.0, clamp(clim.y, 0.0, 1.0), 0.0, 0.0));
         } else {
             float flow = clamp(clim.w + clim.y * 0.16, 0.0, 1.5);
             float wet = clamp(clim.y * 0.72 + flow * 0.35, 0.0, 1.0);
-            imageStore(outHydro, gid, vec4(flow, clamp(clim.y, 0.0, 1.0), wet, snowPhase));
+            imageStore(outHydro, gid, vec4(flow, clamp(clim.y, 0.0, 1.0), wet, 0.0));
         }
         return;
     }
@@ -1962,7 +2053,7 @@ void main() {
         const ivec2 lOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         for (int k = 0; k < 4; ++k) {
             ivec2 nc = wrapSphere(gid + lOff[k], W, H);
-            float nSurf = imageLoad(inCrust, nc).w + imageLoad(inHydro, nc).w;
+            float nSurf = texelFetch(texCrust, nc, 0).w + imageLoad(inHydro, nc).w;
             minNb = min(minNb, nSurf);
         }
         float evap = 0.015 + 0.065 * smoothstep(0.0, 35.0, clim.x);
@@ -2843,7 +2934,15 @@ void main() {
             vec3 lakeCol = mix(vec3(0.11, 0.42, 0.62), vec3(0.06, 0.24, 0.44), lFrac);
             lRelief = mix(lRelief, lakeCol * (0.82 + 0.24 * ndl), clamp(0.45 + 0.48 * lFrac, 0.0, 0.94));
         }
-        lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.42 * flicker;
+        lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.48 * flicker;
+        // Hadean Magma Earth cooling transition: dark basaltic scum veined with incandescent lava
+        float molten = smoothstep(0.56, 0.94, mantle.y) * clamp(0.45 + 0.55 * (1.0 - smoothstep(10.0, 34.0, crust.x)), 0.0, 1.0);
+        if (molten > 0.02) {
+            float vein = smoothstep(0.36, 0.78, max(tectS.w, mantle.x * 0.78));
+            vec3 basaltScum = mix(vec3(0.10, 0.08, 0.09), vec3(0.24, 0.12, 0.08), vein) * (0.72 + 0.35 * ndl);
+            vec3 magmaOcean = mix(basaltScum, lavaCol * flicker, vein * 0.92);
+            lRelief = mix(lRelief, magmaOcean, molten * 0.92);
+        }
 
         if (u.toggles0.y > 0.5) {
             float storm = clamp(haz.z * 0.85 + max(0.0, cloud.x - 0.30) * 1.15, 0.0, 0.72);

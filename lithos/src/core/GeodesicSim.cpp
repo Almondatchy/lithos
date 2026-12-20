@@ -176,6 +176,10 @@ void GeodesicSim::init(uint32_t frequency, uint32_t seed, bool riftLabMode, uint
     timeMa_ = 0.0f;
     stepCount_ = 0;
     autoSeaLevelShift_ = 0.0f;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
+    enableAutoSplit_ = !riftLabMode;
+    hotspots_.clear();
 
     mesh_.build(frequency, lutW, lutH);
     rebuildStaticClimateLuts();
@@ -189,6 +193,7 @@ void GeodesicSim::init(uint32_t frequency, uint32_t seed, bool riftLabMode, uint
     std::uniform_real_distribution<float> uNeg1(-1.0f, 1.0f);
 
     const uint32_t numPlates = riftLabMode ? 8u : 12u;
+    plates_.reserve(32u);
     plates_.resize(numPlates);
     for (uint32_t p = 0; p < numPlates; ++p) {
         GeodesicPlate pl{};
@@ -210,15 +215,21 @@ void GeodesicSim::init(uint32_t frequency, uint32_t seed, bool riftLabMode, uint
         plates_[p] = pl;
     }
 
-    // Assign geodesic Voronoi plate IDs with smooth 3D sphere noise warp (ZERO polar stripes!)
+    // Assign geodesic Voronoi plate IDs with 2-stage curved 3D sphere noise warp (ZERO polar stripes!)
     for (uint32_t i = 0; i < N; ++i) {
         const Vec3d& p = mesh_.pos(i);
-        Vec3d warp{
-            (fbmSphere(p, 2.8f, seed + 17u, 3) - 0.5f) * 0.24f,
-            (fbmSphere(p, 2.8f, seed + 53u, 3) - 0.5f) * 0.24f,
-            (fbmSphere(p, 2.8f, seed + 89u, 3) - 0.5f) * 0.24f
+        Vec3d w1{
+            (fbmSphere(p, 2.2f, seed + 17u, 3) - 0.5f) * 0.34f,
+            (fbmSphere(p, 2.2f, seed + 53u, 3) - 0.5f) * 0.34f,
+            (fbmSphere(p, 2.2f, seed + 89u, 3) - 0.5f) * 0.34f
         };
-        Vec3d wp = normG({ p.x + warp.x, p.y + warp.y, p.z + warp.z });
+        Vec3d wp1 = normG({ p.x + w1.x, p.y + w1.y, p.z + w1.z });
+        Vec3d w2{
+            (fbmSphere(wp1, 3.8f, seed + 131u, 3) - 0.5f) * 0.19f,
+            (fbmSphere(wp1, 3.8f, seed + 167u, 3) - 0.5f) * 0.19f,
+            (fbmSphere(wp1, 3.8f, seed + 199u, 3) - 0.5f) * 0.19f
+        };
+        Vec3d wp = normG({ wp1.x + w2.x, wp1.y + w2.y, wp1.z + w2.z });
 
         uint16_t bestP = 0;
         float bestD = -2.0f;
@@ -231,26 +242,76 @@ void GeodesicSim::init(uint32_t frequency, uint32_t seed, bool riftLabMode, uint
         c.plateId = bestP;
         const GeodesicPlate& pl = plates_[bestP];
 
-        // Natural 3D-domain-warped Archean cratons (~22-30% continental coverage, zero pole seams!)
-        float macro = fbmSphere(wp, 3.2f, seed + 211u, 4);
-        float detail = fbmSphere(p, 8.5f, seed + 409u, 3);
-        float cratonScore = pl.isContinental * 0.34f + macro * 0.52f + (detail - 0.5f) * 0.24f;
-        float cMask = smoothstepG(0.46f, 0.56f, cratonScore);
-        float shelfMask = smoothstepG(0.36f, 0.48f, cratonScore) * (1.0f - cMask);
+        // Natural 2-stage warped cratons + sinuous belt ridge for coherent continents & wide ocean basins
+        float macro = fbmSphere(wp, 2.6f, seed + 211u, 4);
+        float beltRaw = fbmSphere(wp1, 2.1f, seed + 307u, 3);
+        float beltRidge = 1.0f - std::fabs(beltRaw * 2.0f - 1.0f);
+        float detail = fbmSphere(p, 7.5f, seed + 409u, 3);
+        float cratonScore = pl.isContinental * 0.30f + macro * 0.44f + beltRidge * 0.14f + (detail - 0.5f) * 0.18f;
+        float cMask = smoothstepG(0.49f, 0.59f, cratonScore);
+        float shelfMask = smoothstepG(0.40f, 0.51f, cratonScore) * (1.0f - cMask);
 
-        c.contThick = cMask * (28.0f + 16.0f * smoothstepG(0.54f, 0.80f, cratonScore)) + shelfMask * 11.0f;
+        c.contThick = cMask * (28.0f + 16.0f * smoothstepG(0.57f, 0.82f, cratonScore)) + shelfMask * 11.0f;
         c.oceanThick = mixG(6.5f + 1.8f * (detail - 0.5f), 0.0f, clampG(cMask + shelfMask * 0.7f, 0.0f, 1.0f));
         c.sediment = mixG(0.15f + 0.35f * shelfMask, 0.32f + 0.42f * (1.0f - detail), cMask);
         c.oceanAge = clampG(0.25f + 0.65f * fbmSphere(p, 4.0f, seed + 701u, 3), 0.05f, 0.98f);
-        c.mantleHeat = 0.28f + 0.45f * smoothstepG(0.62f, 0.86f, fbmSphere(p, 3.5f, seed + 997u, 3));
-        c.bedrock = bedrockFromCrust(c);
-        c.elev = c.bedrock;
 
-        // Seed zonal climate cleanly
-        c.tempC = 29.0f * lutInsolBase_[i] - 16.0f * std::pow(std::abs(mesh_.latSin(i)), 2.0f) - std::max(0.0f, c.elev) * 6.0f;
-        c.precip = lutBeltMoist_[i];
-        c.iceThick = (c.tempC < -6.0f && c.elev > -0.2f) ? clampG((-c.tempC - 4.0f) * 0.045f, 0.0f, 0.95f) : 0.0f;
-        c.wetness = c.precip * 0.7f;
+        if (!riftLabMode) {
+            // Hadean Magma Earth start: molten crust, glowing lava veins, thick steam atmosphere, zero ice/rain
+            c.mantleHeat = 0.78f + 0.34f * fbmSphere(wp, 3.8f, seed + 997u, 3);
+            c.lithoTemp = clampG(0.84f + 0.16f * fbmSphere(p, 5.2f, seed + 1231u, 2), 0.80f, 1.0f);
+            c.magma = 0.45f + 0.85f * smoothstepG(0.26f, 0.84f, fbmSphere(wp1, 6.2f, seed + 1511u, 3));
+            c.bedrock = bedrockFromCrust(c);
+            c.elev = c.bedrock;
+            c.tempC = mixG(160.0f, 275.0f, c.lithoTemp) - std::max(0.0f, c.elev) * 2.5f;
+            c.steamMoist = 0.92f + 0.33f * fbmSphere(p, 3.8f, seed + 1877u, 2);
+            c.precip = 0.0f;
+            c.iceThick = 0.0f;
+            c.wetness = 0.0f;
+        } else {
+            c.mantleHeat = 0.28f + 0.45f * smoothstepG(0.62f, 0.86f, fbmSphere(p, 3.5f, seed + 997u, 3));
+            c.lithoTemp = 0.30f;
+            c.magma = 0.0f;
+            c.bedrock = bedrockFromCrust(c);
+            c.elev = c.bedrock;
+            c.tempC = 29.0f * lutInsolBase_[i] - 16.0f * std::pow(std::abs(mesh_.latSin(i)), 2.0f) - std::max(0.0f, c.elev) * 6.0f;
+            c.steamMoist = lutBeltMoist_[i];
+            c.precip = lutBeltMoist_[i];
+            c.iceThick = (c.tempC < -6.0f && c.elev > -0.2f) ? clampG((-c.tempC - 4.0f) * 0.045f, 0.0f, 0.95f) : 0.0f;
+            c.wetness = c.precip * 0.7f;
+        }
+    }
+
+    // Place 8 deterministic slowly-drifting oceanic mantle plume hotspots inside deep ocean basins
+    if (!riftLabMode) {
+        std::vector<uint32_t> oceanCandidates;
+        oceanCandidates.reserve(N / 2);
+        for (uint32_t i = 0; i < N; ++i) {
+            if (curr_[i].contThick < 4.0f && std::fabs(mesh_.latSin(i)) < 0.88f) {
+                oceanCandidates.push_back(i);
+            }
+        }
+        if (!oceanCandidates.empty()) {
+            const uint32_t targetHotspots = 8u;
+            uint32_t attempts = 0;
+            while (hotspots_.size() < targetHotspots && attempts < 2500u) {
+                ++attempts;
+                uint32_t pick = oceanCandidates[uint32_t(u01(rng) * float(oceanCandidates.size() - 1))];
+                Vec3d cand = mesh_.pos(pick);
+                bool farEnough = true;
+                for (const auto& existing : hotspots_) {
+                    if (dotG(cand, existing.dir) > 0.72f) {
+                        farEnough = false;
+                        break;
+                    }
+                }
+                if (farEnough || attempts > 2000u) {
+                    Vec3d randVec = normG({ uNeg1(rng), uNeg1(rng), uNeg1(rng) });
+                    Vec3d axis = normG(crossG(cand, randVec));
+                    hotspots_.push_back({ cand, axis, 0.0018f + 0.0016f * u01(rng), 0.082f + 0.018f * u01(rng), 0.92f + 0.25f * u01(rng) });
+                }
+            }
+        }
     }
 
     updateOpenOceanMask(0.0f);
@@ -265,6 +326,10 @@ void GeodesicSim::initCollisionScenario(uint32_t frequency, uint32_t seed) {
     timeMa_ = 0.0f;
     stepCount_ = 0;
     autoSeaLevelShift_ = 0.0f;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
+    enableAutoSplit_ = false;
+    hotspots_.clear();
     mesh_.build(frequency, 512, 256);
     rebuildStaticClimateLuts();
 
@@ -307,6 +372,10 @@ void GeodesicSim::initRiftScenario(uint32_t frequency, uint32_t seed) {
     timeMa_ = 0.0f;
     stepCount_ = 0;
     autoSeaLevelShift_ = 0.0f;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
+    enableAutoSplit_ = false;
+    hotspots_.clear();
     mesh_.build(frequency, 512, 256);
     rebuildStaticClimateLuts();
 
@@ -349,6 +418,10 @@ void GeodesicSim::initLakeBasinScenario(uint32_t frequency, uint32_t seed) {
     timeMa_ = 0.0f;
     stepCount_ = 0;
     autoSeaLevelShift_ = 0.0f;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
+    enableAutoSplit_ = false;
+    hotspots_.clear();
     mesh_.build(frequency, 512, 256);
     rebuildStaticClimateLuts();
 
@@ -426,7 +499,92 @@ void GeodesicSim::updateOpenOceanMask(float seaLevel) {
     }
 }
 
+void GeodesicSim::trySplitPlate(float dtGeo) {
+    if (plates_.size() >= 32u) return;
+    splitAccumMa_ += dtGeo * 0.5f;
+    if (splitAccumMa_ < 18.0f) return;
+    splitAccumMa_ = 0.0f;
+
+    const uint32_t N = mesh_.cellCount();
+    const uint32_t numP = uint32_t(plates_.size());
+    std::vector<uint32_t> contCount(numP, 0u);
+    std::vector<uint32_t> totalCount(numP, 0u);
+    std::vector<Vec3d> centroid(numP, { 0.0f, 0.0f, 0.0f });
+
+    for (uint32_t i = 0; i < N; ++i) {
+        uint16_t pid = curr_[i].plateId;
+        if (pid < numP) {
+            totalCount[pid]++;
+            if (curr_[i].contThick >= 12.0f) contCount[pid]++;
+            const Vec3d& p = mesh_.pos(i);
+            centroid[pid].x += p.x;
+            centroid[pid].y += p.y;
+            centroid[pid].z += p.z;
+        }
+    }
+
+    // Pick largest continental plate (fallback to largest overall plate)
+    uint32_t bestP = 0u;
+    uint32_t bestScore = 0u;
+    for (uint32_t p = 0; p < numP; ++p) {
+        uint32_t score = (contCount[p] >= 25u) ? (contCount[p] * 4u + totalCount[p]) : totalCount[p];
+        if (score > bestScore && totalCount[p] >= 60u) {
+            bestScore = score;
+            bestP = p;
+        }
+    }
+    if (bestScore < 60u) return;
+
+    Vec3d center = normG(centroid[bestP]);
+    Vec3d refUp = (std::fabs(center.y) < 0.85f) ? Vec3d{ 0.0f, 1.0f, 0.0f } : Vec3d{ 1.0f, 0.0f, 0.0f };
+    Vec3d t1 = normG(crossG(center, refUp));
+    Vec3d t2 = normG(crossG(center, t1));
+    float angle = float(splitCount_) * 1.17f + float(seed_ % 97u) * 0.064f;
+    Vec3d nSplit = normG({ t1.x * std::cos(angle) + t2.x * std::sin(angle),
+                           t1.y * std::cos(angle) + t2.y * std::sin(angle),
+                           t1.z * std::cos(angle) + t2.z * std::sin(angle) });
+
+    // Create diverging Euler poles perpendicular to split plane
+    Vec3d divAxis = normG(crossG(center, nSplit));
+    GeodesicPlate parent = plates_[bestP];
+    GeodesicPlate child = parent;
+    uint16_t childPid = uint16_t(plates_.size());
+    float kick = 0.055f;
+    plates_[bestP].omega = { parent.omega.x - divAxis.x * kick, parent.omega.y - divAxis.y * kick, parent.omega.z - divAxis.z * kick };
+    child.omega = { parent.omega.x + divAxis.x * kick, parent.omega.y + divAxis.y * kick, parent.omega.z + divAxis.z * kick };
+    child.seedDir = normG({ center.x + nSplit.x * 0.18f, center.y + nSplit.y * 0.18f, center.z + nSplit.z * 0.18f });
+    hsvRgb(float(childPid) / 32.0f + 0.11f, 0.48f, 0.72f, child.r, child.g, child.b);
+
+    uint32_t moved = 0u;
+    for (uint32_t i = 0; i < N; ++i) {
+        GeodesicCellState& c = curr_[i];
+        if (c.plateId != bestP) continue;
+        const Vec3d& p = mesh_.pos(i);
+        float wobble = (fbmSphere(p, 5.5f, seed_ + 2719u + splitCount_ * 37u, 2) - 0.5f) * 0.16f;
+        float side = dotG(p, nSplit) + wobble;
+        if (side > 0.0f) {
+            c.plateId = childPid;
+            ++moved;
+        }
+        if (std::fabs(side) < 0.085f && dotG(p, center) > 0.15f) {
+            c.riftIntensity = std::max(c.riftIntensity, 0.85f);
+            c.mantleHeat = clampG(c.mantleHeat + 0.35f, 0.0f, 1.35f);
+            c.magma = clampG(c.magma + 0.45f, 0.0f, 1.4f);
+        }
+    }
+    if (moved >= 15u) {
+        plates_.push_back(child);
+        ++splitCount_;
+    } else {
+        plates_[bestP].omega = parent.omega;
+    }
+}
+
 void GeodesicSim::stepTectonics(float dtGeo, float tectScale) {
+    if (enableAutoSplit_ && tectScale > 0.05f) {
+        trySplitPlate(dtGeo);
+    }
+
     const uint32_t N = mesh_.cellCount();
     const float dt = dtGeo * tectScale;
     const float spacing = mesh_.avgCellSpacingRad();
@@ -531,9 +689,13 @@ void GeodesicSim::stepTectonics(float dtGeo, float tectScale) {
         }
 
         const bool amCont = (out.contThick >= 12.0f);
+        const bool isMolten = (out.lithoTemp > 0.52f);
         out.oceanAge = clampG(out.oceanAge + dt * 0.015f, 0.0f, 1.0f);
-        out.mantleHeat = std::max(0.18f, out.mantleHeat - dt * 0.010f);
-        out.magma *= std::exp(-dt * 0.85f);
+        float heatCool = isMolten ? 0.14f : 0.010f;
+        float lithoCool = isMolten ? 0.42f : 0.025f;
+        out.mantleHeat = std::max(0.18f, out.mantleHeat - dtGeo * heatCool);
+        out.lithoTemp = std::max(0.22f, out.lithoTemp - dtGeo * lithoCool);
+        out.magma *= std::exp(-dtGeo * (isMolten ? 1.35f : 0.85f));
         out.stress *= std::exp(-dt * 0.70f);
         out.upliftSubduct *= std::exp(-dt * 0.55f);
 
@@ -583,8 +745,8 @@ void GeodesicSim::stepTectonics(float dtGeo, float tectScale) {
             out.riftIntensity = std::max(0.0f, out.riftIntensity - dt * 0.05f);
         }
 
-        // Mantle plume / oceanic plateau genesis (nucleates buoyant crust away from active spreading rifts!)
-        if (out.mantleHeat > 0.78f && out.contThick < 18.0f && out.riftIntensity < 0.12f && maxDiv < 0.05f) {
+        // Mantle plume / oceanic plateau genesis (nucleates buoyant crust once lithosphere cools past molten!)
+        if (out.lithoTemp < 0.68f && out.mantleHeat > 0.78f && out.contThick < 18.0f && out.riftIntensity < 0.12f && maxDiv < 0.05f) {
             out.contThick = clampG(out.contThick + (out.mantleHeat - 0.72f) * dt * 2.1f, 0.0f, 28.0f);
             out.magma = clampG(out.magma + dt * 0.25f, 0.0f, 1.3f);
         }
@@ -627,6 +789,25 @@ void GeodesicSim::stepTectonics(float dtGeo, float tectScale) {
 
 void GeodesicSim::stepIsostasyAndRebound(float dtGeo, float seaLevel, bool riftLabOnly) {
     const uint32_t N = mesh_.cellCount();
+
+    // Precompute drifting 3D unit directions for the 8 deterministic oceanic hotspots
+    Vec3d hsDirs[8]{};
+    const size_t hsCount = std::min<size_t>(hotspots_.size(), 8u);
+    for (size_t h = 0; h < hsCount; ++h) {
+        const auto& hs = hotspots_[h];
+        float ang = hs.driftRate * timeMa_;
+        float ca = std::cos(ang), sa = std::sin(ang);
+        Vec3d k = hs.driftAxis;
+        Vec3d v = hs.dir;
+        Vec3d kv = crossG(k, v);
+        float kd = dotG(k, v);
+        hsDirs[h] = normG({
+            v.x * ca + kv.x * sa + k.x * kd * (1.0f - ca),
+            v.y * ca + kv.y * sa + k.y * kd * (1.0f - ca),
+            v.z * ca + kv.z * sa + k.z * kd * (1.0f - ca)
+        });
+    }
+
     for (uint32_t i = 0; i < N; ++i) {
         const GeodesicCellState& c = curr_[i];
         GeodesicCellState out = c;
@@ -636,7 +817,33 @@ void GeodesicSim::stepIsostasyAndRebound(float dtGeo, float seaLevel, bool riftL
         uint8_t cnt = mesh_.neighborCount(i);
         for (uint8_t k = 0; k < cnt; ++k) avgCont += curr_[mesh_.neighbor(i, k)].contThick;
         if (cnt > 0) avgCont /= float(cnt);
-        out.contThick = mixG(c.contThick, avgCont, clampG(dtGeo * 0.05f, 0.0f, 0.08f));
+        out.contThick = mixG(c.contThick, avgCont, clampG(dtGeo * 0.045f, 0.0f, 0.08f));
+
+        // 8 deterministic drifting oceanic mantle plumes -> permanent buoyant volcanic islands & chains!
+        float plumeBoost = 0.0f;
+        if (!riftLabOnly && hsCount > 0) {
+            const Vec3d& pos = mesh_.pos(i);
+            for (size_t h = 0; h < hsCount; ++h) {
+                float d = clampG(dotG(pos, hsDirs[h]), -1.0f, 1.0f);
+                float cosRad = std::cos(hotspots_[h].radiusRad);
+                if (d > cosRad) {
+                    float t = smoothstepG(cosRad, 1.0f, d) * hotspots_[h].strength;
+                    plumeBoost = std::max(plumeBoost, t);
+                }
+            }
+            if (plumeBoost > 0.02f) {
+                out.magma = clampG(out.magma + plumeBoost * dtGeo * 1.45f, 0.0f, 1.5f);
+                out.mantleHeat = clampG(out.mantleHeat + plumeBoost * dtGeo * 0.55f, 0.0f, 1.35f);
+                if (out.lithoTemp < 0.72f) {
+                    // Build permanent buoyant volcanic crust (22..34 km) so islands stay emergent & form chains!
+                    out.contThick = clampG(out.contThick + plumeBoost * dtGeo * 5.8f, 0.0f, 34.0f);
+                    if (out.contThick >= 12.0f) {
+                        out.isHotspotCrust = 1;
+                    }
+                    out.oceanThick = std::max(0.0f, out.oceanThick - plumeBoost * dtGeo * 1.2f);
+                }
+            }
+        }
 
         // Deep basin sediment lithification -> accretes into stable granite crust
         if (out.sediment > 2.2f) {
@@ -645,7 +852,7 @@ void GeodesicSim::stepIsostasyAndRebound(float dtGeo, float seaLevel, bool riftL
             out.contThick = clampG(out.contThick + lith * 0.85f, 0.0f, 76.0f);
         }
 
-        float targetBedrock = bedrockFromCrust(out);
+        float targetBedrock = bedrockFromCrust(out) + plumeBoost * 1.65f;
         out.bedrock = mixG(c.bedrock, targetBedrock, clampG(dtGeo * 0.35f, 0.0f, 0.45f));
 
         // Viscoelastic Glacial Isostatic Pressure & Post-Glacial Rebound!
@@ -687,8 +894,11 @@ void GeodesicSim::stepClimateAndHydro(float dtGeo, const ClimateParams& climate,
 
         float insol = climate.solarLuminosity * lutInsolBase_[i];
         float iceAlbedo = c.iceThick * (isOcean ? 6.5f : 10.0f);
-        float targetT = clampG(insol * 51.0f - 18.0f + co2Boost - iceAlbedo - std::max(0.0f, relE) * 6.2f + c.magma * 3.2f, -65.0f, 55.0f);
-        out.tempC = mixG(c.tempC, targetT, clampG(dtGeo * 0.45f, 0.0f, 0.65f));
+        float baseT = insol * 51.0f - 18.0f + co2Boost - iceAlbedo - std::max(0.0f, relE) * 6.2f + c.magma * 3.2f;
+        float hadeanHeat = smoothstepG(0.45f, 0.90f, c.lithoTemp) * 210.0f;
+        float targetT = clampG(baseT + hadeanHeat, -65.0f, 320.0f);
+        float tempMix = (c.tempC > 58.0f) ? clampG(dtGeo * 0.85f, 0.0f, 0.72f) : clampG(dtGeo * 0.45f, 0.0f, 0.65f);
+        out.tempC = mixG(c.tempC, targetT, tempMix);
 
         // Topographic orographic rainfall using baked prevailing wind vectors + isotropic neighbor slopes
         float wE = lutPrevailWindE_[i], wN = lutPrevailWindN_[i];
@@ -706,11 +916,24 @@ void GeodesicSim::stepClimateAndHydro(float dtGeo, const ClimateParams& climate,
         if (cnt > 0) avgN /= float(cnt);
         float oro = std::max(0.0f, wE * gradE + wN * gradN) * 0.45f;
         float shadow = std::max(0.0f, -(wE * gradE + wN * gradN)) * 0.25f;
-        float targetP = clampG(lutBeltMoist_[i] + oro - shadow + (isOcean ? 0.14f : 0.0f), 0.04f, 1.0f);
-        out.precip = mixG(c.precip, targetP, clampG(dtGeo * 0.4f, 0.0f, 0.6f));
+        float normalP = clampG(lutBeltMoist_[i] + oro - shadow + (isOcean ? 0.14f : 0.0f), 0.04f, 1.0f);
 
-        // Ice sheet mass balance (grows below 0C, melts rapidly above 0C)
-        if (!isOcean) {
+        // Hadean steam aloft above 100C -> heavy deluge condensation rain between 100C and 35C!
+        if (out.tempC > 100.0f) {
+            out.steamMoist = clampG(mixG(c.steamMoist, 1.05f, 0.15f), 0.85f, 1.30f);
+            out.precip = 0.0f;
+        } else {
+            float delugeBand = smoothstepG(100.0f, 68.0f, out.tempC) * smoothstepG(32.0f, 52.0f, out.tempC);
+            float deluge = delugeBand * std::max(0.0f, c.steamMoist - 0.35f) * 1.15f;
+            float targetP = clampG(std::max(normalP, normalP * 0.45f + deluge), 0.04f, 1.0f);
+            out.precip = mixG(c.precip, targetP, clampG(dtGeo * 0.55f, 0.0f, 0.72f));
+            out.steamMoist = mixG(c.steamMoist, normalP, clampG(dtGeo * (delugeBand > 0.05f ? 0.24f : 0.18f), 0.0f, 0.45f));
+        }
+
+        // Ice sheet mass balance (melts completely above 55C; grows below 0C)
+        if (out.tempC > 55.0f) {
+            out.iceThick = 0.0f;
+        } else if (!isOcean) {
             if (out.tempC < 0.0f) {
                 float acc = smoothstepG(0.0f, -12.0f, out.tempC) * (0.25f + 0.75f * out.precip) * dtGeo * 0.55f;
                 out.iceThick = clampG(c.iceThick + acc, 0.0f, 1.0f);
@@ -726,7 +949,7 @@ void GeodesicSim::stepClimateAndHydro(float dtGeo, const ClimateParams& climate,
 
         // River accumulation (rain + meltwater + upstream neighbor inflow!)
         float inflow = 0.0f;
-        if (!isOcean) {
+        if (!isOcean && out.tempC < 100.0f) {
             for (uint8_t k = 0; k < cnt; ++k) {
                 uint32_t nb = mesh_.neighbor(i, k);
                 float nSurf = curr_[nb].elev + curr_[nb].lakeDepth;
@@ -738,18 +961,21 @@ void GeodesicSim::stepClimateAndHydro(float dtGeo, const ClimateParams& climate,
         }
         float meltwater = c.iceThick * smoothstepG(-2.0f, 8.0f, out.tempC) * 0.45f;
         float runoffSeed = out.precip * 0.26f + meltwater;
-        out.riverFlow = (!isOcean)
+        out.riverFlow = (!isOcean && out.tempC < 100.0f)
             ? mixG(c.riverFlow, clampG(runoffSeed + inflow * 0.88f, 0.0f, 2.2f), clampG(dtGeo * 0.5f, 0.0f, 0.6f))
             : 0.0f;
-        out.wetness = (!isOcean)
+        out.wetness = (!isOcean && out.tempC < 100.0f)
             ? clampG(out.precip * 0.62f + out.riverFlow * 0.45f + (c.lakeDepth > 0.03f ? 0.4f : 0.0f), 0.0f, 1.0f)
             : 0.0f;
 
         // Differential rock/sediment erosion + glacial U-valley carving + LOWSTAND shelf incision!
-        if (climate.erosionRate > 0.001f && !isOcean) {
+        if (climate.erosionRate > 0.001f && !isOcean && out.tempC < 110.0f) {
             float slope = std::hypot(gradE, gradN) * 0.25f;
             float sedFrac = clampG(c.sediment / std::max(0.35f, c.sediment + c.contThick * 0.15f), 0.0f, 1.0f);
             float erod = mixG(0.55f, 1.65f, sedFrac); // Crystalline mountains resist erosion!
+            if (c.contThick >= 12.0f && c.contThick <= 30.0f && c.sediment < 0.6f) {
+                erod *= 0.62f; // Basaltic mid-ocean volcanic islands resist rapid erosion!
+            }
             float stepE = std::min(0.12f, dtGeo * climate.erosionRate * 0.25f);
             float cut = (slope * (0.25f + out.precip * 0.6f + out.riverFlow * 0.75f) * erod + out.iceThick * 0.16f) * stepE;
 
@@ -823,7 +1049,7 @@ void GeodesicSim::stepLakesAndEvaporites(float dtGeo, float seaLevel) {
     //         route overflow out the spillway as rivers, and precipitate evaporite salt pans when arid!
     for (uint32_t i = 0; i < N; ++i) {
         GeodesicCellState& c = curr_[i];
-        if (c.isOpenOcean == 1) {
+        if (c.isOpenOcean == 1 || c.tempC > 95.0f) {
             c.lakeDepth = 0.0f;
             c.evaporite *= 0.90f;
             continue;
@@ -872,9 +1098,10 @@ void GeodesicSim::stepLakesAndEvaporites(float dtGeo, float seaLevel) {
 
 void GeodesicSim::computeMetrics(float seaLevel, float autoShift) {
     const uint32_t N = mesh_.cellCount();
-    double contA = 0.0, landA = 0.0, oceanA = 0.0, lakeA = 0.0, lakeSubA = 0.0, evapA = 0.0, iceA = 0.0, riftA = 0.0;
-    double tSum = 0.0, rebSum = 0.0, rebCnt = 0.0;
+    double contA = 0.0, landA = 0.0, oceanA = 0.0, lakeA = 0.0, lakeSubA = 0.0, evapA = 0.0, iceA = 0.0, riftA = 0.0, magmaA = 0.0;
+    double tSum = 0.0, pSum = 0.0, rebSum = 0.0, rebCnt = 0.0;
     float maxP = -20.0f, minT = 20.0f;
+    uint32_t hsIslands = 0u;
 
     double npVar = 0.0, npCnt = 0.0;
     double spVar = 0.0, spCnt = 0.0;
@@ -884,6 +1111,8 @@ void GeodesicSim::computeMetrics(float seaLevel, float autoShift) {
         double a = double(mesh_.area(i));
         float relE = c.elev - seaLevel;
         if (c.contThick >= 12.0f) contA += a;
+        if (c.isHotspotCrust == 1 && c.elev > seaLevel) ++hsIslands;
+        if (c.magma > 0.35f) magmaA += a;
         if (c.isOpenOcean == 1) oceanA += a;
         else if (c.lakeDepth > 0.03f) {
             lakeA += a;
@@ -896,6 +1125,7 @@ void GeodesicSim::computeMetrics(float seaLevel, float autoShift) {
         if (c.oceanAge < 0.14f && c.contThick < 6.0f) riftA += a;
 
         tSum += a * double(c.tempC);
+        pSum += a * double(c.precip);
         if (std::fabs(c.reboundRate) > 1e-4f) {
             rebSum += a * double(c.reboundRate);
             rebCnt += a;
@@ -926,13 +1156,17 @@ void GeodesicSim::computeMetrics(float seaLevel, float autoShift) {
     metrics_.lakeBelowSeaFrac = float(lakeSubA);
     metrics_.evaporiteFrac = float(evapA);
     metrics_.iceFrac = float(iceA);
+    metrics_.magmaFrac = float(magmaA);
     metrics_.meanTempC = float(tSum);
+    metrics_.meanPrecip = float(pSum);
     metrics_.meanReboundRate = (rebCnt > 0.0) ? float(rebSum / rebCnt) : 0.0f;
     metrics_.maxPeakKm = maxP;
     metrics_.maxTrenchKm = minT;
     metrics_.activeRiftFrac = float(riftA);
     metrics_.northPolarRough = (npCnt > 0.0) ? float(npVar / npCnt) : 0.0f;
     metrics_.southPolarRough = (spCnt > 0.0) ? float(spVar / spCnt) : 0.0f;
+    metrics_.plateCount = uint32_t(plates_.size());
+    metrics_.hotspotIslandCount = hsIslands;
 }
 
 void GeodesicSim::step(float dtGeo, const ClimateParams& climate, bool riftLabOnly) {

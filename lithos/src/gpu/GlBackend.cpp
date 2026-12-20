@@ -588,6 +588,9 @@ bool GlBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const Clim
 }
 
 void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
+    worldSeed_ = seed;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
     const bool useBp = (blueprint_ != nullptr && blueprint_->active && blueprint_->numPlates() > 0);
     if (useBp) {
         numPlates_ = std::min(blueprint_->numPlates(), kMaxPlates);
@@ -783,7 +786,60 @@ void GlBackend::applyBrushPass(const SimUniforms& uniforms) {
 }
 
 void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
-    uploadSimUniforms(uniforms);
+    SimUniforms stepU = uniforms;
+    const float dtEff = uniforms.dtGeo * uniforms.tectonicScale;
+    if (dtEff > 1e-6f && numPlates_ < kMaxPlates && !plates_.empty()) {
+        splitAccumMa_ += dtEff;
+        if (splitAccumMa_ >= 18.0f) {
+            splitAccumMa_ = 0.0f;
+            // Pick a continental plate cyclically to break apart along a curved great-circle rift
+            uint32_t parentPid = numPlates_;
+            for (uint32_t attempt = 0; attempt < numPlates_; ++attempt) {
+                uint32_t cand = (splitCount_ * 5u + attempt) % numPlates_;
+                if (plates_[cand].isContinental > 0.5f) {
+                    parentPid = cand;
+                    break;
+                }
+            }
+            if (parentPid < numPlates_) {
+                uint32_t childPid = numPlates_++;
+                uint32_t sh = worldSeed_ ^ ((splitCount_ + 1u) * 0x9E3779B9u) ^ (parentPid * 0x85EBCA6Bu);
+                float ang = float(sh & 0xFFFFu) / 65535.0f * 6.2831853f;
+                float nU = std::cos(ang);
+                float nV = std::sin(ang);
+                const GpuPlate& par = plates_[parentPid];
+                GpuPlate& ch = plates_[childPid];
+                ch = par;
+                ch.seedU = std::fmod(par.seedU + nU * 0.065f + 1.0f, 1.0f);
+                ch.seedV = std::clamp(par.seedV + nV * 0.065f, 0.08f, 0.92f);
+                float divSpd = 0.014f;
+                ch.velU = par.velU + nU * divSpd * 0.5f;
+                ch.velV = par.velV + nV * divSpd * 0.5f;
+                plates_[parentPid].velU -= nU * divSpd * 0.5f;
+                plates_[parentPid].velV -= nV * divSpd * 0.5f;
+                float hue = std::fmod(float(childPid) * 0.6180339f + 0.11f, 1.0f);
+                hsvToRgbGl(hue, 0.50f, 0.74f, ch.colorR, ch.colorG, ch.colorB);
+
+                gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
+                gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
+
+                stepU.numPlates = numPlates_;
+                stepU.brushU = par.seedU;
+                stepU.brushV = par.seedV;
+                stepU.brushRadius = nU;
+                stepU.brushStrength = nV;
+                stepU.brushTool = parentPid;
+                stepU.brushActive = 0xB17E0001u;
+                float childF = 0.0f;
+                std::memcpy(&childF, &childPid, sizeof(childF));
+                stepU.windDirU = childF;
+                stepU.windDirV = float(sh & 0x0FFFu);
+                ++splitCount_;
+            }
+        }
+    }
+
+    uploadSimUniforms(stepU);
 
     // Stage 1: Spherical tectonics advection -> writes candidate plate ID to plateScratch_
     gl_.UseProgram(progTectonics_);

@@ -411,7 +411,15 @@ void main() {
             vec3 lakeCol = mix(vec3(0.11, 0.42, 0.62), vec3(0.06, 0.24, 0.44), lFrac);
             lRelief = mix(lRelief, lakeCol * (0.82 + 0.24 * ndl), clamp(0.45 + 0.48 * lFrac, 0.0, 0.94));
         }
-        lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.42 * flicker;
+        lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.48 * flicker;
+        // Hadean Magma Earth cooling transition: dark basaltic scum veined with incandescent lava
+        float molten = smoothstep(0.56, 0.94, mantle.y) * clamp(0.45 + 0.55 * (1.0 - smoothstep(10.0, 34.0, crust.x)), 0.0, 1.0);
+        if (molten > 0.02) {
+            float vein = smoothstep(0.36, 0.78, max(tectS.w, mantle.x * 0.78));
+            vec3 basaltScum = mix(vec3(0.10, 0.08, 0.09), vec3(0.24, 0.12, 0.08), vein) * (0.72 + 0.35 * ndl);
+            vec3 magmaOcean = mix(basaltScum, lavaCol * flicker, vein * 0.92);
+            lRelief = mix(lRelief, magmaOcean, molten * 0.92);
+        }
 
         // Ocean mist removed — render only strong convective storm cores when Clouds toggle is enabled
         if (u.toggles0.y > 0.5) {

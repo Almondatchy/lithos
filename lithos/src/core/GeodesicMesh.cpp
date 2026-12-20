@@ -229,9 +229,16 @@ void GeodesicMesh::build(uint32_t frequency, uint32_t lutW, uint32_t lutH) {
             spacingSum += double(len);
             ++spacingCnt;
         }
-        std::sort(sorted.begin(), sorted.begin() + c, [](const SortNb& a, const SortNb& b) {
-            return a.angle < b.angle;
-        });
+        const uint8_t cnt = (c <= kMaxNeighbors) ? c : uint8_t(kMaxNeighbors);
+        for (uint8_t a = 1; a < cnt; ++a) {
+            SortNb key = sorted[a];
+            uint8_t b = a;
+            while (b > 0 && key.angle < sorted[b - 1].angle) {
+                sorted[b] = sorted[b - 1];
+                --b;
+            }
+            sorted[b] = key;
+        }
 
         for (uint8_t k = 0; k < c; ++k) {
             size_t slot = size_t(i) * kMaxNeighbors + k;

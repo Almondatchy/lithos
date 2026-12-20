@@ -887,8 +887,10 @@ int main(int /*argc*/, char** /*argv*/) {
             backend->pollCursorTelemetry();
             backend->pollPlanetVitals();
         }
+        PlanetVitals hudVitals = backend->vitals();
+        hudVitals.seaLevelShiftKm = autoSeaLevelShift;
         hud.buildAndHandle(backend->hudCanvas(), viewW, viewH, hudState,
-                           backend->telemetry(), backend->vitals(), history);
+                           backend->telemetry(), hudVitals, history);
         syncTextInput(hudState.config.open && !hudState.help.open && !hudState.eraModal.open &&
                       hudState.config.focusedField != TextFieldId::None);
 
@@ -1182,13 +1184,13 @@ int main(int /*argc*/, char** /*argv*/) {
             saveAppSettings(settings);
         }
         // Automatic coupled glacio-eustatic sea level from integrated land-ice volume
-        if (!hudState.toggles.riftLabMode && hudState.vitals.valid) {
-            float targetShift = std::clamp(0.14f - hudState.vitals.landIceFraction * 2.2f, -0.85f, 0.35f);
+        const PlanetVitals& pvSea = backend->vitals();
+        if (!hudState.toggles.riftLabMode && pvSea.valid) {
+            float targetShift = std::clamp(0.14f - pvSea.landIceFraction * 2.2f, -0.85f, 0.35f);
             autoSeaLevelShift += (targetShift - autoSeaLevelShift) * 0.04f;
         } else if (hudState.toggles.riftLabMode) {
             autoSeaLevelShift = 0.0f;
         }
-        hudState.vitals.seaLevelShiftKm = autoSeaLevelShift;
         simU.seaLevelOffset = hudState.climate.seaLevelOffset + autoSeaLevelShift;
         simU.erosionRate = hudState.toggles.riftLabMode ? 0.15f : hudState.climate.erosionRate;
         simU.tectonicScale = hudState.climate.tectonicScale;
@@ -1294,7 +1296,7 @@ int main(int /*argc*/, char** /*argv*/) {
             sample.timeMa = timeMa;
             sample.meanTempC = pv.meanTempC;
             sample.co2Ratio = hudState.climate.greenhouseCO2;
-            sample.seaLevelKm = hudState.climate.seaLevelOffset;
+            sample.seaLevelKm = hudState.climate.seaLevelOffset + autoSeaLevelShift;
             sample.landPct = pv.landFraction * 100.0f;
             sample.icePct = (pv.seaIceFraction + pv.landIceFraction) * 100.0f;
             sample.floraPct = pv.floraFraction * 100.0f;

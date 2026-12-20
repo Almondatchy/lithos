@@ -755,6 +755,39 @@ float hash21(vec2 p, uint seed) {
     return float((h ^ (h >> 16)) & 0xFFFFu) / 65535.0;
 }
 
+vec3 uvToSphere(vec2 uv) {
+    float lon = (uv.x - 0.5) * 2.0 * PI;
+    float lat = (0.5 - uv.y) * PI;
+    float cl = cos(lat);
+    return vec3(cl * sin(lon), sin(lat), cl * cos(lon));
+}
+
+vec2 sphereToUV(vec3 p) {
+    p = normalize(p);
+    float lon = atan(p.x, p.z);
+    float lat = asin(clamp(p.y, -1.0, 1.0));
+    float u = fract(lon / (2.0 * PI) + 0.5 + 10.0);
+    float v = clamp(0.5 - lat / PI, 0.0005, 0.9995);
+    return vec2(u, v);
+}
+
+vec3 plateOmega(Plate pl) {
+    float lon = (pl.seedVel.x - 0.5) * 2.0 * PI;
+    float lat = (0.5 - pl.seedVel.y) * PI;
+    float cl = cos(lat), sl = sin(lat), cn = cos(lon), sn = sin(lon);
+    vec3 ps = vec3(cl * sn, sl, cl * cn);
+    vec3 eEast = vec3(cn, 0.0, -sn);
+    vec3 eNorth = vec3(-sl * sn, cl, -sl * cn);
+    vec3 vs = eEast * (pl.seedVel.z * 2.0 * cl) + eNorth * (-pl.seedVel.w);
+    return cross(ps, vs);
+}
+
+float organicSplitNoise(vec3 p, float seedF) {
+    float a = sin(p.x * 5.2 + p.y * 3.1 + seedF * 0.017) * cos(p.z * 4.7 - p.x * 2.3 + seedF * 0.029);
+    float b = sin(p.y * 9.3 - p.z * 6.4 + seedF * 0.043) * cos(p.x * 8.1 + p.z * 5.2 + seedF * 0.061);
+    return a * 0.14 + b * 0.065;
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -762,31 +795,33 @@ void main() {
     if (gid.x >= W || gid.y >= H) return;
 
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    vec3 p3 = uvToSphere(uv);
     float dtGeo = u.timeInfo.x * u.climate1.y;
-    float sLat = (uv.y - 0.5) * PI;
-    float cosLat = max(0.32, cos(sLat));
-    float invCosLat = 1.0 / cosLat;
-    float poleFade = smoothstep(0.0, 0.10, uv.y) * smoothstep(1.0, 0.90, uv.y);
-    float maxStepUV = 0.72 / float(max(64, H));
+    float pxArcRad = PI / float(max(64, H));
 
     vec4 tectC = imageLoad(inTectonic, gid);
     uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
     Plate myPlate = plateBuf.plates[pid];
 
-    vec2 vel = myPlate.seedVel.zw;
-    float dispU = clamp(vel.x * dtGeo * 0.24 * invCosLat * poleFade, -maxStepUV * 1.4, maxStepUV * 1.4);
-    float dispV = clamp(vel.y * dtGeo * 0.24 * poleFade, -maxStepUV, maxStepUV);
-    vec2 srcUV = wrapSphereUV(vec2(uv.x - dispU, uv.y - dispV));
+    vec3 omSelf = plateOmega(myPlate);
+    vec3 vSelf = cross(omSelf, p3);
+    float vSelfLen = length(vSelf);
+    bool pulse = (dtGeo > 1e-6 && myPlate.phys.w > 0.5 && vSelfLen > 1e-7);
+    float rotAng = pulse ? (1.02 * pxArcRad) : 0.0;
+    vec3 pSrc = pulse ? normalize(p3 - vSelf * (rotAng / vSelfLen)) : p3;
+    vec2 srcUV = pulse ? sphereToUV(pSrc) : uv;
 
     vec4 curCrust = imageLoad(inCrust, gid);
-    vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : curCrust;
-    vec4 mant  = (dtGeo > 1e-6) ? fetchBilinearMantle(srcUV, W, H) : imageLoad(inMantle, gid);
+    vec4 curMant  = imageLoad(inMantle, gid);
+    vec4 crust = pulse ? fetchBilinearCrust(srcUV, W, H) : curCrust;
+    vec4 mant  = pulse ? fetchBilinearMantle(srcUV, W, H) : curMant;
 
-    ivec2 srcCoord = wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H);
+    ivec2 srcCoord = pulse ? wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H) : gid;
     float srcPidF = imageLoad(inTectonic, srcCoord).x;
     uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
     vec4 srcCrust = imageLoad(inCrust, srcCoord);
-    // Zero-VRAM automatic plate breakaway along curved great-circle fracture (magic tag 0xB17E0001u)
+
+    // Zero-VRAM automatic plate breakaway along curved 3D organic fracture (magic tag 0xB17E0001u)
     uint splitTag = floatBitsToUint(u.brush1.y);
     bool splitActive = (dtGeo > 1e-6 && splitTag == 0xB17E0001u);
     uint splitParent = floatBitsToUint(u.brush1.x);
@@ -797,36 +832,43 @@ void main() {
     uint newPid = pid;
     bool riftGap = false;
     bool onSplitSeam = false;
+    bool justSplit = false;
     if (splitActive && pid == splitParent && splitChild < u.gridInfo.z) {
         vec2 sp = u.brush0.xy;
         vec2 sn = u.brush0.zw;
-        float duS = uv.x - sp.x;
-        duS -= floor(duS + 0.5);
-        float dvS = uv.y - sp.y;
-        float wobble = 0.032 * sin((uv.y * 5.0 + splitSeedF * 0.017) * PI)
-                     + 0.018 * sin((uv.x * 6.0 - uv.y * 3.0 + splitSeedF * 0.031) * PI);
-        float side = duS * 2.0 * cosLat * sn.x + dvS * sn.y + wobble;
+        float sLon = (sp.x - 0.5) * 2.0 * PI;
+        float sLat = (0.5 - sp.y) * PI;
+        vec3 sEast = vec3(cos(sLon), 0.0, -sin(sLon));
+        vec3 sNorth = vec3(-sin(sLat) * sin(sLon), cos(sLat), -sin(sLat) * cos(sLon));
+        vec3 splitN3 = normalize(sEast * sn.x + sNorth * (-sn.y));
+        float side = dot(p3, splitN3) + organicSplitNoise(p3, splitSeedF);
         if (side > 0.0) {
             newPid = splitChild;
             newPidF = float(splitChild);
         }
-        if (abs(side) < 0.045) {
+        if (abs(side) < 0.042) {
             onSplitSeam = true;
             riftGap = true;
         }
+        justSplit = true;
     }
-    if (dtGeo > 1e-6 && srcPid != pid) {
+    if (!justSplit && pulse && srcPid != pid) {
         Plate pS = plateBuf.plates[srcPid];
-        vec2 back = vec2(-dispU * cosLat * 2.0, -dispV);
+        vec3 back = pSrc - p3;
         float bl = length(back);
-        vec2 bDir = (bl > 1e-6) ? (back / bl) : vec2(0.0);
-        float sepVel = dot(pS.seedVel.zw - myPlate.seedVel.zw, bDir);
+        vec3 bDir = (bl > 1e-6) ? (back / bl) : vec3(0.0);
+        vec3 vSrc = cross(plateOmega(pS), p3);
+        // Fixed sign: +sepVel means diverging rift; -sepVel means converging collision!
+        float sepVel = dot(vSrc - vSelf, bDir);
         bool selfCont = (curCrust.x >= 10.0);
         bool srcCont  = (srcCrust.x >= 10.0);
-        if (sepVel < -0.002) {
+        if (sepVel > 0.0015) {
             riftGap = true;
+            crust = curCrust;
+            mant = curMant;
         } else if (selfCont && !srcCont) {
             crust = curCrust;
+            mant = curMant;
             newPidF = tectC.x;
             newPid = pid;
         } else {
@@ -835,12 +877,13 @@ void main() {
         }
     }
     Plate pA = plateBuf.plates[newPid];
+    vec3 vA = cross(plateOmega(pA), p3);
 
     float maxConv = 0.0, maxDiv = 0.0, maxShear = 0.0;
     bool isBoundary = false, subductingHere = false, bothContinental = false;
     const ivec2 offs[8] = ivec2[8](
-        ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2),
-        ivec2(2, 2), ivec2(-2, 2), ivec2(2, -2), ivec2(-2, -2)
+        ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+        ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
     );
 
     for (int i = 0; i < 8; ++i) {
@@ -849,10 +892,14 @@ void main() {
         if (nbPid != newPid) {
             isBoundary = true;
             Plate pB = plateBuf.plates[nbPid];
-            vec2 dir = normalize(vec2(float(offs[i].x) * 2.0 * cosLat, float(offs[i].y)));
-            vec2 dv = pA.seedVel.zw - pB.seedVel.zw;
+            vec2 nbUV = (vec2(nb) + 0.5) / vec2(float(W), float(H));
+            vec3 pNb = uvToSphere(nbUV);
+            vec3 dVec = pNb - p3;
+            float dl = max(length(dVec), 1e-5);
+            vec3 dir = dVec / dl;
+            vec3 dv = vA - cross(plateOmega(pB), p3);
             float conv = dot(dv, dir) * 42.0;
-            float shear = abs(dv.x * (-dir.y) + dv.y * dir.x) * 42.0;
+            float shear = length(dv - dir * dot(dv, dir)) * 42.0;
             maxConv = max(maxConv, conv);
             maxDiv = max(maxDiv, -conv);
             maxShear = max(maxShear, shear);
@@ -878,14 +925,14 @@ void main() {
         mant.y = mix(mant.y, 0.24 + 0.54 * clamp(mant.x, 0.0, 1.0), clamp(dtGeo * lithoCool, 0.0, 0.65));
 
         if (riftGap) {
-            float heal = clamp(dtGeo * 1.1 + 0.08, 0.04, 0.35);
+            float heal = clamp(dtGeo * 0.85 + 0.05, 0.04, 0.28);
             if (crust.x < 14.0) {
                 crust.y = clamp(mix(crust.y, 5.1, heal), 3.2, 9.5);
                 mant.z = mix(mant.z, 0.02, heal);
                 float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
                 crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
             } else {
-                crust.x = max(onSplitSeam ? 10.0 : 14.0, crust.x - heal * (onSplitSeam ? 5.2 : 1.6));
+                crust.x = max(onSplitSeam ? 10.0 : 14.0, crust.x - heal * (onSplitSeam ? 5.2 : 1.4));
             }
             mant.x = clamp(mant.x + (onSplitSeam ? 0.45 : 0.08 * dtGeo), 0.0, 1.25);
             magma = clamp(magma + (onSplitSeam ? 0.55 : 0.18 * dtGeo), 0.0, 1.35);
@@ -897,26 +944,26 @@ void main() {
             stress = clamp(stress + (targetStress - stress) * clamp(dtGeo * 2.5, 0.0, 1.0) + maxShear * dtGeo * 0.25, 0.0, 1.4);
             if (maxConv > 0.04) {
                 if (bothContinental) {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * 3.8, 0.0, 76.0);
+                    crust.x = clamp(crust.x + maxConv * dtGeo * 2.2, 0.0, 76.0);
                     uplift = mix(uplift, clamp(maxConv * 0.85, 0.0, 1.35), 0.42);
-                    magma = clamp(magma + maxConv * dtGeo * 0.25, 0.0, 1.2);
+                    magma = clamp(magma + maxConv * dtGeo * 0.22, 0.0, 1.2);
                 } else if (subductingHere) {
-                    crust.w -= maxConv * dtGeo * 0.55;
+                    crust.w -= maxConv * dtGeo * 0.48;
                     mant.z = max(0.0, mant.z - dtGeo * 0.02);
                     uplift = mix(uplift, -clamp(maxConv * 0.72, 0.0, 1.1), 0.4);
                     magma = clamp(magma + maxConv * dtGeo * 0.52, 0.0, 1.25);
                     if (magma > 0.55 && crust.x < 16.0) {
-                        crust.x = clamp(crust.x + maxConv * dtGeo * 1.15, 0.0, 28.0);
+                        crust.x = clamp(crust.x + maxConv * dtGeo * 0.85, 0.0, 28.0);
                     }
                 } else {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * (1.85 + mant.x * 0.75), 0.0, 72.0);
-                    magma = clamp(magma + maxConv * dtGeo * 0.72, 0.0, 1.3);
+                    crust.x = clamp(crust.x + maxConv * dtGeo * (0.95 + mant.x * 0.35), 0.0, 72.0);
+                    magma = clamp(magma + maxConv * dtGeo * 0.62, 0.0, 1.3);
                     uplift = mix(uplift, clamp(maxConv * 0.58, 0.0, 1.15), 0.38);
                 }
             }
             if (maxDiv > 0.04) {
                 if (crust.x > 16.0) {
-                    crust.x = max(12.0, crust.x - maxDiv * dtGeo * 0.85);
+                    crust.x = max(12.0, crust.x - maxDiv * dtGeo * 0.95);
                 } else if (crust.x < 8.0) {
                     crust.y = clamp(mix(crust.y, 4.9, clamp(dtGeo * 1.1, 0.0, 1.0)), 2.8, 10.0);
                     mant.z *= exp(-dtGeo * 2.2);
@@ -1000,6 +1047,7 @@ void main() {
     int ids[8];
     int sameCount = 0;
     int k = 0;
+    int idL = myPid, idR = myPid, idU = myPid, idD = myPid;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
@@ -1007,10 +1055,15 @@ void main() {
             int nb = clamp(int(round(imageLoad(inScratchT, nc).x)), 0, maxPid);
             ids[k++] = nb;
             if (nb == myPid) ++sameCount;
+            if (dx == -1 && dy == 0) idL = nb;
+            if (dx == 1 && dy == 0) idR = nb;
+            if (dx == 0 && dy == -1) idU = nb;
+            if (dx == 0 && dy == 1) idD = nb;
         }
     }
 
-    if (sameCount <= 2) {
+    bool sandwiched = (idL != myPid && idL == idR) || (idU != myPid && idU == idD);
+    if (sameCount <= 3 || sandwiched) {
         int bestId = myPid;
         int bestCnt = 0;
         for (int a = 0; a < 8; ++a) {
@@ -1023,7 +1076,7 @@ void main() {
                 bestId = ids[a];
             }
         }
-        if (bestCnt >= 4 && bestId != myPid) {
+        if (bestId != myPid && (bestCnt >= 5 || (sameCount <= 2 && bestCnt >= 4) || (sandwiched && bestCnt >= 3))) {
             tc.x = float(bestId);
             if (cc.x < 8.0) {
                 cc.y = mix(cc.y, 5.2, 0.20);
@@ -1107,12 +1160,15 @@ void main() {
     vec4 mant  = imageLoad(inMantle, gid);
     float dtGeo = u.timeInfo.x;
 
-    vec4 cAvg = 0.25 * (
+    vec2 uvIso = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float cosLatIso = max(0.22, cos((uvIso.y - 0.5) * PI));
+    float wX = cosLatIso * cosLatIso;
+    vec4 cAvg = (wX * (
         imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)) +
-        imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H))) +
         imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)) +
         imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H))
-    );
+    ) / (2.0 * wX + 2.0);
 
     if (dtGeo > 1e-6) {
         float relax = clamp(dtGeo * 0.045, 0.0, 0.07);
@@ -2734,7 +2790,7 @@ vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
     col = mix(col, vec3(0.48, 0.46, 0.44), smoothstep(2.6, 4.3, elev) * 0.55);
     float snowMask = max(smoothstep(0.26, 0.74, ice), smoothstep(3.7, 5.4, elev) * smoothstep(6.0, -4.0, temp));
     if (bid == 5 || bid == 25) snowMask = max(snowMask, 0.78);
-    float crevasse = 0.95 + 0.05 * sin(uv.x * 160.0 + uv.y * 80.0 + elev * 2.5);
+    float crevasse = 0.97 + 0.03 * sin(elev * 3.1 + seedVar * 4.0);
     col = mix(col, vec3(0.918, 0.949, 0.969) * crevasse, snowMask);
     if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
     if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
@@ -2902,7 +2958,8 @@ void main() {
         int pidU = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(0, -1), W, H), 0).x));
         int pidD = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(0, 1), W, H), 0).x));
         int diffCnt = int(pidL != pid) + int(pidR != pid) + int(pidU != pid) + int(pidD != pid);
-        if (diffCnt >= 1 && diffCnt <= 2 && (pidR != pid || pidD != pid)) {
+        bool sandwiched = (pidL != pid && pidL == pidR) || (pidU != pid && pidU == pidD);
+        if (!sandwiched && diffCnt >= 1 && diffCnt <= 2 && (pidR != pid || pidD != pid)) {
             bEdge = 1.0;
         }
     }
@@ -2913,7 +2970,18 @@ void main() {
 
     vec3 color = vec3(0.0);
     if (needRelief) {
-        float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
+        // Smooth seamless periodic value noise (eliminates 256x256 square checkerboard tiles!)
+        vec2 np = vec2(uv.x * 96.0, uv.y * 48.0);
+        vec2 ni = floor(np);
+        vec2 nf = fract(np);
+        nf = nf * nf * (3.0 - 2.0 * nf);
+        float nx0 = mod(ni.x, 96.0);
+        float nx1 = mod(ni.x + 1.0, 96.0);
+        float h00 = fract(sin(dot(vec2(nx0, ni.y), vec2(12.9898, 78.233))) * 43758.5453);
+        float h10 = fract(sin(dot(vec2(nx1, ni.y), vec2(12.9898, 78.233))) * 43758.5453);
+        float h01 = fract(sin(dot(vec2(nx0, ni.y + 1.0), vec2(12.9898, 78.233))) * 43758.5453);
+        float h11 = fract(sin(dot(vec2(nx1, ni.y + 1.0), vec2(12.9898, 78.233))) * 43758.5453);
+        float seedVar = mix(mix(h00, h10, nf.x), mix(h01, h11, nf.x), nf.y);
         vec3 baseBiom = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers, crust.x, crust.z, uv);
         if (pv.z > 0.45 && elev > 0.0) baseBiom = mix(baseBiom, vec3(0.22, 0.20, 0.23), clamp((pv.z - 0.45) * 0.14, 0.0, 0.48));
         if (pv.y > 0.35 && elev > -0.8) baseBiom = mix(baseBiom, vec3(0.45, 0.26, 0.18), clamp((pv.y - 0.35) * 0.35, 0.0, 0.28));

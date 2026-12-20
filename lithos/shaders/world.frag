@@ -210,7 +210,7 @@ vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
     col = mix(col, vec3(0.48, 0.46, 0.44), smoothstep(2.6, 4.3, elev) * 0.55);
     float snowMask = max(smoothstep(0.26, 0.74, ice), smoothstep(3.7, 5.4, elev) * smoothstep(6.0, -4.0, temp));
     if (bid == 5 || bid == 25) snowMask = max(snowMask, 0.78);
-    float crevasse = 0.95 + 0.05 * sin(uv.x * 160.0 + uv.y * 80.0 + elev * 2.5);
+    float crevasse = 0.97 + 0.03 * sin(elev * 3.1 + seedVar * 4.0);
     col = mix(col, vec3(0.918, 0.949, 0.969) * crevasse, snowMask);
     if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
     if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
@@ -377,7 +377,8 @@ void main() {
         int pidU = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(0, -1), W, H), 0).x));
         int pidD = int(round(texelFetch(texTectCurr, wrapSphere(nc + ivec2(0, 1), W, H), 0).x));
         int diffCnt = int(pidL != pid) + int(pidR != pid) + int(pidU != pid) + int(pidD != pid);
-        if (diffCnt >= 1 && diffCnt <= 2 && (pidR != pid || pidD != pid)) {
+        bool sandwiched = (pidL != pid && pidL == pidR) || (pidU != pid && pidU == pidD);
+        if (!sandwiched && diffCnt >= 1 && diffCnt <= 2 && (pidR != pid || pidD != pid)) {
             bEdge = 1.0;
         }
     }
@@ -388,7 +389,18 @@ void main() {
 
     vec3 color = vec3(0.0);
     if (needRelief) {
-        float seedVar = fract(sin(dot(floor(uv * 256.0), vec2(12.9898, 78.233))) * 43758.5453);
+        // Smooth seamless periodic value noise (eliminates 256x256 square checkerboard tiles!)
+        vec2 np = vec2(uv.x * 96.0, uv.y * 48.0);
+        vec2 ni = floor(np);
+        vec2 nf = fract(np);
+        nf = nf * nf * (3.0 - 2.0 * nf);
+        float nx0 = mod(ni.x, 96.0);
+        float nx1 = mod(ni.x + 1.0, 96.0);
+        float h00 = fract(sin(dot(vec2(nx0, ni.y), vec2(12.9898, 78.233))) * 43758.5453);
+        float h10 = fract(sin(dot(vec2(nx1, ni.y), vec2(12.9898, 78.233))) * 43758.5453);
+        float h01 = fract(sin(dot(vec2(nx0, ni.y + 1.0), vec2(12.9898, 78.233))) * 43758.5453);
+        float h11 = fract(sin(dot(vec2(nx1, ni.y + 1.0), vec2(12.9898, 78.233))) * 43758.5453);
+        float seedVar = mix(mix(h00, h10, nf.x), mix(h01, h11, nf.x), nf.y);
         vec3 baseBiom = biomeColor(elev, clim.x, clim.z, hydro.x, seedVar, flora.x, flora.y, flora.z, flora.w, biomeIdN, hydro.z, showRivers, crust.x, crust.z, uv);
         if (pv.z > 0.45 && elev > 0.0) baseBiom = mix(baseBiom, vec3(0.22, 0.20, 0.23), clamp((pv.z - 0.45) * 0.14, 0.0, 0.48));
         if (pv.y > 0.35 && elev > -0.8) baseBiom = mix(baseBiom, vec3(0.45, 0.26, 0.18), clamp((pv.y - 0.35) * 0.35, 0.0, 0.28));

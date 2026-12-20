@@ -1247,7 +1247,6 @@ int main(int /*argc*/, char** /*argv*/) {
         if ((!hudState.paused && !hudState.config.open && !hudState.help.open && !hudState.eraModal.open) ||
             hudState.stepOnceRequested) {
             float dtEff = hudState.stepOnceRequested ? float(geoStepInterval) : frameDt;
-            geoAccum += double(dtEff);
             weatherAccum += double(dtEff);
             vitalsAccum += double(dtEff);
             historyAccum += double(dtEff);
@@ -1261,18 +1260,29 @@ int main(int /*argc*/, char** /*argv*/) {
                 weatherAccum = std::fmod(weatherAccum, weatherStepInterval);
                 didAnyStep = true;
             }
-            if (geoAccum >= geoStepInterval || hudState.stepOnceRequested) {
-                float dtGeoStep = float(std::min(geoStepInterval * 1.5, geoAccum)) * geoRate;
-                if (dtGeoStep > 1e-6f) {
-                    simU.dtGeo = dtGeoStep;
-                    simU.dtWeather = 0.0f;
+            constexpr double kFixedGeoDt = 0.20;
+            if (hudState.stepOnceRequested) {
+                geoAccum = std::max(geoAccum, kFixedGeoDt);
+            } else if (geoRate > 1e-6f) {
+                geoAccum = std::min(geoAccum + double(dtEff) * double(geoRate), kFixedGeoDt * 4.0);
+            } else {
+                geoAccum = 0.0;
+            }
+            int geoSubsteps = 0;
+            while ((geoAccum >= kFixedGeoDt || hudState.stepOnceRequested) && geoSubsteps < 4) {
+                const float dtGeoStep = float(kFixedGeoDt);
+                simU.dtGeo = dtGeoStep;
+                simU.dtWeather = 0.0f;
+                {
                     FrameProfiler::ScopedStage gScope(profiler, FrameProfiler::SimGeo);
                     backend->stepGeoPass(simU);
-                    timeMa += dtGeoStep * 0.25f;
-                    dtGeoLastStep = dtGeoStep;
-                    didAnyStep = true;
                 }
-                geoAccum = std::fmod(geoAccum, geoStepInterval);
+                timeMa += dtGeoStep * 0.25f;
+                dtGeoLastStep += dtGeoStep;
+                didAnyStep = true;
+                geoAccum = std::max(0.0, geoAccum - kFixedGeoDt);
+                ++geoSubsteps;
+                if (hudState.stepOnceRequested) break;
             }
             hudState.stepOnceRequested = false;
         }
@@ -1336,7 +1346,7 @@ int main(int /*argc*/, char** /*argv*/) {
             lensWeights[i] += (target - lensWeights[i]) * blendRate;
         }
 
-        float geoAlpha = (hudState.paused || hudState.config.open || hudState.help.open || hudState.eraModal.open) ? 1.0f : std::clamp(float(geoAccum / geoStepInterval), 0.0f, 1.0f);
+        float geoAlpha = (hudState.paused || hudState.config.open || hudState.help.open || hudState.eraModal.open) ? 1.0f : std::clamp(float(geoAccum / 0.20), 0.0f, 1.0f);
         float weatherAlpha = (hudState.paused || hudState.config.open || hudState.help.open || hudState.eraModal.open) ? 1.0f : std::clamp(float(weatherAccum / weatherStepInterval), 0.0f, 1.0f);
 
         WorldRenderUniforms worldU{};

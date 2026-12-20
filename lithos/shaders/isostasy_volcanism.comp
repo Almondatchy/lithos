@@ -69,12 +69,15 @@ void main() {
 
     float dtGeo = u.timeInfo.x;
 
-    vec4 cAvg = 0.25 * (
+    vec2 uvIso = (vec2(gid) + 0.5) / vec2(float(W), float(H));
+    float cosLatIso = max(0.22, cos((uvIso.y - 0.5) * PI));
+    float wX = cosLatIso * cosLatIso;
+    vec4 cAvg = (wX * (
         imageLoad(inCrust, wrapSphere(gid + ivec2(-1, 0), W, H)) +
-        imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H)) +
+        imageLoad(inCrust, wrapSphere(gid + ivec2(1, 0), W, H))) +
         imageLoad(inCrust, wrapSphere(gid + ivec2(0, -1), W, H)) +
         imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H))
-    );
+    ) / (2.0 * wX + 2.0);
 
     if (dtGeo > 1e-6) {
         float relax = clamp(dtGeo * 0.045, 0.0, 0.07);

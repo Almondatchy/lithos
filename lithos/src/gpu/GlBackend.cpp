@@ -537,7 +537,6 @@ void GlBackend::uploadSimUniforms(const SimUniforms& u) const {
 void GlBackend::generatePlatesCpu(uint32_t seed) {
     std::mt19937 rng(seed ^ 0xA5A53C3Cu);
     std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
-    std::uniform_real_distribution<float> distV(-0.024f, 0.024f);
     std::uniform_int_distribution<uint32_t> distCount(12, 16);
 
     numPlates_ = distCount(rng);
@@ -548,10 +547,12 @@ void GlBackend::generatePlatesCpu(uint32_t seed) {
         u = std::fmod(u + 0.13f * dist01(rng), 1.0f);
         float v = 0.10f + 0.80f * dist01(rng);
         bool continental = (dist01(rng) < 0.44f);
+        float ang = dist01(rng) * 6.2831853f;
+        float spd = 0.010f + 0.018f * dist01(rng);
         p.seedU = u;
         p.seedV = v;
-        p.velU = distV(rng);
-        p.velV = distV(rng) * 0.7f;
+        p.velU = std::cos(ang) * spd;
+        p.velV = std::sin(ang) * spd;
         p.density = continental ? (2.68f + 0.12f * dist01(rng)) : (3.12f + 0.18f * dist01(rng));
         p.continentalBias = continental ? (0.58f + 0.34f * dist01(rng)) : (0.12f + 0.25f * dist01(rng));
         p.mantleDrag = 0.85f + 0.30f * dist01(rng);
@@ -591,6 +592,7 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     worldSeed_ = seed;
     splitAccumMa_ = 0.0f;
     splitCount_ = 0;
+    platePhase_.assign(kMaxPlates, 0.0f);
     const bool useBp = (blueprint_ != nullptr && blueprint_->active && blueprint_->numPlates() > 0);
     if (useBp) {
         numPlates_ = std::min(blueprint_->numPlates(), kMaxPlates);
@@ -788,54 +790,87 @@ void GlBackend::applyBrushPass(const SimUniforms& uniforms) {
 void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
     SimUniforms stepU = uniforms;
     const float dtEff = uniforms.dtGeo * uniforms.tectonicScale;
-    if (dtEff > 1e-6f && numPlates_ < kMaxPlates && !plates_.empty()) {
-        splitAccumMa_ += dtEff;
-        if (splitAccumMa_ >= 18.0f) {
-            splitAccumMa_ = 0.0f;
-            // Pick a continental plate cyclically to break apart along a curved great-circle rift
-            uint32_t parentPid = numPlates_;
-            for (uint32_t attempt = 0; attempt < numPlates_; ++attempt) {
-                uint32_t cand = (splitCount_ * 5u + attempt) % numPlates_;
-                if (plates_[cand].isContinental > 0.5f) {
-                    parentPid = cand;
-                    break;
+    bool platesDirty = false;
+    if (dtEff > 1e-6f && !plates_.empty()) {
+        if (platePhase_.size() < kMaxPlates) platePhase_.assign(kMaxPlates, 0.0f);
+        if (numPlates_ < kMaxPlates) {
+            splitAccumMa_ += dtEff;
+            if (splitAccumMa_ >= 36.0f) {
+                splitAccumMa_ = 0.0f;
+                // Pick a continental plate cyclically to break apart along an organic 3D fracture
+                uint32_t parentPid = numPlates_;
+                for (uint32_t attempt = 0; attempt < numPlates_; ++attempt) {
+                    uint32_t cand = (splitCount_ * 5u + attempt) % numPlates_;
+                    if (plates_[cand].isContinental > 0.5f) {
+                        parentPid = cand;
+                        break;
+                    }
+                }
+                if (parentPid < numPlates_) {
+                    uint32_t childPid = numPlates_++;
+                    uint32_t sh = worldSeed_ ^ ((splitCount_ + 1u) * 0x9E3779B9u) ^ (parentPid * 0x85EBCA6Bu);
+                    float ang = float(sh & 0xFFFFu) / 65535.0f * 6.2831853f;
+                    float nU = std::cos(ang);
+                    float nV = std::sin(ang);
+                    const GpuPlate par = plates_[parentPid];
+                    GpuPlate& ch = plates_[childPid];
+                    ch = par;
+                    ch.seedU = std::fmod(par.seedU + nU * 0.065f + 1.0f, 1.0f);
+                    ch.seedV = std::clamp(par.seedV + nV * 0.065f, 0.08f, 0.92f);
+                    float divSpd = 0.014f;
+                    ch.velU = par.velU + nU * divSpd * 0.5f;
+                    ch.velV = par.velV + nV * divSpd * 0.5f;
+                    plates_[parentPid].velU = par.velU - nU * divSpd * 0.5f;
+                    plates_[parentPid].velV = par.velV - nV * divSpd * 0.5f;
+                    platePhase_[childPid] = 0.0f;
+                    float hue = std::fmod(float(childPid) * 0.6180339f + 0.11f, 1.0f);
+                    hsvToRgbGl(hue, 0.50f, 0.74f, ch.colorR, ch.colorG, ch.colorB);
+
+                    platesDirty = true;
+                    stepU.numPlates = numPlates_;
+                    stepU.brushU = par.seedU;
+                    stepU.brushV = par.seedV;
+                    stepU.brushRadius = nU;
+                    stepU.brushStrength = nV;
+                    stepU.brushTool = parentPid;
+                    stepU.brushActive = 0xB17E0001u;
+                    float childF = 0.0f;
+                    std::memcpy(&childF, &childPid, sizeof(childF));
+                    stepU.brushDeltaU = childF;
+                    stepU.brushDeltaV = float(sh & 0x0FFFu);
+                    ++splitCount_;
                 }
             }
-            if (parentPid < numPlates_) {
-                uint32_t childPid = numPlates_++;
-                uint32_t sh = worldSeed_ ^ ((splitCount_ + 1u) * 0x9E3779B9u) ^ (parentPid * 0x85EBCA6Bu);
-                float ang = float(sh & 0xFFFFu) / 65535.0f * 6.2831853f;
-                float nU = std::cos(ang);
-                float nV = std::sin(ang);
-                const GpuPlate& par = plates_[parentPid];
-                GpuPlate& ch = plates_[childPid];
-                ch = par;
-                ch.seedU = std::fmod(par.seedU + nU * 0.065f + 1.0f, 1.0f);
-                ch.seedV = std::clamp(par.seedV + nV * 0.065f, 0.08f, 0.92f);
-                float divSpd = 0.014f;
-                ch.velU = par.velU + nU * divSpd * 0.5f;
-                ch.velV = par.velV + nV * divSpd * 0.5f;
-                plates_[parentPid].velU -= nU * divSpd * 0.5f;
-                plates_[parentPid].velV -= nV * divSpd * 0.5f;
-                float hue = std::fmod(float(childPid) * 0.6180339f + 0.11f, 1.0f);
-                hsvToRgbGl(hue, 0.50f, 0.74f, ch.colorR, ch.colorG, ch.colorB);
-
-                gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
-                gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
-
-                stepU.numPlates = numPlates_;
-                stepU.brushU = par.seedU;
-                stepU.brushV = par.seedV;
-                stepU.brushRadius = nU;
-                stepU.brushStrength = nV;
-                stepU.brushTool = parentPid;
-                stepU.brushActive = 0xB17E0001u;
-                float childF = 0.0f;
-                std::memcpy(&childF, &childPid, sizeof(childF));
-                stepU.brushDeltaU = childF;
-                stepU.brushDeltaV = float(sh & 0x0FFFu);
-                ++splitCount_;
+        }
+        // Per-plate 3D Euler-pole angular drift pulse (packed into unused phys.w / avgStress)
+        const float pxArcRad = 3.14159265f / float(std::max(64u, gridH_));
+        for (uint32_t i = 0; i < numPlates_; ++i) {
+            const GpuPlate& p = plates_[i];
+            float lon = (p.seedU - 0.5f) * 6.2831853f;
+            float lat = (0.5f - p.seedV) * 3.14159265f;
+            float cl = std::cos(lat), sl = std::sin(lat), cn = std::cos(lon), sn = std::sin(lon);
+            float psx = cl * sn, psy = sl, psz = cl * cn;
+            float vx = cn * (p.velU * 2.0f * cl) + (-sl * sn) * (-p.velV);
+            float vy = cl * (-p.velV);
+            float vz = (-sn) * (p.velU * 2.0f * cl) + (-sl * cn) * (-p.velV);
+            float ox = psy * vz - psz * vy;
+            float oy = psz * vx - psx * vz;
+            float oz = psx * vy - psy * vx;
+            float omLen = std::sqrt(ox * ox + oy * oy + oz * oz);
+            platePhase_[i] += (omLen * dtEff * 0.85f) / pxArcRad;
+            float newPulse = 0.0f;
+            if (platePhase_[i] >= 1.0f) {
+                newPulse = 1.0f;
+                platePhase_[i] = std::min(1.0f, platePhase_[i] - 1.0f);
             }
+            if (plates_[i].avgStress != newPulse) {
+                plates_[i].avgStress = newPulse;
+                platesDirty = true;
+            }
+        }
+        if (platesDirty) {
+            gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
+            gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
         }
     }
 

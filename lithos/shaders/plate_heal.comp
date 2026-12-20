@@ -54,6 +54,7 @@ void main() {
     int ids[8];
     int sameCount = 0;
     int k = 0;
+    int idL = myPid, idR = myPid, idU = myPid, idD = myPid;
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
@@ -61,10 +62,15 @@ void main() {
             int nb = clamp(int(round(imageLoad(inScratchT, nc).x)), 0, maxPid);
             ids[k++] = nb;
             if (nb == myPid) ++sameCount;
+            if (dx == -1 && dy == 0) idL = nb;
+            if (dx == 1 && dy == 0) idR = nb;
+            if (dx == 0 && dy == -1) idU = nb;
+            if (dx == 0 && dy == 1) idD = nb;
         }
     }
 
-    if (sameCount <= 2) {
+    bool sandwiched = (idL != myPid && idL == idR) || (idU != myPid && idU == idD);
+    if (sameCount <= 3 || sandwiched) {
         int bestId = myPid;
         int bestCnt = 0;
         for (int a = 0; a < 8; ++a) {
@@ -77,7 +83,7 @@ void main() {
                 bestId = ids[a];
             }
         }
-        if (bestCnt >= 4 && bestId != myPid) {
+        if (bestId != myPid && (bestCnt >= 5 || (sameCount <= 2 && bestCnt >= 4) || (sandwiched && bestCnt >= 3))) {
             tc.x = float(bestId);
             // Zero-loss heal: never strip continental crust when fixing isolated plate-ID speckles!
             if (cc.x < 8.0) {

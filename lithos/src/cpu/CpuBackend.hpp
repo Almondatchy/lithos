@@ -186,6 +186,7 @@ private:
     float splitAccumMa_ = 0.0f;
     uint32_t splitCount_ = 0;
     std::vector<GpuPlate> plates_;
+    std::vector<float> platePhase_;
     std::vector<GpuSliceColumn> sliceCols_;
 
     CpuPingPong crust_;

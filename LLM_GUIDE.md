@@ -76,6 +76,12 @@ This document gives any LLM or engineer everything needed to safely understand, 
    - Never use `snowPhase` in `imageStore(outHydro, ...)` seed `.w` channel (store `0.0`).
    - Do **not** remove `#include <algorithm>` from `GeodesicMesh.cpp` (needed for `std::clamp`).
 
+6. **Anti-Striping 3D Tectonics & Speed-Invariant Timestep**
+   - **Fixed geological substep**: `main.cpp` drives `stepGeoPass` with a fixed `kFixedGeoDt = 0.20` accumulator (up to 4 substeps/frame) so `1X` and `4X` speeds execute identical physics (`0.0000%` divergence).
+   - **3D Euler-pole motion + `phys.w` pulse**: All 3 backends (`tectonics.comp`, `kTectonicsComp`, `CpuBackend.cpp`) compute rigid 3D angular velocity `plateOmega = cross(pSeed, vSeed)` and accumulate per-plate angular travel in `platePhase_` (CPU side), pulsing `GpuPlate::avgStress` (`phys.w`) to `1.0` for a single `1.02 * PI / H` great-circle backward step. Never reintroduce equirectangular `invCosLat`, `poleFade` shear cliffs, per-axis CFL clamps, or `floor()` sub-pixel deadzones.
+   - **Divergence sign & breakaway**: `sepVel = dot(vSrc - vSelf, bDir)` is **positive** when diverging (`> 0.0015` = rift gap) and negative when converging. Breakaway splits fire at `splitAccumMa_ >= 36.0f` along a 3D great-circle + `organicSplitNoise` fracture with a `justSplit` guard so `srcPid != pid` never overwrites newly split pixels on the same tick.
+   - **Sliver healing & smooth shading**: Use stride-1 (`±1`) neighbor stencils in tectonics, `sandwiched` checks in `plate_heal` (`sameCount <= 3 || sandwiched`), `!sandwiched` guards on `bEdge` fault lines, `cosLat²`-weighted spherical averaging in `isostasy_volcanism`, and seamless periodic bilinear value noise (`96×48`, modulo-wrapped — never `& 95`) for `seedVar` instead of `floor(uv * 256.0)` tiles or diagonal sine `crevasse` stripes.
+
 ---
 
 ## 3. Build & Verification Commands

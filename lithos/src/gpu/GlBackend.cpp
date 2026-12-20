@@ -832,8 +832,8 @@ void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
                 stepU.brushActive = 0xB17E0001u;
                 float childF = 0.0f;
                 std::memcpy(&childF, &childPid, sizeof(childF));
-                stepU.windDirU = childF;
-                stepU.windDirV = float(sh & 0x0FFFu);
+                stepU.brushDeltaU = childF;
+                stepU.brushDeltaV = float(sh & 0x0FFFu);
                 ++splitCount_;
             }
         }

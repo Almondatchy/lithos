@@ -646,36 +646,51 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     y += 38.0f;
 
     r.pushText(rx, y, 1.0f, kTextMuted, "SWAPCHAIN PRESENT MODE");
-    y += 15.0f;
+    y += 14.0f;
     float pmW = (colW - 12.0f) / 3.0f;
     for (uint32_t i = 0; i < kPresentModeCount; ++i) {
         PresentModePref pm = PresentModePref(i);
-        if (button(r, st, rx + float(i) * (pmW + 6.0f), y, pmW, 26.0f,
-                   presentModeName(pm).data(), st.config.draft.presentMode == pm, true, 1.0f)) {
+        if (button(r, st, rx + float(i) * (pmW + 6.0f), y, pmW, 25.0f,
+                   presentModeName(pm).data(), st.config.draft.presentMode == pm, true, 0.96f)) {
             st.config.draft.presentMode = pm;
         }
     }
-    y += 38.0f;
+    y += 32.0f;
+
+    r.pushText(rx, y, 1.0f, kTextMuted, "FRAME RATE LOCK (FPS CAP)");
+    y += 14.0f;
+    float fpsBtnW = (colW - 25.0f) / 6.0f;
+    for (size_t i = 0; i < kFpsLockPresets.size(); ++i) {
+        int mark = kFpsLockPresets[i];
+        bool active = (st.config.draft.targetFps == mark);
+        const char* lbl = fpsLockLabel(mark);
+        if (button(r, st, rx + float(i) * (fpsBtnW + 5.0f), y, fpsBtnW, 25.0f,
+                   lbl, active, true, 0.88f,
+                   (mark == 0) ? "No FPS cap (unlocked / display VSync)." : "Lock frame rate to exact FPS mark.")) {
+            st.config.draft.targetFps = mark;
+        }
+    }
+    y += 32.0f;
 
     r.pushText(rx, y, 1.0f, kTextMuted, "DEFAULT VIEW & INTERPOLATION");
-    y += 15.0f;
+    y += 14.0f;
     float triW = (colW - 12.0f) / 3.0f;
-    if (button(r, st, rx, y, triW, 26.0f, st.config.draft.globeView ? "GLOBE" : "FLAT",
-               st.config.draft.globeView, true, 0.96f, "Default camera projection (G).")) {
+    if (button(r, st, rx, y, triW, 25.0f, st.config.draft.globeView ? "GLOBE" : "FLAT",
+               st.config.draft.globeView, true, 0.94f, "Default camera projection (G).")) {
         st.config.draft.globeView = !st.config.draft.globeView;
     }
-    if (button(r, st, rx + triW + 6.0f, y, triW, 26.0f,
+    if (button(r, st, rx + triW + 6.0f, y, triW, 25.0f,
                interpModeName(st.config.draft.interpMode).data(),
-               st.config.draft.interpMode == InterpMode::BicubicAA, true, 0.96f,
+               st.config.draft.interpMode == InterpMode::BicubicAA, true, 0.94f,
                "Cycle filtering & AA: RAW, BILIN, or AA+BC (I).")) {
         st.config.draft.interpMode = InterpMode((uint32_t(st.config.draft.interpMode) + 1u) % kInterpModeCount);
     }
-    if (button(r, st, rx + (triW + 6.0f) * 2.0f, y, triW, 26.0f,
+    if (button(r, st, rx + (triW + 6.0f) * 2.0f, y, triW, 25.0f,
                st.config.draft.showRivers ? "RIV: ON" : "RIV: OFF",
-               st.config.draft.showRivers, true, 0.94f, "Show river channels overlay by default.")) {
+               st.config.draft.showRivers, true, 0.92f, "Show river channels overlay by default.")) {
         st.config.draft.showRivers = !st.config.draft.showRivers;
     }
-    y += 36.0f;
+    y += 32.0f;
 
     r.pushText(rx, y, 1.0f, kTextMuted, "HAZARDS  |  VALIDATION  |  LAUNCHER");
     y += 15.0f;
@@ -905,8 +920,13 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
     r.pushRect(8.0f, 11.0f, 5.0f, 22.0f, kAmber);
     r.pushText(18.0f, 10.0f, 1.65f, kText, "LITHOS");
     char ageBuf[64];
-    std::snprintf(ageBuf, sizeof(ageBuf), "%.2f Ma | %s | %.0f FPS",
-                  st.timeMa, seasonLabel(st.seasonPhase), st.fps);
+    if (st.targetFps > 0) {
+        std::snprintf(ageBuf, sizeof(ageBuf), "%.2f Ma | %s | %.0f/%d FPS",
+                      st.timeMa, seasonLabel(st.seasonPhase), st.fps, st.targetFps);
+    } else {
+        std::snprintf(ageBuf, sizeof(ageBuf), "%.2f Ma | %s | %.0f FPS",
+                      st.timeMa, seasonLabel(st.seasonPhase), st.fps);
+    }
     r.pushText(18.0f, 28.0f, 0.94f, kTextMuted, ageBuf);
 
     // Compact playback controls (sized to fit 10 lenses + VITALS + EARTH cleanly at 1280x720)
@@ -938,7 +958,14 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
     cx += 27.0f;
     slider(r, st, 100, cx, 7.0f, 52.0f, "WARP", st.timeWarp, 0.05f, 2.50f, "%.1fx",
            "Fine-tune rate within the active time regime.");
-    cx += 58.0f;
+    cx += 56.0f;
+    char fpsBtn[16];
+    std::snprintf(fpsBtn, sizeof(fpsBtn), (st.targetFps > 0) ? "%d" : "MAX", st.targetFps);
+    if (button(r, st, cx, 8.0f, 32.0f, 28.0f, fpsBtn, st.targetFps > 0, true, 0.82f,
+               "Frame rate lock (Click or F4 to cycle MAX/30/60/120/144/240).")) {
+        st.cycleTargetFpsRequested = true;
+    }
+    cx += 34.0f;
 
     // Right action buttons (laid out right-to-left first so we know exact lens budget)
     float rx = viewW - 8.0f;

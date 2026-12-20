@@ -983,6 +983,21 @@ int main(int /*argc*/, char** /*argv*/) {
             saveAppSettings(settings);
             hudState.showToast(std::string("Sim Speed: ") + simSpeedLabel(settings.simSpeed));
         }
+        if (hudState.cycleTargetFpsRequested) {
+            hudState.cycleTargetFpsRequested = false;
+            size_t curIdx = 0;
+            for (size_t i = 0; i < kFpsLockPresets.size(); ++i) {
+                if (kFpsLockPresets[i] == settings.targetFps) { curIdx = i; break; }
+            }
+            size_t nextIdx = (curIdx + 1) % kFpsLockPresets.size();
+            settings.targetFps = kFpsLockPresets[nextIdx];
+            hudState.targetFps = settings.targetFps;
+            saveAppSettings(settings);
+            char tBuf[32];
+            if (settings.targetFps > 0) std::snprintf(tBuf, sizeof(tBuf), "Frame Lock: %d FPS", settings.targetFps);
+            else std::snprintf(tBuf, sizeof(tBuf), "Frame Lock: UNLOCKED (MAX)");
+            hudState.showToast(tBuf);
+        }
         if (hudState.openBlueprintRequested || hudState.config.designWorldRequested) {
             hudState.openBlueprintRequested = false;
             hudState.config.designWorldRequested = false;
@@ -1463,8 +1478,21 @@ int main(int /*argc*/, char** /*argv*/) {
         }
         profiler.endFrame(backendKindShortName(backend->kind()).data());
 
-        // Guard against drivers where SwapBuffers returns immediately without blocking
-        if (settings.presentMode != PresentModePref::Immediate) {
+        // Precise Frame Rate Lock / Cap pacing
+        if (settings.targetFps > 0) {
+            double targetFrameMs = 1000.0 / double(settings.targetFps);
+            double workMs = double(SDL_GetPerformanceCounter() - nowCounter) * 1000.0 / double(perfFreq);
+            if (workMs < targetFrameMs) {
+                double sleepMs = targetFrameMs - workMs;
+                if (sleepMs > 2.0) {
+                    SDL_Delay(Uint32(sleepMs - 1.0));
+                }
+                // Busy-wait for remainder to guarantee sub-millisecond frame lock accuracy
+                while (double(SDL_GetPerformanceCounter() - nowCounter) * 1000.0 / double(perfFreq) < targetFrameMs) {
+                    // spin lock
+                }
+            }
+        } else if (settings.presentMode != PresentModePref::Immediate) {
             double workMs = double(SDL_GetPerformanceCounter() - nowCounter) * 1000.0 / double(perfFreq);
             if (workMs < 4.0) {
                 SDL_Delay(Uint32(4.0 - workMs));

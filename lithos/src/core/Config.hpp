@@ -99,6 +99,18 @@ inline constexpr const char* simSpeedLabel(float speed) {
     return "4X";
 }
 
+inline constexpr std::array<int, 6> kFpsLockPresets{{ 0, 30, 60, 120, 144, 240 }};
+
+inline constexpr const char* fpsLockLabel(int fps) {
+    if (fps <= 0) return "MAX";
+    if (fps == 30) return "30";
+    if (fps == 60) return "60";
+    if (fps == 120) return "120";
+    if (fps == 144) return "144";
+    if (fps == 240) return "240";
+    return "LOCK";
+}
+
 struct AppSettings {
 #if defined(__ANDROID__) || defined(LITHOS_ANDROID_LITE)
     BackendPref backend = BackendPref::CPU;
@@ -114,6 +126,7 @@ struct AppSettings {
     uint32_t seed = 1337;
     std::string snapshotPath = "lithos_world.bin";
     PresentModePref presentMode = PresentModePref::VSync;
+    int targetFps = 0; // 0 = unlimited / VSync / display rate; or 30, 60, 120, 144, 240
     bool enableValidation = false;
     bool showLauncherOnStartup = true;
     float simSpeed = 1.0f;

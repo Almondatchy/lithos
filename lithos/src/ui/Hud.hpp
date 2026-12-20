@@ -90,12 +90,14 @@ struct HudState {
     bool openConfigRequested = false;
     bool openBlueprintRequested = false;
     bool cycleSimSpeedRequested = false;
+    bool cycleTargetFpsRequested = false;
     bool toggleGlobeRequested = false;
     bool cycleInterpRequested = false;
 
     TimeRegime regime = TimeRegime::Seasons;
     float timeWarp = 0.50f;     // 0.05..2.0 multiplier within active regime
     float simSpeed = 1.0f;      // Global speed multiplier (0.25x..4x)
+    int targetFps = 0;          // 0 = unlimited / VSync / display rate; or 30, 60, 120, 144, 240
 
     ViewLens activeLens = ViewLens::Relief;
     BrushTool activeBrush = BrushTool::Inspect;

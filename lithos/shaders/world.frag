@@ -214,9 +214,16 @@ vec3 biomeColor(float elev, float temp, float ice, float river, float seedVar,
     col = mix(col, vec3(0.918, 0.949, 0.969) * crevasse, snowMask);
     if (scar > 0.06) col = mix(col, vec3(0.19, 0.16, 0.14), clamp(scar * 0.72, 0.0, 0.75));
     if (ash > 0.06)  col = mix(col, vec3(0.38, 0.36, 0.35), clamp(ash * 0.78, 0.0, 0.80));
-    if (showRivers && river > 0.14) {
-        vec3 rivCol = mix(vec3(0.16, 0.58, 0.84), vec3(0.30, 0.82, 0.98), smoothstep(0.18, 0.85, river));
-        col = mix(col, rivCol, smoothstep(0.14, 0.52, river) * (1.0 - snowMask * 0.65));
+    if (showRivers && river > 0.13) {
+        // Crisp, high-clarity electric blue river streak lines between cells
+        vec3 rivCol = mix(vec3(0.20, 0.65, 0.98), vec3(0.40, 0.92, 1.0), smoothstep(0.25, 0.90, river));
+        float rivCore = smoothstep(0.13, 0.38, river);
+        col = mix(col, rivCol, rivCore * (1.0 - snowMask * 0.55) * 0.92);
+        // Bright white-blue specular core for major trunk rivers
+        if (river > 0.45) {
+            float trunkCore = smoothstep(0.45, 0.85, river);
+            col = mix(col, vec3(0.85, 0.96, 1.0), trunkCore * 0.65);
+        }
     }
     return col;
 }

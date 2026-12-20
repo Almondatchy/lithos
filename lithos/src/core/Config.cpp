@@ -229,6 +229,9 @@ bool loadAppSettings(AppSettings& outSettings) {
             if (val == "mailbox") s.presentMode = PresentModePref::Mailbox;
             else if (val == "immediate") s.presentMode = PresentModePref::Immediate;
             else s.presentMode = PresentModePref::VSync;
+        } else if (key == "target_fps") {
+            int v = std::atoi(val.c_str());
+            if (v >= 0 && v <= 1000) s.targetFps = v;
         } else if (key == "vulkan_validation") {
             s.enableValidation = parseBool(val, s.enableValidation);
         } else if (key == "show_launcher") {
@@ -292,6 +295,7 @@ bool saveAppSettings(const AppSettings& s) {
       << "snapshot_path=" << s.snapshotPath << "\n"
       << "fullscreen=" << (s.fullscreen ? 1 : 0) << "\n"
       << "present_mode=" << pMode << "\n"
+      << "target_fps=" << s.targetFps << "\n"
       << "vulkan_validation=" << (s.enableValidation ? 1 : 0) << "\n"
       << "show_launcher=" << (s.showLauncherOnStartup ? 1 : 0) << "\n"
       << "sim_speed=" << s.simSpeed << "\n"

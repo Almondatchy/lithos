@@ -2,25 +2,15 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-// Set 0: Read-only storage textures 0..7
-layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inAtmosphere;
-layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inClimate;
-layout(set = 0, binding = 5, rg16f)   uniform readonly image2D inCloud;
-layout(set = 0, binding = 6, rgba16f) uniform readonly image2D inFlora;
-layout(set = 0, binding = 7, rgba16f) uniform readonly image2D inHazard;
-
-// Set 1: Read-write storage textures 0..7
-layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
-layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
-layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
-layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D outClimate;
-layout(set = 1, binding = 5, rg16f)   uniform writeonly image2D outCloud;
-layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D outFlora;
-layout(set = 1, binding = 7, rgba16f) uniform writeonly image2D outHazard;
+// Set 1: In-place read-write storage textures 0..7 (zero scratch allocation)
+layout(set = 1, binding = 0, rgba32f) uniform image2D ioCrust;
+layout(set = 1, binding = 1, rgba16f) uniform image2D ioTectonic;
+layout(set = 1, binding = 2, rgba16f) uniform image2D ioMantle;
+layout(set = 1, binding = 3, rgba16f) uniform image2D ioAtmosphere;
+layout(set = 1, binding = 4, rgba16f) uniform image2D ioClimate;
+layout(set = 1, binding = 5, rgba8)   uniform image2D ioCloud;
+layout(set = 1, binding = 6, rgba16f) uniform image2D ioFlora;
+layout(set = 1, binding = 7, rgba16f) uniform image2D ioHazard;
 
 // Set 2: Uniform buffer
 layout(set = 2, binding = 0, std140) uniform SimUniforms {
@@ -101,14 +91,15 @@ void main() {
     int H = int(u.gridInfo.y);
     if (gid.x >= W || gid.y >= H) return;
 
-    vec4 crust = imageLoad(inCrust, gid);
-    vec4 tect  = imageLoad(inTectonic, gid);
-    vec4 mant  = imageLoad(inMantle, gid);
-    vec4 atmo  = imageLoad(inAtmosphere, gid);
-    vec4 clim  = imageLoad(inClimate, gid);
-    vec4 cld   = imageLoad(inCloud, gid);
-    vec4 flora = imageLoad(inFlora, gid);
-    vec4 haz   = imageLoad(inHazard, gid);
+    bool fullWeather = (u.extra.w >= 1.5);
+    vec4 crust = imageLoad(ioCrust, gid);
+    vec4 tect  = imageLoad(ioTectonic, gid);
+    vec4 mant  = imageLoad(ioMantle, gid);
+    vec4 atmo  = imageLoad(ioAtmosphere, gid);
+    vec4 clim  = imageLoad(ioClimate, gid);
+    vec4 cld   = fullWeather ? imageLoad(ioCloud, gid) : vec4(0.0);
+    vec4 flora = imageLoad(ioFlora, gid);
+    vec4 haz   = imageLoad(ioHazard, gid);
 
     uint brushActive = floatBitsToUint(u.brush1.y);
     uint packedTool  = floatBitsToUint(u.brush1.x);
@@ -200,8 +191,8 @@ void main() {
                 atmo.y = clamp(mix(atmo.y, ty * 1.15, str * 0.65), -1.4, 1.4);
                 atmo.z = clamp(atmo.z - str * 0.30, 0.06, 0.9);
                 atmo.w = clamp(atmo.w + str * 0.55, 0.0, 1.5);
-                cld.x = clamp(cld.x + str * 0.72, 0.0, 1.0);
-                cld.y = clamp(cld.y + str * 0.58, 0.0, 1.0);
+                cld.g = clamp(cld.g + str * 0.65, 0.0, 1.0);
+                cld.a = clamp(cld.a + str * 0.75, 0.0, 1.0);
                 if (crust.w - u.climate0.w < 0.25) {
                     haz.y = clamp(haz.y + str * 0.28, -1.0, 1.5);
                 }
@@ -277,12 +268,14 @@ void main() {
         }
     }
 
-    imageStore(outCrust, gid, crust);
-    imageStore(outTectonic, gid, tect);
-    imageStore(outMantle, gid, mant);
-    imageStore(outAtmosphere, gid, atmo);
-    imageStore(outClimate, gid, clim);
-    imageStore(outCloud, gid, vec4(cld.xy, 0.0, 0.0));
-    imageStore(outFlora, gid, flora);
-    imageStore(outHazard, gid, haz);
+    imageStore(ioCrust, gid, crust);
+    imageStore(ioTectonic, gid, tect);
+    imageStore(ioMantle, gid, mant);
+    imageStore(ioAtmosphere, gid, atmo);
+    imageStore(ioClimate, gid, clim);
+    if (fullWeather) {
+        imageStore(ioCloud, gid, clamp(cld, 0.0, 1.0));
+    }
+    imageStore(ioFlora, gid, flora);
+    imageStore(ioHazard, gid, haz);
 }

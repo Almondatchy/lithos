@@ -25,11 +25,11 @@ layout(std430, binding = 0) readonly buffer PlateBuffer {
 layout(binding = 0) uniform sampler2D texBlueprint;
 
 layout(binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 1, rgba16f) uniform writeonly image2D outTectonic;
 layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
 layout(binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
 layout(binding = 4, rgba16f) uniform writeonly image2D outClimate;
-layout(binding = 5, rg16f)   uniform writeonly image2D outCloud;
+layout(binding = 5, rgba8)   uniform writeonly image2D outCloud;
 layout(binding = 6, rgba16f) uniform writeonly image2D outFlora;
 layout(binding = 7, rgba16f) uniform writeonly image2D outHazard;
 
@@ -277,7 +277,9 @@ void main() {
     float rhoM = 3.32;
     float rhoC = 2.72;
     float cElev = (contThick * (rhoM - rhoC) / rhoM) - 4.45 + sediment * 0.48;
-    float oElev = -4.35 + (1.0 - crustAge) * 1.95 + (oceanThick - 6.5) * 0.35 + sediment * 0.22
+    float tMa = clamp(crustAge, 0.0, 1.2) * 160.0;
+    float gdh1 = (tMa < 20.0) ? (-2.600 - 0.365 * sqrt(max(0.0, tMa))) : (-5.651 + 2.473 * exp(-0.0278 * tMa));
+    float oElev = gdh1 + (oceanThick - 6.5) * 0.35 + sediment * 0.22
                 + abyssHills + seamountRelief - fractureSeam * 0.72;
     float elev = mix(oElev, cElev, clamp(contMask + sunkenMask * 0.92, 0.0, 1.0));
     if (convergence > 0.05 && pA.colorType.w < 0.5) elev -= boundaryMask * clamp(convergence, 0.0, 1.4) * 3.9;
@@ -337,8 +339,13 @@ void main() {
         ice = 0.0;
     }
 
-    float lowCloud = useBlueprint ? clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0) : 0.18;
-    float highCloud = useBlueprint ? clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0) : 0.0;
+    vec4 cloudOut = vec4(0.0);
+    if (useBlueprint) {
+        cloudOut = vec4(clamp(precip * 0.72 + smoothstep(0.58, 0.9, detailNoise) * 0.25, 0.0, 1.0),
+                        clamp(precip * 0.55, 0.0, 1.0),
+                        clamp(smoothstep(0.50, 0.88, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.25 + 0.65 * moisture), 0.0, 1.0),
+                        clamp(max(0.0, precip - 0.72) * 1.4, 0.0, 1.0));
+    }
 
     // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar) — sterile on molten Hadean Earth
     vec4 flora = vec4(0.0);
@@ -357,7 +364,9 @@ void main() {
     imageStore(outMantle, gid, vec4(mantleHeat, lithoTemp, crustAge, 0.0));
     imageStore(outAtmosphere, gid, vec4(windU, windV, pressure, moisture));
     imageStore(outClimate, gid, vec4(surfTemp, precip, ice, 0.0));
-    imageStore(outCloud, gid, vec4(lowCloud, highCloud, 0.0, 0.0));
+    if (u.extra.w >= 1.5 || (gid.x == 0 && gid.y == 0)) {
+        imageStore(outCloud, gid, (u.extra.w >= 1.5) ? cloudOut : vec4(0.0));
+    }
     imageStore(outFlora, gid, flora);
     imageStore(outHazard, gid, vec4(0.0));
 }
@@ -365,29 +374,19 @@ void main() {
 
 // ==============================================================================
 // 2. brush.comp (GLSL 430 core)
-//    Samplers 0..7: inCrust..inHazard
-//    Images 0..7:   outCrust..outHazard (exact GL 4.3 8-image-unit limit)
+//    Images 0..7 (READ_WRITE): ioCrust..ioHazard (zero scratch allocation)
 // ==============================================================================
 inline constexpr const char* kBrushComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(binding = 0) uniform sampler2D inCrust;
-layout(binding = 1) uniform sampler2D inTectonic;
-layout(binding = 2) uniform sampler2D inMantle;
-layout(binding = 3) uniform sampler2D inAtmosphere;
-layout(binding = 4) uniform sampler2D inClimate;
-layout(binding = 5) uniform sampler2D inCloud;
-layout(binding = 6) uniform sampler2D inFlora;
-layout(binding = 7) uniform sampler2D inHazard;
-
-layout(binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 1, rgba32f) uniform writeonly image2D outTectonic;
-layout(binding = 2, rgba16f) uniform writeonly image2D outMantle;
-layout(binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
-layout(binding = 4, rgba16f) uniform writeonly image2D outClimate;
-layout(binding = 5, rg16f)   uniform writeonly image2D outCloud;
-layout(binding = 6, rgba16f) uniform writeonly image2D outFlora;
-layout(binding = 7, rgba16f) uniform writeonly image2D outHazard;
+layout(binding = 0, rgba32f) uniform image2D ioCrust;
+layout(binding = 1, rgba16f) uniform image2D ioTectonic;
+layout(binding = 2, rgba16f) uniform image2D ioMantle;
+layout(binding = 3, rgba16f) uniform image2D ioAtmosphere;
+layout(binding = 4, rgba16f) uniform image2D ioClimate;
+layout(binding = 5, rgba8)   uniform image2D ioCloud;
+layout(binding = 6, rgba16f) uniform image2D ioFlora;
+layout(binding = 7, rgba16f) uniform image2D ioHazard;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -467,14 +466,15 @@ void main() {
     int H = int(u.gridInfo.y);
     if (gid.x >= W || gid.y >= H) return;
 
-    vec4 crust = texelFetch(inCrust, gid, 0);
-    vec4 tect  = texelFetch(inTectonic, gid, 0);
-    vec4 mant  = texelFetch(inMantle, gid, 0);
-    vec4 atmo  = texelFetch(inAtmosphere, gid, 0);
-    vec4 clim  = texelFetch(inClimate, gid, 0);
-    vec4 cld   = texelFetch(inCloud, gid, 0);
-    vec4 flora = texelFetch(inFlora, gid, 0);
-    vec4 haz   = texelFetch(inHazard, gid, 0);
+    bool fullWeather = (u.extra.w >= 1.5);
+    vec4 crust = imageLoad(ioCrust, gid);
+    vec4 tect  = imageLoad(ioTectonic, gid);
+    vec4 mant  = imageLoad(ioMantle, gid);
+    vec4 atmo  = imageLoad(ioAtmosphere, gid);
+    vec4 clim  = imageLoad(ioClimate, gid);
+    vec4 cld   = fullWeather ? imageLoad(ioCloud, gid) : vec4(0.0);
+    vec4 flora = imageLoad(ioFlora, gid);
+    vec4 haz   = imageLoad(ioHazard, gid);
 
     uint brushActive = floatBitsToUint(u.brush1.y);
     uint packedTool  = floatBitsToUint(u.brush1.x);
@@ -566,8 +566,8 @@ void main() {
                 atmo.y = clamp(mix(atmo.y, ty * 1.15, str * 0.65), -1.4, 1.4);
                 atmo.z = clamp(atmo.z - str * 0.30, 0.06, 0.9);
                 atmo.w = clamp(atmo.w + str * 0.55, 0.0, 1.5);
-                cld.x = clamp(cld.x + str * 0.72, 0.0, 1.0);
-                cld.y = clamp(cld.y + str * 0.58, 0.0, 1.0);
+                cld.g = clamp(cld.g + str * 0.65, 0.0, 1.0);
+                cld.a = clamp(cld.a + str * 0.75, 0.0, 1.0);
                 if (crust.w - u.climate0.w < 0.25) {
                     haz.y = clamp(haz.y + str * 0.28, -1.0, 1.5);
                 }
@@ -647,14 +647,16 @@ void main() {
         }
     }
 
-    imageStore(outCrust, gid, crust);
-    imageStore(outTectonic, gid, tect);
-    imageStore(outMantle, gid, mant);
-    imageStore(outAtmosphere, gid, atmo);
-    imageStore(outClimate, gid, clim);
-    imageStore(outCloud, gid, vec4(cld.xy, 0.0, 0.0));
-    imageStore(outFlora, gid, flora);
-    imageStore(outHazard, gid, haz);
+    imageStore(ioCrust, gid, crust);
+    imageStore(ioTectonic, gid, tect);
+    imageStore(ioMantle, gid, mant);
+    imageStore(ioAtmosphere, gid, atmo);
+    imageStore(ioClimate, gid, clim);
+    if (fullWeather) {
+        imageStore(ioCloud, gid, clamp(cld, 0.0, 1.0));
+    }
+    imageStore(ioFlora, gid, flora);
+    imageStore(ioHazard, gid, haz);
 }
 )GLSL";
 
@@ -674,7 +676,7 @@ struct Plate {
 };
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
 
 layout(std430, binding = 0) readonly buffer PlateBuffer {
@@ -682,7 +684,7 @@ layout(std430, binding = 0) readonly buffer PlateBuffer {
 } plateBuf;
 
 layout(binding = 3, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 4, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 4, rgba16f) uniform writeonly image2D outTectonic;
 layout(binding = 5, rgba16f) uniform writeonly image2D outMantle;
 
 layout(std140, binding = 0) uniform SimUniforms {
@@ -727,26 +729,100 @@ vec2 wrapSphereUV(vec2 uv) {
     return vec2(u, v);
 }
 
-vec4 fetchBilinearCrust(vec2 uv, int W, int H) {
-    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
-    ivec2 i0 = ivec2(floor(p));
-    vec2 f = fract(p);
-    return mix(
-        mix(imageLoad(inCrust, wrapSphere(i0, W, H)), imageLoad(inCrust, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
-        mix(imageLoad(inCrust, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inCrust, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
-        f.y
+vec4 catmullRomWeights(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return vec4(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3
     );
 }
 
-vec4 fetchBilinearMantle(vec2 uv, int W, int H) {
+vec4 fetchCatmullRomMonoCrust(vec2 uv, int W, int H) {
     vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
-    return mix(
-        mix(imageLoad(inMantle, wrapSphere(i0, W, H)), imageLoad(inMantle, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
-        mix(imageLoad(inMantle, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inMantle, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
-        f.y
-    );
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+    vec4 lo = vec4(1e9);
+    vec4 hi = vec4(-1e9);
+    vec4 sum = vec4(0.0);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec4 row = vec4(0.0);
+        float wRow = (dy == -1) ? wy.x : ((dy == 0) ? wy.y : ((dy == 1) ? wy.z : wy.w));
+        for (int dx = -1; dx <= 2; ++dx) {
+            float wCol = (dx == -1) ? wx.x : ((dx == 0) ? wx.y : ((dx == 1) ? wx.z : wx.w));
+            vec4 v = imageLoad(inCrust, wrapSphere(i0 + ivec2(dx, dy), W, H));
+            row += v * wCol;
+            if ((dx == 0 || dx == 1) && (dy == 0 || dy == 1)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+        }
+        sum += row * wRow;
+    }
+    return clamp(sum, lo, hi);
+}
+
+vec4 fetchCatmullRomMonoMantle(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+    vec4 lo = vec4(1e9);
+    vec4 hi = vec4(-1e9);
+    vec4 sum = vec4(0.0);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec4 row = vec4(0.0);
+        float wRow = (dy == -1) ? wy.x : ((dy == 0) ? wy.y : ((dy == 1) ? wy.z : wy.w));
+        for (int dx = -1; dx <= 2; ++dx) {
+            float wCol = (dx == -1) ? wx.x : ((dx == 0) ? wx.y : ((dx == 1) ? wx.z : wx.w));
+            vec4 v = imageLoad(inMantle, wrapSphere(i0 + ivec2(dx, dy), W, H));
+            row += v * wCol;
+            if ((dx == 0 || dx == 1) && (dy == 0 || dy == 1)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+        }
+        sum += row * wRow;
+    }
+    return clamp(sum, lo, hi);
+}
+
+void samplePlatePlurality(vec2 uv, int W, int H, uint numPlates, out uint bestPid, out float bestPidF) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    float maxPid = float(numPlates - 1u);
+
+    uint ids[4];
+    float ws[4];
+    ids[0] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0, W, H)).x), 0.0, maxPid));
+    ids[1] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0 + ivec2(1, 0), W, H)).x), 0.0, maxPid));
+    ids[2] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0 + ivec2(0, 1), W, H)).x), 0.0, maxPid));
+    ids[3] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0 + ivec2(1, 1), W, H)).x), 0.0, maxPid));
+    ws[0] = (1.0 - f.x) * (1.0 - f.y);
+    ws[1] = f.x * (1.0 - f.y);
+    ws[2] = (1.0 - f.x) * f.y;
+    ws[3] = f.x * f.y;
+
+    uint winId = ids[0];
+    float winW = -1.0;
+    for (int a = 0; a < 4; ++a) {
+        float tot = 0.0;
+        for (int b = 0; b < 4; ++b) {
+            if (ids[b] == ids[a]) tot += ws[b];
+        }
+        if (tot > winW) {
+            winW = tot;
+            winId = ids[a];
+        }
+    }
+    bestPid = winId;
+    bestPidF = float(winId);
 }
 
 float hash21(vec2 p, uint seed) {
@@ -797,7 +873,6 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     vec3 p3 = uvToSphere(uv);
     float dtGeo = u.timeInfo.x * u.climate1.y;
-    float pxArcRad = PI / float(max(64, H));
 
     vec4 tectC = imageLoad(inTectonic, gid);
     uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
@@ -805,21 +880,22 @@ void main() {
 
     vec3 omSelf = plateOmega(myPlate);
     vec3 vSelf = cross(omSelf, p3);
-    float vSelfLen = length(vSelf);
-    bool pulse = (dtGeo > 1e-6 && myPlate.phys.w > 0.5 && vSelfLen > 1e-7);
-    float rotAng = pulse ? (1.02 * pxArcRad) : 0.0;
-    vec3 pSrc = pulse ? normalize(p3 - vSelf * (rotAng / vSelfLen)) : p3;
-    vec2 srcUV = pulse ? sphereToUV(pSrc) : uv;
+    bool advect = (dtGeo > 1e-6 && myPlate.phys.w > 0.5);
+    float dRot = dtGeo * 0.85;
+    vec3 pMid = advect ? normalize(p3 - 0.5 * dRot * vSelf) : p3;
+    vec3 pSrc = advect ? normalize(p3 - dRot * cross(omSelf, pMid)) : p3;
+    vec2 srcUV = advect ? sphereToUV(pSrc) : uv;
 
     vec4 curCrust = imageLoad(inCrust, gid);
     vec4 curMant  = imageLoad(inMantle, gid);
-    vec4 crust = pulse ? fetchBilinearCrust(srcUV, W, H) : curCrust;
-    vec4 mant  = pulse ? fetchBilinearMantle(srcUV, W, H) : curMant;
+    vec4 crust = advect ? fetchCatmullRomMonoCrust(srcUV, W, H) : curCrust;
+    vec4 mant  = advect ? fetchCatmullRomMonoMantle(srcUV, W, H) : curMant;
 
-    ivec2 srcCoord = pulse ? wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H) : gid;
-    float srcPidF = imageLoad(inTectonic, srcCoord).x;
-    uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
-    vec4 srcCrust = imageLoad(inCrust, srcCoord);
+    uint srcPid = pid;
+    float srcPidF = tectC.x;
+    if (advect) {
+        samplePlatePlurality(srcUV, W, H, u.gridInfo.z, srcPid, srcPidF);
+    }
 
     // Zero-VRAM automatic plate breakaway along curved 3D organic fracture (magic tag 0xB17E0001u)
     uint splitTag = floatBitsToUint(u.brush1.y);
@@ -830,7 +906,6 @@ void main() {
 
     float newPidF = tectC.x;
     uint newPid = pid;
-    bool riftGap = false;
     bool onSplitSeam = false;
     bool justSplit = false;
     if (splitActive && pid == splitParent && splitChild < u.gridInfo.z) {
@@ -848,24 +923,21 @@ void main() {
         }
         if (abs(side) < 0.042) {
             onSplitSeam = true;
-            riftGap = true;
         }
         justSplit = true;
     }
-    if (!justSplit && pulse && srcPid != pid) {
+    if (!justSplit && advect && srcPid != pid) {
         Plate pS = plateBuf.plates[srcPid];
         vec3 back = pSrc - p3;
         float bl = length(back);
         vec3 bDir = (bl > 1e-6) ? (back / bl) : vec3(0.0);
         vec3 vSrc = cross(plateOmega(pS), p3);
-        // Fixed sign: +sepVel means diverging rift; -sepVel means converging collision!
         float sepVel = dot(vSrc - vSelf, bDir);
         bool selfCont = (curCrust.x >= 10.0);
-        bool srcCont  = (srcCrust.x >= 10.0);
-        if (sepVel > 0.0015) {
-            riftGap = true;
-            crust = curCrust;
-            mant = curMant;
+        bool srcCont  = (crust.x >= 10.0);
+        if (sepVel > 0.0005) {
+            newPidF = tectC.x;
+            newPid = pid;
         } else if (selfCont && !srcCont) {
             crust = curCrust;
             mant = curMant;
@@ -924,18 +996,16 @@ void main() {
         float lithoCool = (mant.y > 0.52) ? 0.42 : 0.16;
         mant.y = mix(mant.y, 0.24 + 0.54 * clamp(mant.x, 0.0, 1.0), clamp(dtGeo * lithoCool, 0.0, 0.65));
 
-        if (riftGap) {
+        if (onSplitSeam) {
             float heal = clamp(dtGeo * 0.85 + 0.05, 0.04, 0.28);
-            if (crust.x < 14.0) {
+            if (crust.x < 12.0) {
                 crust.y = clamp(mix(crust.y, 5.1, heal), 3.2, 9.5);
                 mant.z = mix(mant.z, 0.02, heal);
-                float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
-                crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
             } else {
-                crust.x = max(onSplitSeam ? 10.0 : 14.0, crust.x - heal * (onSplitSeam ? 5.2 : 1.4));
+                crust.x = max(8.0, crust.x - heal * 5.2);
             }
-            mant.x = clamp(mant.x + (onSplitSeam ? 0.45 : 0.08 * dtGeo), 0.0, 1.25);
-            magma = clamp(magma + (onSplitSeam ? 0.55 : 0.18 * dtGeo), 0.0, 1.35);
+            mant.x = clamp(mant.x + 0.45, 0.0, 1.25);
+            magma = clamp(magma + 0.55, 0.0, 1.35);
             uplift = mix(uplift, 0.18, 0.25);
         }
 
@@ -962,11 +1032,13 @@ void main() {
                 }
             }
             if (maxDiv > 0.04) {
-                if (crust.x > 16.0) {
-                    crust.x = max(12.0, crust.x - maxDiv * dtGeo * 0.95);
-                } else if (crust.x < 8.0) {
-                    crust.y = clamp(mix(crust.y, 4.9, clamp(dtGeo * 1.1, 0.0, 1.0)), 2.8, 10.0);
-                    mant.z *= exp(-dtGeo * 2.2);
+                if (crust.x > 6.0) {
+                    crust.x = max(0.0, crust.x - maxDiv * dtGeo * 2.1);
+                }
+                if (crust.x < 8.0) {
+                    float fHeal = clamp(maxDiv * dtGeo * 1.4, 0.0, 0.65);
+                    crust.y = clamp(mix(crust.y, 5.0, fHeal), 2.8, 10.0);
+                    mant.z = mix(mant.z, 0.02, fHeal);
                 }
                 magma = clamp(magma + maxDiv * dtGeo * 0.60, 0.0, 1.25);
                 mant.x = clamp(mant.x + maxDiv * dtGeo * 0.16, 0.0, 1.25);
@@ -998,11 +1070,11 @@ void main() {
 inline constexpr const char* kPlateHealComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(binding = 0, rgba32f) uniform readonly image2D inScratchT;
+layout(binding = 0, rgba16f) uniform readonly image2D inScratchT;
 layout(binding = 1, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
 
-layout(binding = 3, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 3, rgba16f) uniform writeonly image2D outTectonic;
 layout(binding = 4, rgba32f) uniform writeonly image2D outCrust;
 layout(binding = 5, rgba16f) uniform writeonly image2D outMantle;
 
@@ -1097,12 +1169,11 @@ void main() {
 inline constexpr const char* kIsostasyComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
-layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
+layout(binding = 0, rgba32f) uniform readonly  image2D inCrust;
+layout(binding = 1, rgba16f) uniform readonly  image2D inMantle;
 
-layout(binding = 3, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 4, rgba32f) uniform writeonly image2D outTectonic;
+layout(binding = 2, rgba32f) uniform writeonly image2D outCrust;
+layout(binding = 3, rgba16f) uniform           image2D ioTectonic;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -1149,6 +1220,14 @@ float sphereHotspotDist(vec2 a, vec2 b) {
     return sqrt(dx * dx + dy * dy);
 }
 
+float oceanCoolingElevKm(float ageNorm) {
+    float tMa = clamp(ageNorm, 0.0, 1.2) * 160.0;
+    if (tMa < 20.0) {
+        return -2.600 - 0.365 * sqrt(max(0.0, tMa));
+    }
+    return -5.651 + 2.473 * exp(-0.0278 * tMa);
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -1156,7 +1235,7 @@ void main() {
     if (gid.x >= W || gid.y >= H) return;
 
     vec4 crust = imageLoad(inCrust, gid);
-    vec4 tect  = imageLoad(inTectonic, gid);
+    vec4 tect  = imageLoad(ioTectonic, gid);
     vec4 mant  = imageLoad(inMantle, gid);
     float dtGeo = u.timeInfo.x;
 
@@ -1214,7 +1293,7 @@ void main() {
         float rhoC = 2.72;
         float contMask = smoothstep(2.0, 12.0, crust.x);
         float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.35 + crust.z * 0.46;
-        float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
+        float oElev = oceanCoolingElevKm(mant.z) + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
         float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.85 + plumeBoost * 1.65;
         if (tect.z < -0.15 && contMask < 0.4) targetElev += tect.z * 3.2;
         else if (tect.z > 0.12 && contMask > 0.45) targetElev += tect.z * 1.25;
@@ -1224,7 +1303,7 @@ void main() {
     }
 
     imageStore(outCrust, gid, crust);
-    imageStore(outTectonic, gid, tect);
+    imageStore(ioTectonic, gid, tect);
 }
 )GLSL";
 
@@ -1235,7 +1314,7 @@ void main() {
 //     - Brush mode (dtGeo == 0 && brushActive): tools 16=VolcanicArc, 17=RiftZone, 18=LIP
 //     - Geo Stage 2B mode (dtGeo > 0): volcanic arc buildup, continental rift -> proto-ocean birth, LIP weathering
 //     Samplers 0..1: texBlueprint, texClimate
-//     Images 0..7:   inCrust, inTectonic, inMantle, inProvince, outCrust, outTectonic, outMantle, outProvince (8 exact)
+//     Images 0..3 (READ_WRITE): ioCrust, ioTectonic, ioMantle, ioProvince (zero scratch!)
 // ==============================================================================
 inline constexpr const char* kProvinceRiftComp = R"GLSL(#version 430 core
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -1243,15 +1322,10 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(binding = 0) uniform sampler2D texBlueprint;
 layout(binding = 1) uniform sampler2D texClimate;
 
-layout(binding = 0, rgba32f) uniform readonly  image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly  image2D inTectonic;
-layout(binding = 2, rgba16f) uniform readonly  image2D inMantle;
-layout(binding = 3, rgba16f) uniform readonly  image2D inProvince;
-
-layout(binding = 4, rgba32f) uniform writeonly image2D outCrust;
-layout(binding = 5, rgba32f) uniform writeonly image2D outTectonic;
-layout(binding = 6, rgba16f) uniform writeonly image2D outMantle;
-layout(binding = 7, rgba16f) uniform writeonly image2D outProvince;
+layout(binding = 0, rgba32f) uniform image2D ioCrust;
+layout(binding = 1, rgba16f) uniform image2D ioTectonic;
+layout(binding = 2, rgba16f) uniform image2D ioMantle;
+layout(binding = 3, rgba16f) uniform image2D ioProvince;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -1321,10 +1395,10 @@ void main() {
     if (gid.x >= W || gid.y >= H) return;
 
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
-    vec4 crust = imageLoad(inCrust, gid);
-    vec4 tect  = imageLoad(inTectonic, gid);
-    vec4 mant  = imageLoad(inMantle, gid);
-    vec4 prov  = imageLoad(inProvince, gid);
+    vec4 crust = imageLoad(ioCrust, gid);
+    vec4 tect  = imageLoad(ioTectonic, gid);
+    vec4 mant  = imageLoad(ioMantle, gid);
+    vec4 prov  = imageLoad(ioProvince, gid);
 
     // 1. Seed mode (dtGeo < -0.5)
     if (u.timeInfo.x < -0.5) {
@@ -1356,10 +1430,7 @@ void main() {
                 p.w = 0.18;
             }
         }
-        imageStore(outCrust, gid, crust);
-        imageStore(outTectonic, gid, tect);
-        imageStore(outMantle, gid, mant);
-        imageStore(outProvince, gid, p);
+        imageStore(ioProvince, gid, p);
         return;
     }
 
@@ -1420,10 +1491,10 @@ void main() {
                 }
             }
         }
-        imageStore(outCrust, gid, crust);
-        imageStore(outTectonic, gid, tect);
-        imageStore(outMantle, gid, mant);
-        imageStore(outProvince, gid, prov);
+        imageStore(ioCrust, gid, crust);
+        imageStore(ioTectonic, gid, tect);
+        imageStore(ioMantle, gid, mant);
+        imageStore(ioProvince, gid, prov);
         return;
     }
 
@@ -1479,10 +1550,10 @@ void main() {
         }
     }
 
-    imageStore(outCrust, gid, crust);
-    imageStore(outTectonic, gid, tect);
-    imageStore(outMantle, gid, mant);
-    imageStore(outProvince, gid, prov);
+    imageStore(ioCrust, gid, crust);
+    imageStore(ioTectonic, gid, tect);
+    imageStore(ioMantle, gid, mant);
+    imageStore(ioProvince, gid, prov);
 }
 )GLSL";
 
@@ -1503,14 +1574,14 @@ layout(binding = 3) uniform sampler2D texProvince;
 layout(binding = 4) uniform sampler2D texOcean;
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(binding = 2, rgba16f) uniform readonly image2D inAtmosphere;
 layout(binding = 3, rgba16f) uniform readonly image2D inClimate;
-layout(binding = 4, rg16f)   uniform readonly image2D inCloud;
+layout(binding = 4, rgba8)   uniform readonly image2D inCloud;
 
 layout(binding = 5, rgba16f) uniform writeonly image2D outAtmosphere;
 layout(binding = 6, rgba16f) uniform writeonly image2D outClimate;
-layout(binding = 7, rg16f)   uniform writeonly image2D outCloud;
+layout(binding = 7, rgba8)   uniform writeonly image2D outCloud;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -1544,6 +1615,28 @@ vec2 wrapSphereUV(vec2 uv) {
     return vec2(u, v);
 }
 
+float hash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float noise3(vec3 x) {
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash31(i + vec3(0, 0, 0));
+    float n100 = hash31(i + vec3(1, 0, 0));
+    float n010 = hash31(i + vec3(0, 1, 0));
+    float n110 = hash31(i + vec3(1, 1, 0));
+    float n001 = hash31(i + vec3(0, 0, 1));
+    float n101 = hash31(i + vec3(1, 0, 1));
+    float n011 = hash31(i + vec3(0, 1, 1));
+    float n111 = hash31(i + vec3(1, 1, 1));
+    return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
+               mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
+}
+
 vec4 sampleAtmo(vec2 uv, int W, int H) {
     vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
     ivec2 i0 = ivec2(floor(p));
@@ -1555,13 +1648,13 @@ vec4 sampleAtmo(vec2 uv, int W, int H) {
     );
 }
 
-vec2 sampleCloud(vec2 uv, int W, int H) {
+vec4 sampleCloud(vec2 uv, int W, int H) {
     vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
     return mix(
-        mix(imageLoad(inCloud, wrapSphere(i0, W, H)).xy, imageLoad(inCloud, wrapSphere(i0 + ivec2(1, 0), W, H)).xy, f.x),
-        mix(imageLoad(inCloud, wrapSphere(i0 + ivec2(0, 1), W, H)).xy, imageLoad(inCloud, wrapSphere(i0 + ivec2(1, 1), W, H)).xy, f.x),
+        mix(imageLoad(inCloud, wrapSphere(i0, W, H)), imageLoad(inCloud, wrapSphere(i0 + ivec2(1, 0), W, H)), f.x),
+        mix(imageLoad(inCloud, wrapSphere(i0 + ivec2(0, 1), W, H)), imageLoad(inCloud, wrapSphere(i0 + ivec2(1, 1), W, H)), f.x),
         f.y
     );
 }
@@ -1579,6 +1672,7 @@ void main() {
     float solar = u.climate0.y;
     float co2 = u.climate0.z;
     float seaLevel = u.climate0.w;
+    bool fullWeather = (u.extra.w >= 1.5);
 
     vec4 crust = imageLoad(inCrust, gid);
     vec4 tect  = imageLoad(inTectonic, gid);
@@ -1605,8 +1699,11 @@ void main() {
     float advScale = dtW * 0.014;
     vec2 srcUV = wrapSphereUV(vec2(uv.x - wind.x * advScale * invCosLat, uv.y - wind.y * advScale));
     vec4 atmoAdv = sampleAtmo(srcUV, W, H);
-    vec2 cloudUV = wrapSphereUV(vec2(uv.x - wind.x * advScale * 1.15 * invCosLat, uv.y - wind.y * advScale * 1.15));
-    vec2 cloudAdv = sampleCloud(cloudUV, W, H);
+    vec4 cloudAdv = vec4(0.0);
+    if (fullWeather) {
+        vec2 cloudUV = wrapSphereUV(vec2(uv.x - wind.x * advScale * 1.15 * invCosLat, uv.y - wind.y * advScale * 1.15));
+        cloudAdv = sampleCloud(cloudUV, W, H);
+    }
 
     float insolation = solar * max(0.05, cos(effLat));
     float co2Boost = 9.5 * log(max(0.15, co2));
@@ -1615,7 +1712,6 @@ void main() {
     float ashCool = flora.z * 4.5 + min(3.5, freshLipSulfur);
     float sstCoupling = isOcean ? (oc.z * 0.85) : (oc.z * 0.25);
     float thermalInertia = isOcean ? 0.55 : 1.0;
-    // Rapid cooling from Hadean Magma Earth (climC.x > 60C) down to temperate climate
     float hadeanHeat = (climC.x > 58.0) ? 0.0 : max(0.0, (tect.w - 0.55) * 18.0);
     float targetTemp = clamp((insolation * 54.0 - 20.0) + co2Boost - iceAlbedo - max(0.0, elev) * 6.4 + tect.w * 4.2 + hadeanHeat - ashCool + sstCoupling, -65.0, 320.0);
     float coolRate = (climC.x > 58.0) ? clamp(dtW * 0.92 + u.timeInfo.x * 1.85, 0.05, 0.72) : clamp(dtW * 0.55 * thermalInertia, 0.0, 0.6);
@@ -1627,18 +1723,34 @@ void main() {
     float pU = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(0, 2), W, H)).z;
     vec2 gradP = vec2(pR - pL, pU - pD);
 
-    float shiftedAbsLat = abs(signedLat - subsolarLat * 0.6);
-    float beltPressure = 0.5 - 0.17 * cos(shiftedAbsLat * 6.0);
+    float latC = signedLat - subsolarLat * 0.65;
+    float absLatC = abs(latC);
+    float itczTrough = exp(-pow(absLatC / 0.22, 2.0));
+    float subtropHigh = exp(-pow((absLatC - 0.50) / 0.17, 2.0));
+    float polarFront = exp(-pow((absLatC - 1.05) / 0.19, 2.0));
+    float rossbyEnv = exp(-pow((absLatC - 0.80) / 0.30, 2.0));
+    float lon = uv.x * 6.28318530718;
+    float rossbyPhase = u.climate1.z * 0.22 + u.timeInfo.z * 0.08;
+    float rossbyWave = fullWeather
+        ? (sin(lon * 5.0 - rossbyPhase + 0.50 * sin(latC * 3.0)) * 0.65 + cos(lon * 3.0 + rossbyPhase * 0.6 + latC * 2.0) * 0.35)
+        : 0.0;
+    float rossbyMerid = fullWeather
+        ? (cos(lon * 5.0 - rossbyPhase + 0.50 * sin(latC * 3.0)) * rossbyEnv * 0.26)
+        : 0.0;
+
+    float beltPressure = 0.50 - 0.12 * itczTrough + 0.16 * subtropHigh - 0.14 * polarFront - rossbyWave * rossbyEnv * 0.13;
     float thermalP = -(surfTemp - 10.0) * 0.0028 * (isOcean ? 0.45 : 1.0);
     float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP - haz.z * 0.28, 0.06, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
 
-    float targetWindU = -cos(shiftedAbsLat * 3.0) * 0.58;
-    float targetWindV = -sin((signedLat - subsolarLat * 0.5) * 6.0) * 0.22;
+    float hadleyW = exp(-pow(absLatC / 0.36, 2.2));
+    float ferrelW = exp(-pow((absLatC - 0.80) / 0.30, 2.0));
+    float polarW  = exp(-pow((absLatC - 1.28) / 0.28, 2.0));
+    float targetWindU = -0.68 * hadleyW + 0.82 * ferrelW - 0.52 * polarW;
+    float targetWindV = -sin((signedLat - subsolarLat * 0.5) * 6.0) * 0.22 + rossbyMerid;
     vec2 geostrophic = vec2(-gradP.y, gradP.x) * coriolisSign * 2.2 - gradP * 0.9;
     vec2 newWind = mix(atmoAdv.xy, vec2(targetWindU, targetWindV) + geostrophic, clamp(dtW * 0.42, 0.0, 0.6));
     newWind = clamp(newWind * (1.0 - smoothstep(0.5, 6.0, elev) * 0.32), vec2(-1.35), vec2(1.35));
 
-    // Cyclone curl coupling
     if (haz.z > 0.15) {
         float hL = texelFetch(texHazard, wrapSphere(gid + ivec2(-1, 0), W, H), 0).z;
         float hR = texelFetch(texHazard, wrapSphere(gid + ivec2(1, 0), W, H), 0).z;
@@ -1648,9 +1760,10 @@ void main() {
         newWind = clamp(newWind + curl * haz.z, vec2(-1.45), vec2(1.45));
     }
 
-    // Recover terrain elevation gradient directly from cached normalBiome_ (saves 4 global imageLoads!)
-    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
-    vec2 gradElev = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
+    vec4 nbRaw = texelFetch(texNormalBiome, gid, 0);
+    vec3 nbN = vec3(nbRaw.x * 2.0 - 1.0, nbRaw.y * 2.0 - 1.0, nbRaw.z);
+    float invGradScale = 1.0 / (1.15 * max(0.15, nbN.z));
+    vec2 gradElev = vec2(-nbN.x * invGradScale, -nbN.y * invGradScale);
     float orographicLift = max(0.0, dot(newWind, gradElev)) * 2.2;
     float rainShadow = max(0.0, -dot(newWind, gradElev)) * 1.1;
 
@@ -1658,10 +1771,9 @@ void main() {
     if (isOcean && climC.z < 0.7) evap = (0.14 + 0.55 * smoothstep(-5.0, 32.0, surfTemp + oc.z * 0.35)) * dtW * 0.35;
     else if (!isOcean && climC.w > 0.05) evap = min(0.15, climC.w * 0.12) * dtW * 0.25;
 
-    float convLift = max(0.0, 0.52 - pressure) * 1.8 + exp(-pow((signedLat - subsolarLat * 0.7) * 5.0, 2.0)) * 0.22 + haz.z * 0.85;
+    float convLift = max(0.0, 0.52 - pressure) * 1.8 + itczTrough * 0.24 + polarFront * 0.14 + haz.z * 0.85;
     float monsoonLift = (elev > 0.0 && absLat < 0.58 && surfTemp > 22.0) ? 0.16 : 0.0;
     float moisture = atmoAdv.w + evap + haz.z * dtW * 0.18;
-    // Steam stays aloft above 100C, then condenses into global Hadean deluge between 100C and 35C!
     float precipRate = 0.0;
     if (surfTemp > 100.0) {
         moisture = clamp(moisture + dtW * 0.06, 0.85, 1.35);
@@ -1672,12 +1784,34 @@ void main() {
     }
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 
-    float stormCore = clamp(haz.z * 0.90 + max(0.0, precip - 0.72) * 1.4, 0.0, 1.0);
-    vec2 newCloud = mix(cloudAdv, vec2(stormCore * 0.45, 0.0), clamp(dtW * 0.45, 0.0, 0.6));
+    vec4 newCloud = vec4(0.0);
+    if (fullWeather && surfTemp < 98.0) {
+        float stormCore = clamp(haz.z * 0.92 + max(0.0, precip - 0.70) * 1.65, 0.0, 1.0);
+        vec3 sp = vec3(cos(signedLat) * cos(lon), sin(signedLat), cos(signedLat) * sin(lon));
+        vec3 drift = vec3(newWind.x * 0.16 + u.climate1.z * 0.025, 0.0, newWind.y * 0.16 - u.climate1.z * 0.015);
+        float cLow = noise3(sp * 8.5 + drift);
+        float cFine = noise3(sp * 21.0 + drift * 1.4);
+        float mAvail = smoothstep(0.16, 0.62, moisture);
+        float cumPot = (cLow * 0.70 + cFine * 0.30) + convLift * 0.15 + max(0.0, orographicLift) * 0.18 - subtropHigh * 0.18;
+        float tradeCum = smoothstep(0.54, 0.82, cumPot) * mAvail * smoothstep(2.0, 18.0, surfTemp);
+
+        float frontNoise = noise3(sp * 4.8 + vec3(rossbyPhase * 0.12, 0.0, -rossbyPhase * 0.09) + drift * 0.6);
+        float frontLift = clamp(rossbyEnv * max(0.0, -rossbyWave) * 0.95 + polarFront * 0.55 + smoothstep(0.49, 0.33, pressure) * 0.75 + haz.z * 0.95, 0.0, 1.25);
+        float midCyclone = smoothstep(0.48, 0.82, frontNoise * 0.56 + frontLift * 0.50) * smoothstep(0.16, 0.52, moisture);
+
+        float cirrusN = noise3(sp * vec3(4.2, 10.5, 4.2) + drift * 1.8);
+        float jetZone = exp(-pow((absLatC - 0.55) / 0.24, 2.0)) * 0.58 + itczTrough * 0.52 + stormCore * 0.45;
+        float cirrusAnvil = smoothstep(0.54, 0.85, cirrusN * 0.66 + jetZone * 0.38) * smoothstep(0.12, 0.45, moisture);
+
+        vec4 tgtCloud = vec4(tradeCum, midCyclone, cirrusAnvil, stormCore);
+        newCloud = mix(cloudAdv, tgtCloud, clamp(dtW * 0.48, 0.0, 0.62));
+    }
 
     imageStore(outAtmosphere, gid, vec4(newWind.x, newWind.y, pressure, moisture));
     imageStore(outClimate, gid, vec4(surfTemp, precip, climC.z, climC.w));
-    imageStore(outCloud, gid, vec4(newCloud.x, newCloud.y, 0.0, 0.0));
+    if (fullWeather) {
+        imageStore(outCloud, gid, clamp(newCloud, 0.0, 1.0));
+    }
 }
 )GLSL";
 
@@ -2063,9 +2197,10 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     float sLat = (uv.y - 0.5) * PI;
     float absLat = abs(sLat);
-    vec4 nb = texelFetch(texNormalBiome, gid, 0);
-    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
-    vec2 gradE = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
+    vec4 nbRaw = texelFetch(texNormalBiome, gid, 0);
+    vec3 nbN = vec3(nbRaw.x * 2.0 - 1.0, nbRaw.y * 2.0 - 1.0, nbRaw.z);
+    float invGradScale = 1.0 / (1.15 * max(0.15, nbN.z));
+    vec2 gradE = vec2(-nbN.x * invGradScale, -nbN.y * invGradScale);
     float oro = max(0.0, dot(atmo.xy, gradE)) * 2.2;
     float rSh = max(0.0, -dot(atmo.xy, gradE)) * 1.1;
     float itcz = exp(-pow(sLat * 5.0, 2.0)) * 0.22;
@@ -2237,9 +2372,10 @@ void main() {
     float rawV = mix(oAdv.y, gyreDriveV, clamp(dtW * 0.35, 0.0, 0.55));
 
     // Recover coastline slope gradient from cached normalBiome
-    vec4 nb = texelFetch(texNormalBiome, gid, 0);
-    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
-    vec2 gradE = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
+    vec4 nbRaw = texelFetch(texNormalBiome, gid, 0);
+    vec3 nbN = vec3(nbRaw.x * 2.0 - 1.0, nbRaw.y * 2.0 - 1.0, nbRaw.z);
+    float invGradScale = 1.0 / (1.15 * max(0.15, nbN.z));
+    vec2 gradE = vec2(-nbN.x * invGradScale, -nbN.y * invGradScale);
     float slopeMag = length(gradE);
     float nextUpwell = oAdv.w * exp(-dtW * 0.45);
     if (elev > -1.8 && slopeMag > 0.05) {
@@ -2326,7 +2462,7 @@ void main() {
             vec4 c = texelFetch(texCrust, p, 0);
             vec4 t = texelFetch(texTectonic, p, 0);
             vec4 l = texelFetch(texClimate, p, 0);
-            vec2 cl = texelFetch(texCloud, p, 0).xy;
+            vec4 cl = (u.extra.w >= 1.5) ? texelFetch(texCloud, p, 0) : vec4(0.0);
             vec4 fl = texelFetch(texFlora, p, 0);
             vec4 pv = texelFetch(texProvince, p, 0);
 
@@ -2335,7 +2471,7 @@ void main() {
             float tempC = l.x;
             float precip = l.y;
             float ice = clamp(l.z, 0.0, 1.0);
-            float cloudCov = clamp(cl.x * 0.72 + cl.y * 0.45, 0.0, 1.0);
+            float cloudCov = clamp(max(cl.a, max(cl.g, cl.r * 0.72 + cl.b * 0.45)), 0.0, 1.0);
             float bio = clamp(fl.x, 0.0, 1.0);
             float lip = pv.z;
 
@@ -2413,7 +2549,7 @@ layout(binding = 0) uniform sampler2D texHydro;
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(binding = 1, rgba16f) uniform readonly image2D inClimate;
-layout(binding = 2, rgba16f) uniform writeonly image2D outNormalBiome;
+layout(binding = 2, rgba8)   uniform writeonly image2D outNormalBiome;
 
 layout(std140, binding = 0) uniform SimUniforms {
     uvec4 gridInfo;
@@ -2494,7 +2630,8 @@ void main() {
     vec4 clim = imageLoad(inClimate, gid);
     vec4 hydro = texelFetch(texHydro, gid, 0);
     float absLat = abs((float(gid.y) + 0.5) / float(H) - 0.5) * 2.0;
-    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat, hydro.w, crust.x)));
+    float bid = classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat, hydro.w, crust.x);
+    imageStore(outNormalBiome, gid, vec4(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, clamp(n.z, 0.0, 1.0), bid / 255.0));
 }
 )GLSL";
 
@@ -2512,10 +2649,10 @@ struct SliceColumn {
 };
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(binding = 2, rgba16f) uniform readonly image2D inMantle;
 layout(binding = 3, rgba16f) uniform readonly image2D inClimate;
-layout(binding = 4, rg16f)   uniform readonly image2D inCloud;
+layout(binding = 4, rgba8)   uniform readonly image2D inCloud;
 
 layout(std430, binding = 1) buffer SliceBuffer {
     SliceColumn cols[];
@@ -2559,13 +2696,13 @@ void main() {
     vec4 tect  = imageLoad(inTectonic, coord);
     vec4 mant  = imageLoad(inMantle, coord);
     vec4 clim  = imageLoad(inClimate, coord);
-    vec2 cld   = imageLoad(inCloud, coord).xy;
+    vec4 cld   = (u.extra.w >= 1.5) ? imageLoad(inCloud, coord) : vec4(0.0);
 
     SliceColumn col;
     col.crust   = crust;
     col.tect    = tect;
     col.mantle  = mant;
-    col.climate = vec4(clim.x, clim.y, clim.z, clamp(cld.x * 0.75 + cld.y * 0.55, 0.0, 1.0));
+    col.climate = vec4(clim.x, clim.y, clim.z, clamp(max(cld.a, max(cld.g, cld.r * 0.75 + cld.b * 0.48)), 0.0, 1.0));
     sliceBuf.cols[idx] = col;
 }
 )GLSL";
@@ -2937,14 +3074,16 @@ void main() {
                  ? (blendWth ? mix(sampleMode(texClimatePrev, uv, W, H, interpMode), sampleMode(texClimateCurr, uv, W, H, interpMode), aWth)
                              : sampleMode(texClimateCurr, uv, W, H, interpMode))
                  : vec4(0.0);
-    vec2 cloud   = (needRelief && u.toggles0.y > 0.5)
-                 ? sampleMode(texCloudCurr, uv, W, H, interpMode).xy
-                 : vec2(0.0);
-    vec4 normBio = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
-    int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w)), 0, 25);
+    bool fullWeather = (u.globeFwd.w > 0.5);
+    vec4 cloud   = (needRelief && u.toggles0.y > 0.5 && fullWeather)
+                 ? sampleMode(texCloudCurr, uv, W, H, interpMode)
+                 : vec4(0.0);
+    vec4 normBioRaw = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
+    vec3 normBioN = vec3(normBioRaw.x * 2.0 - 1.0, normBioRaw.y * 2.0 - 1.0, normBioRaw.z);
+    int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w * 255.0)), 0, 25);
 
     float elev = crust.w - seaLevel;
-    vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
+    vec3 normal = normalize(vec3(normBioN.xy, max(0.08, normBioN.z)));
     float ndl = clamp(dot(normal, sunDir), 0.0, 1.0);
     float shade = (elev < 0.0) ? (0.68 + 0.48 * ndl) : (0.42 + 0.72 * ndl);
 
@@ -3012,11 +3151,34 @@ void main() {
             lRelief = mix(lRelief, magmaOcean, molten * 0.92);
         }
 
-        if (u.toggles0.y > 0.5) {
-            float storm = clamp(haz.z * 0.85 + max(0.0, cloud.x - 0.30) * 1.15, 0.0, 0.72);
-            if (storm > 0.16) {
-                vec3 stormWhite = mix(vec3(0.84, 0.88, 0.92), vec3(0.96, 0.97, 0.99), ndl * 0.6 + 0.4);
-                lRelief = mix(lRelief, stormWhite, smoothstep(0.16, 0.72, storm) * 0.62);
+        // Distinct 3-layer clouds + storm towers when fullWeather & Clouds toggle are enabled (zero ocean mist)
+        if (fullWeather && u.toggles0.y > 0.5) {
+            vec2 shUV = vec2(fract(uv.x - sunDir.x * 0.0038 + 1.0), clamp(uv.y - sunDir.y * 0.0038, 0.001, 0.999));
+            vec4 shCld = sampleMode(texCloudCurr, shUV, W, H, (interpMode == 0) ? 0 : 1);
+            float shAlpha = clamp(smoothstep(0.22, 0.85, shCld.r) * 0.28 +
+                                  smoothstep(0.20, 0.82, shCld.g) * 0.36 +
+                                  smoothstep(0.20, 0.82, shCld.a) * 0.45, 0.0, 0.48);
+            lRelief *= (1.0 - shAlpha * 0.50);
+
+            float cCum   = smoothstep(0.18, 0.78, cloud.r);
+            float cFront = smoothstep(0.16, 0.74, cloud.g);
+            float cCir   = smoothstep(0.18, 0.82, cloud.b);
+            float cStorm = smoothstep(0.16, 0.70, max(haz.z * 0.85, cloud.a));
+
+            if (cCum > 0.01) {
+                vec3 cumCol = mix(vec3(0.76, 0.82, 0.89), vec3(0.99, 0.99, 0.97), ndl * 0.65 + 0.35);
+                lRelief = mix(lRelief, cumCol, cCum * 0.84);
+            }
+            if (cFront > 0.01) {
+                vec3 frCol = mix(vec3(0.66, 0.73, 0.82), vec3(0.95, 0.97, 1.00), ndl * 0.58 + 0.42);
+                lRelief = mix(lRelief, frCol, cFront * 0.88);
+            }
+            if (cCir > 0.01) {
+                lRelief = mix(lRelief, vec3(0.93, 0.96, 1.00), cCir * 0.52);
+            }
+            if (cStorm > 0.01) {
+                vec3 stCol = mix(vec3(0.84, 0.88, 0.94), vec3(1.00, 1.00, 1.00), ndl * 0.50 + 0.50);
+                lRelief = mix(lRelief, stCol, cStorm * 0.94);
             }
         }
         color += lRelief * u.lensW0.x;
@@ -3408,7 +3570,9 @@ layout(location = 0) out vec4 fragColor;
 layout(binding = 0) uniform sampler2D fontAtlas;
 
 void main() {
-    float alpha = texture(fontAtlas, vUV).a;
+    float dist = texture(fontAtlas, vUV).a;
+    float edgeW = clamp(fwidth(dist) * 0.72, 0.015, 0.24);
+    float alpha = (dist >= 0.995) ? 1.0 : smoothstep(0.5 - edgeW, 0.5 + edgeW, dist);
     fragColor = vec4(vColor.rgb, vColor.a * alpha);
 }
 )GLSL";

@@ -300,6 +300,9 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.eraModal.selected = hudState.activeEarthEra;
     hudState.climate.autoDisasters = settings.autoDisasters;
     hudState.climate.autoCO2 = settings.autoCO2;
+    hudState.climate.fullWeatherEnabled = settings.fullWeatherEnabled;
+    hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+    hudState.toggles.clouds = settings.fullWeatherEnabled;
     hudState.config.gpuDriverName = backend->driverName();
     hudState.config.activeBackendLabel = std::string(backendKindShortName(backend->kind()));
     hudState.config.activeBackendKind = backend->kind();
@@ -481,16 +484,30 @@ int main(int /*argc*/, char** /*argv*/) {
     // ----------------------------------------------------------------------
     // Phase 2: Initialize Simulation Grid & Enter Live Sandbox
     // ----------------------------------------------------------------------
+    hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+    hudState.climate.fullWeatherEnabled = settings.fullWeatherEnabled;
+    backend->setFullWeatherEnabled(hudState.worldHasFullWeather);
     if (launchedWithBlueprint) {
         backend->setWorldBlueprint(&blueprint);
     } else {
         backend->setWorldBlueprint(nullptr);
     }
     if (!backend->initSim(sessionGridW, sessionGridH, settings.seed)) {
-        std::fprintf(stderr, "[Lithos] Failed to initialize %s simulation backend.\n",
-                     backendKindShortName(backend->kind()).data());
-        backend->shutdown();
-        return 1;
+        // Auto-fallback to safe 2048x1024 or 512x256 if 8K/4K initSim failed OOM
+        std::fprintf(stderr, "[Lithos] Init %ux%u failed; falling back to safe grid %ux%u.\n",
+                     sessionGridW, sessionGridH, backend->defaultGridWidth(), backend->defaultGridHeight());
+        sessionGridW = backend->defaultGridWidth();
+        sessionGridH = backend->defaultGridHeight();
+        settings.gridWidth = sessionGridW;
+        settings.gridHeight = sessionGridH;
+        saveAppSettings(settings);
+        if (!backend->initSim(sessionGridW, sessionGridH, settings.seed)) {
+            std::fprintf(stderr, "[Lithos] Failed to initialize %s simulation backend.\n",
+                         backendKindShortName(backend->kind()).data());
+            backend->shutdown();
+            return 1;
+        }
+        hudState.showToast("Memory limit hit — fell back to " + std::to_string(sessionGridW) + "x" + std::to_string(sessionGridH), 4.5f);
     }
 
     hudState.config.open = false;
@@ -501,11 +518,13 @@ int main(int /*argc*/, char** /*argv*/) {
     hudState.toggles.globeView = settings.globeView;
     hudState.toggles.showRivers = settings.showRivers;
     hudState.toggles.showCurrents = settings.showCurrents;
+    hudState.toggles.clouds = hudState.worldHasFullWeather;
     hudState.interpMode = settings.interpMode;
     hudState.activeEarthEra = EarthEra(std::min<uint32_t>(settings.lastEarthEra, kEarthEraCount - 1));
     hudState.eraModal.selected = hudState.activeEarthEra;
     hudState.climate.autoDisasters = settings.autoDisasters;
     hudState.climate.autoCO2 = settings.autoCO2;
+    hudState.climate.fullWeatherEnabled = hudState.worldHasFullWeather;
     hudState.seed = settings.seed;
     hudState.gridW = sessionGridW;
     hudState.gridH = sessionGridH;
@@ -615,6 +634,10 @@ int main(int /*argc*/, char** /*argv*/) {
         hudState.activeEarthEra = era;
         hudState.eraModal.selected = era;
         settings.lastEarthEra = uint32_t(era);
+        hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+        hudState.climate.fullWeatherEnabled = hudState.worldHasFullWeather;
+        hudState.toggles.clouds = hudState.worldHasFullWeather;
+        backend->setFullWeatherEnabled(hudState.worldHasFullWeather);
         seasonPhase = 0.3f;
         backend->setWorldBlueprint(&blueprint);
         backend->regenerate(hudState.seed, hudState.climate);
@@ -968,6 +991,10 @@ int main(int /*argc*/, char** /*argv*/) {
             syncTextInput(false);
             if (runBlueprintEditorModal(*backend, blueprint, bpEditor, hudState.seed, seedRng, running)) {
                 timeMa = 0.0f;
+                hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+                hudState.climate.fullWeatherEnabled = hudState.worldHasFullWeather;
+                hudState.toggles.clouds = hudState.worldHasFullWeather;
+                backend->setFullWeatherEnabled(hudState.worldHasFullWeather);
                 backend->setWorldBlueprint(&blueprint);
                 backend->regenerate(hudState.seed, hudState.climate);
                 history.clear();
@@ -1029,11 +1056,17 @@ int main(int /*argc*/, char** /*argv*/) {
             bool seedChanged = (settings.seed != prev.seed);
 
             if (gridChanged) {
+                // Creating a fresh resized world picks up Next New World Full Weather preference
+                bool prevWeather = hudState.worldHasFullWeather;
+                hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+                hudState.climate.fullWeatherEnabled = hudState.worldHasFullWeather;
+                backend->setFullWeatherEnabled(hudState.worldHasFullWeather);
                 if (backend->resize(sessionGridW, sessionGridH, settings.seed, hudState.climate)) {
                     timeMa = 0.0f;
                     hudState.gridW = sessionGridW;
                     hudState.gridH = sessionGridH;
                     hudState.seed = settings.seed;
+                    hudState.toggles.clouds = hudState.worldHasFullWeather;
                     history.clear();
                     vitalsAccum = 0.25;
                     historyAccum = 0.40;
@@ -1042,11 +1075,23 @@ int main(int /*argc*/, char** /*argv*/) {
                     hudState.showToast("Resized Grid to " + std::to_string(sessionGridW) + "x" +
                                        std::to_string(sessionGridH));
                 } else {
-                    hudState.showToast("Grid Resize Failed");
+                    // OOM rollback: preserve previous active grid & settings
+                    sessionGridW = prevSessionW;
+                    sessionGridH = prevSessionH;
+                    settings.gridWidth = prev.gridWidth;
+                    settings.gridHeight = prev.gridHeight;
+                    hudState.worldHasFullWeather = prevWeather;
+                    hudState.climate.fullWeatherEnabled = prevWeather;
+                    backend->setFullWeatherEnabled(prevWeather);
+                    hudState.showToast("Insufficient RAM/VRAM — Kept Previous Grid", 3.8f);
                 }
             } else if (seedChanged) {
                 timeMa = 0.0f;
                 hudState.seed = settings.seed;
+                hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+                hudState.climate.fullWeatherEnabled = hudState.worldHasFullWeather;
+                hudState.toggles.clouds = hudState.worldHasFullWeather;
+                backend->setFullWeatherEnabled(hudState.worldHasFullWeather);
                 backend->setWorldBlueprint(nullptr);
                 blueprint.active = false;
                 backend->regenerate(settings.seed, hudState.climate);
@@ -1056,6 +1101,8 @@ int main(int /*argc*/, char** /*argv*/) {
                 backend->requestPlanetVitals();
                 needsVisualRefresh = true;
                 hudState.showToast("Regenerated Seed #" + std::to_string(settings.seed));
+            } else if (settings.fullWeatherEnabled != hudState.worldHasFullWeather) {
+                hudState.showToast("Saved — Full Weather Toggle Applies to Next New World", 3.4f);
             } else if (settings.backend != hudState.config.startupBackendPref) {
                 hudState.showToast("Saved — Restart to Switch Backend", 3.4f);
             } else if (settings.enableValidation != backend->validationActive() &&
@@ -1078,6 +1125,10 @@ int main(int /*argc*/, char** /*argv*/) {
             settings.seed = hudState.seed;
             saveAppSettings(settings);
             timeMa = 0.0f;
+            hudState.worldHasFullWeather = settings.fullWeatherEnabled;
+            hudState.climate.fullWeatherEnabled = hudState.worldHasFullWeather;
+            hudState.toggles.clouds = hudState.worldHasFullWeather;
+            backend->setFullWeatherEnabled(hudState.worldHasFullWeather);
             backend->setWorldBlueprint(nullptr);
             blueprint.active = false;
             backend->regenerate(hudState.seed, hudState.climate);
@@ -1104,6 +1155,8 @@ int main(int /*argc*/, char** /*argv*/) {
             WorldSnapshot snap;
             if (loadWorldSnapshot(settings.snapshotPath, snap)) {
                 bool ok = true;
+                bool prevWeather = hudState.worldHasFullWeather;
+                backend->setFullWeatherEnabled(snap.climate.fullWeatherEnabled);
                 if (snap.gridW != backend->gridW() || snap.gridH != backend->gridH()) {
                     ok = backend->resize(snap.gridW, snap.gridH, snap.seed, snap.climate);
                     if (ok) {
@@ -1111,6 +1164,8 @@ int main(int /*argc*/, char** /*argv*/) {
                         sessionGridH = snap.gridH;
                         hudState.gridW = snap.gridW;
                         hudState.gridH = snap.gridH;
+                    } else {
+                        backend->setFullWeatherEnabled(prevWeather);
                     }
                 }
                 if (ok && backend->importSnapshot(snap, hudState.climate)) {
@@ -1119,6 +1174,8 @@ int main(int /*argc*/, char** /*argv*/) {
                     timeMa = snap.timeMa;
                     seasonPhase = snap.seasonPhase;
                     hudState.climate = snap.climate;
+                    hudState.worldHasFullWeather = snap.climate.fullWeatherEnabled;
+                    hudState.toggles.clouds = snap.climate.fullWeatherEnabled;
                     prevAutoCO2 = hudState.climate.autoCO2;
                     slice = snap.slice;
                     history = snap.history;
@@ -1207,7 +1264,8 @@ int main(int /*argc*/, char** /*argv*/) {
         simU.shiftHeld = shiftHeld ? 1.0f : 0.0f;
         simU.autoDisasters = hudState.climate.autoDisasters ? 1.0f : 0.0f;
         simU.disasterSeed = float(frameIndex & 0xFFFFu);
-        simU.isGlobe = (cam.mode == ProjectionMode::Globe3D) ? 1.0f : 0.0f;
+        simU.isGlobe = ((cam.mode == ProjectionMode::Globe3D) ? 1.0f : 0.0f) +
+                       (hudState.worldHasFullWeather ? 2.0f : 0.0f);
 
         simU.sliceStartU = slice.startU;
         simU.sliceStartV = slice.startV;
@@ -1363,7 +1421,7 @@ int main(int /*argc*/, char** /*argv*/) {
         worldU.sunDirZ = 0.64f;
         worldU.gridW = float(backend->gridW());
         worldU.gridH = float(backend->gridH());
-        worldU.showClouds = hudState.toggles.clouds ? 1.0f : 0.0f;
+        worldU.showClouds = (hudState.worldHasFullWeather && hudState.toggles.clouds) ? 1.0f : 0.0f;
         worldU.showWindArrows = hudState.toggles.windArrows ? 1.0f : 0.0f;
         worldU.showBoundaries = hudState.toggles.plateBoundaries ? 1.0f : 0.0f;
         worldU.showGrid = hudState.toggles.gridLines ? 1.0f : 0.0f;
@@ -1383,6 +1441,7 @@ int main(int /*argc*/, char** /*argv*/) {
         cam.writeGlobeUniforms(worldU);
         worldU.globeRight[3] = lensWeights[9];
         worldU.globeUp[3] = hudState.toggles.showCurrents ? 1.0f : 0.0f;
+        worldU.globeFwd[3] = hudState.worldHasFullWeather ? 1.0f : 0.0f;
 
         SliceDrawerRect sliceRect = hud.computeSliceRect(viewW, viewH, hudState.toggles);
         SliceRenderUniforms sliceU{};

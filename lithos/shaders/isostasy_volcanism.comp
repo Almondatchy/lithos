@@ -4,12 +4,11 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 // Set 0: Read-only storage textures
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inMantle;
 
 // Set 1: Read-write storage textures
 layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 1, rgba16f) uniform image2D ioTectonic;
 
 // Set 2: Uniform buffer
 layout(set = 2, binding = 0, std140) uniform SimUniforms {
@@ -57,6 +56,14 @@ float sphereHotspotDist(vec2 a, vec2 b) {
     return sqrt(dx * dx + dy * dy);
 }
 
+float oceanCoolingElevKm(float ageNorm) {
+    float tMa = clamp(ageNorm, 0.0, 1.2) * 160.0;
+    if (tMa < 20.0) {
+        return -2.600 - 0.365 * sqrt(max(0.0, tMa));
+    }
+    return -5.651 + 2.473 * exp(-0.0278 * tMa);
+}
+
 void main() {
     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
     int W = int(u.gridInfo.x);
@@ -64,7 +71,7 @@ void main() {
     if (gid.x >= W || gid.y >= H) return;
 
     vec4 crust = imageLoad(inCrust, gid);
-    vec4 tect  = imageLoad(inTectonic, gid);
+    vec4 tect  = imageLoad(ioTectonic, gid);
     vec4 mant  = imageLoad(inMantle, gid);
 
     float dtGeo = u.timeInfo.x;
@@ -124,7 +131,7 @@ void main() {
         float rhoC = 2.72;
         float contMask = smoothstep(2.0, 12.0, crust.x);
         float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.35 + crust.z * 0.46;
-        float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
+        float oElev = oceanCoolingElevKm(mant.z) + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
         float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.85 + plumeBoost * 1.65;
         if (tect.z < -0.15 && contMask < 0.4) {
             targetElev += tect.z * 3.2;
@@ -137,5 +144,5 @@ void main() {
     }
 
     imageStore(outCrust, gid, crust);
-    imageStore(outTectonic, gid, tect);
+    imageStore(ioTectonic, gid, tect);
 }

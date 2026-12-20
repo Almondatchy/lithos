@@ -61,12 +61,33 @@ struct GridPreset {
     uint32_t approxVramMB;
 };
 
-inline constexpr std::array<GridPreset, 4> kGridPresets{{
-    {  512,  256,  "512x256",    21 },
-    { 1024,  512, "1024x512",    84 },
-    { 2048, 1024, "2048x1024",  336 },
-    { 4096, 2048, "4096x2048", 1344 }
+inline constexpr std::array<GridPreset, 5> kGridPresets{{
+    {  512,  256,  "512x256",    19 },
+    { 1024,  512, "1024x512",    71 },
+    { 2048, 1024, "2048x1024",  282 },
+    { 4096, 2048, "4096x2048", 1130 },
+    { 8192, 4096, "8192x4096", 4520 }
 }};
+
+enum class MemorySafety : uint8_t {
+    Safe = 0,
+    Tight = 1,
+    OverBudget = 2
+};
+
+struct SystemMemoryInfo {
+    uint64_t totalRamMB = 8192;
+    uint64_t availRamMB = 4096;
+    uint64_t estVramBudgetMB = 4096;
+};
+
+struct GridMemoryCheck {
+    uint32_t estVramMB = 0;
+    uint32_t estRamMB = 0;
+    uint64_t availRamMB = 4096;
+    uint64_t budgetVramMB = 4096;
+    MemorySafety safety = MemorySafety::Safe;
+};
 
 inline constexpr std::array<float, 5> kSimSpeedPresets{{ 0.25f, 0.5f, 1.0f, 2.0f, 4.0f }};
 
@@ -99,6 +120,7 @@ struct AppSettings {
     bool globeView = false;
     bool autoDisasters = true;
     bool autoCO2 = true;
+    bool fullWeatherEnabled = true;
     InterpMode interpMode = InterpMode::BicubicAA;
     bool showRivers = true;
     bool showCurrents = false;
@@ -115,6 +137,8 @@ bool loadAppSettings(AppSettings& outSettings);
 bool saveAppSettings(const AppSettings& settings);
 uint32_t findGridPresetIndex(uint32_t w, uint32_t h);
 uint32_t findSimSpeedIndex(float speed);
-uint32_t estimateGridVramMB(uint32_t w, uint32_t h);
+uint32_t estimateGridVramMB(uint32_t w, uint32_t h, bool fullWeather = true);
+SystemMemoryInfo querySystemMemoryInfo();
+GridMemoryCheck evaluateGridMemoryBudget(uint32_t w, uint32_t h, bool fullWeather, bool isCpuBackend);
 
 } // namespace lithos

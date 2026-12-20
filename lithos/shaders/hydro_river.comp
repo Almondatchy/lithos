@@ -8,7 +8,7 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inAtmosphere;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inClimate;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inHazard;
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inHydro;
-layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inNormalBiome;
+layout(set = 0, binding = 5, rgba8)   uniform readonly image2D inNormalBiome;
 
 // Set 1: Write-only storage texture (R=riverFlow, G=precipRate, B=wetness, A=snowPhase)
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outHydro;
@@ -67,9 +67,10 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     float sLat = (uv.y - 0.5) * PI;
     float absLat = abs(sLat);
-    vec4 nb = imageLoad(inNormalBiome, gid);
-    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
-    vec2 gradE = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
+    vec4 nbRaw = imageLoad(inNormalBiome, gid);
+    vec3 nbN = vec3(nbRaw.x * 2.0 - 1.0, nbRaw.y * 2.0 - 1.0, nbRaw.z);
+    float invGradScale = 1.0 / (1.15 * max(0.15, nbN.z));
+    vec2 gradE = vec2(-nbN.x * invGradScale, -nbN.y * invGradScale);
     float oro = max(0.0, dot(atmo.xy, gradE)) * 2.2;
     float rSh = max(0.0, -dot(atmo.xy, gradE)) * 1.1;
     float itcz = exp(-pow(sLat * 5.0, 2.0)) * 0.22;

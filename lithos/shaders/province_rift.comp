@@ -2,19 +2,15 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-// Set 0: Read-only resources (sampler 0, then readonly storage textures 1..5)
+// Set 0: Read-only resources (sampler 0, then readonly storage texture 1)
 layout(set = 0, binding = 0) uniform sampler2D texBlueprint;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 2, rgba32f) uniform readonly image2D inTectonic;
-layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inMantle;
-layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inClimate;
-layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inProvince;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inClimate;
 
-// Set 1: Write-only storage textures 0..3
-layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
-layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
-layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D outProvince;
+// Set 1: In-place read-write storage textures 0..3
+layout(set = 1, binding = 0, rgba32f) uniform image2D ioCrust;
+layout(set = 1, binding = 1, rgba16f) uniform image2D ioTectonic;
+layout(set = 1, binding = 2, rgba16f) uniform image2D ioMantle;
+layout(set = 1, binding = 3, rgba16f) uniform image2D ioProvince;
 
 // Set 2: Uniform buffer
 layout(set = 2, binding = 0, std140) uniform SimUniforms {
@@ -85,10 +81,10 @@ void main() {
     if (gid.x >= W || gid.y >= H) return;
 
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
-    vec4 crust = imageLoad(inCrust, gid);
-    vec4 tect  = imageLoad(inTectonic, gid);
-    vec4 mant  = imageLoad(inMantle, gid);
-    vec4 prov  = imageLoad(inProvince, gid);
+    vec4 crust = imageLoad(ioCrust, gid);
+    vec4 tect  = imageLoad(ioTectonic, gid);
+    vec4 mant  = imageLoad(ioMantle, gid);
+    vec4 prov  = imageLoad(ioProvince, gid);
 
     // 1. Seed mode (dtGeo < -0.5)
     if (u.timeInfo.x < -0.5) {
@@ -120,10 +116,10 @@ void main() {
                 p.w = 0.18;
             }
         }
-        imageStore(outCrust, gid, crust);
-        imageStore(outTectonic, gid, tect);
-        imageStore(outMantle, gid, mant);
-        imageStore(outProvince, gid, p);
+        imageStore(ioCrust, gid, crust);
+        imageStore(ioTectonic, gid, tect);
+        imageStore(ioMantle, gid, mant);
+        imageStore(ioProvince, gid, p);
         return;
     }
 
@@ -184,10 +180,10 @@ void main() {
                 }
             }
         }
-        imageStore(outCrust, gid, crust);
-        imageStore(outTectonic, gid, tect);
-        imageStore(outMantle, gid, mant);
-        imageStore(outProvince, gid, prov);
+        imageStore(ioCrust, gid, crust);
+        imageStore(ioTectonic, gid, tect);
+        imageStore(ioMantle, gid, mant);
+        imageStore(ioProvince, gid, prov);
         return;
     }
 
@@ -240,8 +236,8 @@ void main() {
         }
     }
 
-    imageStore(outCrust, gid, crust);
-    imageStore(outTectonic, gid, tect);
-    imageStore(outMantle, gid, mant);
-    imageStore(outProvince, gid, prov);
+    imageStore(ioCrust, gid, crust);
+    imageStore(ioTectonic, gid, tect);
+    imageStore(ioMantle, gid, mant);
+    imageStore(ioProvince, gid, prov);
 }

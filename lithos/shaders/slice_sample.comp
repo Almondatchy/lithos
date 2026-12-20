@@ -11,10 +11,10 @@ struct SliceColumn {
 
 // Set 0: Read-only storage textures
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inClimate;
-layout(set = 0, binding = 4, rg16f)   uniform readonly image2D inCloud;
+layout(set = 0, binding = 4, rgba8)   uniform readonly image2D inCloud;
 
 // Set 1: Read-write storage buffer
 layout(set = 1, binding = 0, std430) buffer SliceBuffer {
@@ -61,12 +61,12 @@ void main() {
     vec4 tect  = imageLoad(inTectonic, coord);
     vec4 mant  = imageLoad(inMantle, coord);
     vec4 clim  = imageLoad(inClimate, coord);
-    vec2 cld   = imageLoad(inCloud, coord).xy;
+    vec4 cld   = (u.extra.w >= 1.5) ? imageLoad(inCloud, coord) : vec4(0.0);
 
     SliceColumn col;
     col.crust   = crust;
     col.tect    = tect;
     col.mantle  = mant;
-    col.climate = vec4(clim.x, clim.y, clim.z, clamp(cld.x * 0.75 + cld.y * 0.55, 0.0, 1.0));
+    col.climate = vec4(clim.x, clim.y, clim.z, clamp(max(cld.a, max(cld.g, cld.r * 0.75 + cld.b * 0.48)), 0.0, 1.0));
     sliceBuf.cols[idx] = col;
 }

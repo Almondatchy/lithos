@@ -17,7 +17,8 @@ bool Renderer::init(const GpuContext& gpu) {
     samplerWrap_ = gpu_->createNearestWrapSampler();
     samplerLinearWrap_ = gpu_->createLinearWrapSampler();
     samplerClamp_ = gpu_->createNearestClampSampler();
-    if (!samplerWrap_ || !samplerLinearWrap_ || !samplerClamp_) return false;
+    samplerLinearClamp_ = gpu_->createLinearClampSampler();
+    if (!samplerWrap_ || !samplerLinearWrap_ || !samplerClamp_ || !samplerLinearClamp_) return false;
 
     // Upload procedural bitmap font atlas (includes solid white texel for UI quads)
     fontAtlas_ = FontAtlasData::build();
@@ -59,9 +60,10 @@ void Renderer::shutdown() {
     if (hudTB_)       { SDL_ReleaseGPUTransferBuffer(dev, hudTB_); hudTB_ = nullptr; }
     if (hudVbo_)      { SDL_ReleaseGPUBuffer(dev, hudVbo_); hudVbo_ = nullptr; }
     if (fontTex_)     { SDL_ReleaseGPUTexture(dev, fontTex_); fontTex_ = nullptr; }
-    if (samplerWrap_)       { SDL_ReleaseGPUSampler(dev, samplerWrap_); samplerWrap_ = nullptr; }
-    if (samplerLinearWrap_) { SDL_ReleaseGPUSampler(dev, samplerLinearWrap_); samplerLinearWrap_ = nullptr; }
-    if (samplerClamp_)      { SDL_ReleaseGPUSampler(dev, samplerClamp_); samplerClamp_ = nullptr; }
+    if (samplerWrap_)        { SDL_ReleaseGPUSampler(dev, samplerWrap_); samplerWrap_ = nullptr; }
+    if (samplerLinearWrap_)  { SDL_ReleaseGPUSampler(dev, samplerLinearWrap_); samplerLinearWrap_ = nullptr; }
+    if (samplerClamp_)       { SDL_ReleaseGPUSampler(dev, samplerClamp_); samplerClamp_ = nullptr; }
+    if (samplerLinearClamp_) { SDL_ReleaseGPUSampler(dev, samplerLinearClamp_); samplerLinearClamp_ = nullptr; }
 
     gpu_ = nullptr;
 }
@@ -302,26 +304,30 @@ void Renderer::renderFrame(
     // ------------------------------------------------------------------
     SDL_BindGPUGraphicsPipeline(rpass, pipeWorld_);
     SDL_GPUTextureSamplerBinding worldBindings[15]{
-        { sim.crust().prev(),    samplerLinearWrap_ },
-        { sim.crust().curr(),    samplerLinearWrap_ },
-        { sim.province().curr(), samplerLinearWrap_ },
-        { sim.tectonic().curr(), samplerWrap_ },
-        { sim.mantle().curr(),   samplerLinearWrap_ },
-        { sim.atmo().prev(),     samplerLinearWrap_ },
-        { sim.atmo().curr(),     samplerLinearWrap_ },
-        { sim.climate().prev(),  samplerLinearWrap_ },
-        { sim.climate().curr(),  samplerLinearWrap_ },
-        { sim.ocean().curr(),    samplerLinearWrap_ },
-        { sim.cloud().curr(),    samplerLinearWrap_ },
-        { sim.normalBiome(),     samplerLinearWrap_ },
-        { sim.flora().curr(),    samplerLinearWrap_ },
-        { sim.hazard().curr(),   samplerLinearWrap_ },
-        { sim.hydro().curr(),    samplerLinearWrap_ }
+        { sim.crust(),       samplerLinearWrap_ },
+        { sim.crust(),       samplerLinearWrap_ },
+        { sim.province(),    samplerLinearWrap_ },
+        { sim.tectonic(),    samplerWrap_ },
+        { sim.mantle(),      samplerLinearWrap_ },
+        { sim.atmo(),        samplerLinearWrap_ },
+        { sim.atmo(),        samplerLinearWrap_ },
+        { sim.climate(),     samplerLinearWrap_ },
+        { sim.climate(),     samplerLinearWrap_ },
+        { sim.ocean(),       samplerLinearWrap_ },
+        { sim.cloud(),       samplerLinearWrap_ },
+        { sim.normalBiome(), samplerLinearWrap_ },
+        { sim.flora(),       samplerLinearWrap_ },
+        { sim.hazard(),      samplerLinearWrap_ },
+        { sim.hydro(),       samplerLinearWrap_ }
     };
+    WorldRenderUniforms wu = worldU;
+    wu.interpGeoAlpha = 1.0f;
+    wu.interpWeatherAlpha = 1.0f;
+    wu.globeFwd[3] = sim.fullWeatherEnabled() ? 1.0f : 0.0f;
     SDL_GPUBuffer* plateBuf = sim.plateBuffer();
     SDL_BindGPUFragmentSamplers(rpass, 0, worldBindings, 15);
     SDL_BindGPUFragmentStorageBuffers(rpass, 0, &plateBuf, 1);
-    SDL_PushGPUFragmentUniformData(cmd, 0, &worldU, sizeof(worldU));
+    SDL_PushGPUFragmentUniformData(cmd, 0, &wu, sizeof(wu));
     SDL_DrawGPUPrimitives(rpass, 3, 1, 0, 0);
 
     // ------------------------------------------------------------------
@@ -347,7 +353,7 @@ void Renderer::renderFrame(
     if (!hudVerts_.empty()) {
         HudUniforms hudU{ float(swapW), float(swapH), 0.0f, 0.0f };
         SDL_GPUBufferBinding vboBind{ hudVbo_, 0 };
-        SDL_GPUTextureSamplerBinding fontBind{ fontTex_, samplerClamp_ };
+        SDL_GPUTextureSamplerBinding fontBind{ fontTex_, samplerLinearClamp_ };
 
         SDL_BindGPUGraphicsPipeline(rpass, pipeHud_);
         SDL_BindGPUVertexBuffers(rpass, 0, &vboBind, 1);
@@ -385,7 +391,7 @@ void Renderer::renderHudOnly() {
     if (!hudVerts_.empty()) {
         HudUniforms hudU{ float(swapW), float(swapH), 0.0f, 0.0f };
         SDL_GPUBufferBinding vboBind{ hudVbo_, 0 };
-        SDL_GPUTextureSamplerBinding fontBind{ fontTex_, samplerClamp_ };
+        SDL_GPUTextureSamplerBinding fontBind{ fontTex_, samplerLinearClamp_ };
 
         SDL_BindGPUGraphicsPipeline(rpass, pipeHud_);
         SDL_BindGPUVertexBuffers(rpass, 0, &vboBind, 1);

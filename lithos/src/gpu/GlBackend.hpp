@@ -2,6 +2,7 @@
 
 #include "core/FontAtlas.hpp"
 #include "core/ISandboxBackend.hpp"
+#include "core/TectonicOffload.hpp"
 #include "gpu/GlLoader.hpp"
 
 #include <SDL3/SDL.h>
@@ -11,14 +12,26 @@
 
 namespace lithos {
 
-struct GlPingPong {
-    gl::GLuint a = 0;
-    gl::GLuint b = 0;
-    bool curIsA = true;
+// Compacted single-live + 4-shared-scratch GL 4.3 texture pool (~132 B/px Full, ~124 B/px Lite)
+struct GlTexPool {
+    gl::GLuint crust       = 0; // RGBA32F (16 B/px)
+    gl::GLuint tectonic    = 0; // RGBA16F ( 8 B/px, NEAREST)
+    gl::GLuint mantle      = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint atmo        = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint climate     = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint cloud       = 0; // RGBA8   ( 4 B/px, or 1x1 dummy in Lite mode)
+    gl::GLuint flora       = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint hazard      = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint hydro       = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint province    = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint ocean       = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint normalBiome = 0; // RGBA8   ( 4 B/px)
 
-    gl::GLuint curr() const { return curIsA ? a : b; }
-    gl::GLuint prev() const { return curIsA ? b : a; }
-    void swap() { curIsA = !curIsA; }
+    gl::GLuint scratch32   = 0; // RGBA32F (16 B/px)
+    gl::GLuint scratch16A  = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint scratch16B  = 0; // RGBA16F ( 8 B/px)
+    gl::GLuint scratch8    = 0; // RGBA8   ( 4 B/px, or 1x1 dummy in Lite mode)
+    bool cloudAllocatedFull = false;
 };
 
 class GlBackend : public ISandboxBackend, public IHudCanvas {
@@ -40,6 +53,8 @@ public:
     PresentModePref setPresentMode(PresentModePref requested) override;
 
     void setWorldBlueprint(const WorldBlueprint* blueprint) override;
+    void setFullWeatherEnabled(bool enabled) override;
+    bool fullWeatherEnabled() const { return fullWeatherEnabled_; }
     bool initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) override;
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) override;
     void regenerate(uint32_t seed, const ClimateParams& climate) override;
@@ -86,6 +101,11 @@ private:
     gl::GLuint linkCompute(const char* src, const char* label);
     gl::GLuint linkGraphics(const char* vsSrc, const char* fsSrc, const char* label);
 
+    bool createTexPool(uint32_t w, uint32_t h, bool fullWeather, GlTexPool& outPool) const;
+    void releaseTexPool(GlTexPool& pool) const;
+    void ensureCloudResources();
+    bool createSharedBuffers();
+    void releaseSharedBuffers();
     bool createSimResources();
     void releaseSimResources();
     gl::GLuint createTex2D(uint32_t w, uint32_t h, gl::GLenum internalFmt, bool wrapRepeat, bool linearFilter = false) const;
@@ -98,7 +118,7 @@ private:
                           std::vector<uint8_t>& outBytes) const;
     void uploadTexBytes(gl::GLuint tex, gl::GLenum format, gl::GLenum type, uint32_t bpp,
                         const std::vector<uint8_t>& bytes) const;
-    void seedProvinceAndOcean(const SimUniforms& u, bool seedProvince, bool useProvBp, bool seedOcean);
+    void seedProvinceAndOcean(const SimUniforms& u, bool seedProvince, bool seedOcean);
     void drawHudPass(int viewW, int viewH);
 
     SDL_Window* window_ = nullptr;
@@ -153,22 +173,12 @@ private:
     uint32_t worldSeed_ = 0;
     float splitAccumMa_ = 0.0f;
     uint32_t splitCount_ = 0;
+    bool fullWeatherEnabled_ = true;
     std::vector<GpuPlate> plates_;
     std::vector<float> platePhase_;
+    AsyncTectonicWorker tectonicWorker_;
 
-    GlPingPong crust_;
-    GlPingPong tectonic_;
-    gl::GLuint plateScratch_ = 0;
-    GlPingPong mantle_;
-    GlPingPong atmo_;
-    GlPingPong climate_;
-    GlPingPong cloud_;
-    GlPingPong flora_;
-    GlPingPong hazard_;
-    GlPingPong hydro_;
-    GlPingPong province_;
-    GlPingPong ocean_;
-    gl::GLuint normalBiome_ = 0;
+    GlTexPool tex_{};
     gl::GLuint blueprintTex_ = 0;
     const WorldBlueprint* blueprint_ = nullptr;
     uint32_t uploadedBpVersion_ = 0;

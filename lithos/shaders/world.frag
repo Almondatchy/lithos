@@ -357,14 +357,16 @@ void main() {
                  ? (blendWth ? mix(sampleMode(texClimatePrev, uv, W, H, interpMode), sampleMode(texClimateCurr, uv, W, H, interpMode), aWth)
                              : sampleMode(texClimateCurr, uv, W, H, interpMode))
                  : vec4(0.0);
-    vec2 cloud   = (needRelief && u.toggles0.y > 0.5)
-                 ? sampleMode(texCloudCurr, uv, W, H, interpMode).xy
-                 : vec2(0.0);
-    vec4 normBio = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
-    int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w)), 0, 25);
+    bool fullWeather = (u.globeFwd.w > 0.5);
+    vec4 cloud   = (needRelief && u.toggles0.y > 0.5 && fullWeather)
+                 ? sampleMode(texCloudCurr, uv, W, H, interpMode)
+                 : vec4(0.0);
+    vec4 normBioRaw = sampleMode(texNormalBiome, uv, W, H, (interpMode == 0) ? 0 : 1);
+    vec3 normBioN = vec3(normBioRaw.x * 2.0 - 1.0, normBioRaw.y * 2.0 - 1.0, normBioRaw.z);
+    int biomeIdN = clamp(int(round(sampleWrapNearest(texNormalBiome, uv, W, H).w * 255.0)), 0, 25);
 
     float elev = crust.w - seaLevel;
-    vec3 normal = normalize(vec3(normBio.xy, max(0.08, normBio.z)));
+    vec3 normal = normalize(vec3(normBioN.xy, max(0.08, normBioN.z)));
     float ndl = clamp(dot(normal, sunDir), 0.0, 1.0);
     float shade = (elev < 0.0) ? (0.68 + 0.48 * ndl) : (0.42 + 0.72 * ndl);
 
@@ -433,12 +435,34 @@ void main() {
             lRelief = mix(lRelief, magmaOcean, molten * 0.92);
         }
 
-        // Ocean mist removed — render only strong convective storm cores when Clouds toggle is enabled
-        if (u.toggles0.y > 0.5) {
-            float storm = clamp(haz.z * 0.85 + max(0.0, cloud.x - 0.30) * 1.15, 0.0, 0.72);
-            if (storm > 0.16) {
-                vec3 stormWhite = mix(vec3(0.84, 0.88, 0.92), vec3(0.96, 0.97, 0.99), ndl * 0.6 + 0.4);
-                lRelief = mix(lRelief, stormWhite, smoothstep(0.16, 0.72, storm) * 0.62);
+        // Distinct 3-layer clouds + storm towers when fullWeather & Clouds toggle are enabled (zero ocean mist)
+        if (fullWeather && u.toggles0.y > 0.5) {
+            vec2 shUV = vec2(fract(uv.x - sunDir.x * 0.0038 + 1.0), clamp(uv.y - sunDir.y * 0.0038, 0.001, 0.999));
+            vec4 shCld = sampleMode(texCloudCurr, shUV, W, H, (interpMode == 0) ? 0 : 1);
+            float shAlpha = clamp(smoothstep(0.22, 0.85, shCld.r) * 0.28 +
+                                  smoothstep(0.20, 0.82, shCld.g) * 0.36 +
+                                  smoothstep(0.20, 0.82, shCld.a) * 0.45, 0.0, 0.48);
+            lRelief *= (1.0 - shAlpha * 0.50);
+
+            float cCum   = smoothstep(0.18, 0.78, cloud.r);
+            float cFront = smoothstep(0.16, 0.74, cloud.g);
+            float cCir   = smoothstep(0.18, 0.82, cloud.b);
+            float cStorm = smoothstep(0.16, 0.70, max(haz.z * 0.85, cloud.a));
+
+            if (cCum > 0.01) {
+                vec3 cumCol = mix(vec3(0.76, 0.82, 0.89), vec3(0.99, 0.99, 0.97), ndl * 0.65 + 0.35);
+                lRelief = mix(lRelief, cumCol, cCum * 0.84);
+            }
+            if (cFront > 0.01) {
+                vec3 frCol = mix(vec3(0.66, 0.73, 0.82), vec3(0.95, 0.97, 1.00), ndl * 0.58 + 0.42);
+                lRelief = mix(lRelief, frCol, cFront * 0.88);
+            }
+            if (cCir > 0.01) {
+                lRelief = mix(lRelief, vec3(0.93, 0.96, 1.00), cCir * 0.52);
+            }
+            if (cStorm > 0.01) {
+                vec3 stCol = mix(vec3(0.84, 0.88, 0.94), vec3(1.00, 1.00, 1.00), ndl * 0.50 + 0.50);
+                lRelief = mix(lRelief, stCol, cStorm * 0.94);
             }
         }
         color += lRelief * u.lensW0.x;

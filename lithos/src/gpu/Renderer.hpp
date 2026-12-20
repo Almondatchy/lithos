@@ -56,6 +56,7 @@ private:
     SDL_GPUSampler* samplerWrap_ = nullptr;
     SDL_GPUSampler* samplerLinearWrap_ = nullptr;
     SDL_GPUSampler* samplerClamp_ = nullptr;
+    SDL_GPUSampler* samplerLinearClamp_ = nullptr;
 
     FontAtlasData fontAtlas_{};
     SDL_GPUTexture* fontTex_ = nullptr;

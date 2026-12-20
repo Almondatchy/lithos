@@ -339,6 +339,17 @@ SDL_GPUSampler* GpuContext::createNearestClampSampler() const {
     return SDL_CreateGPUSampler(device_, &info);
 }
 
+SDL_GPUSampler* GpuContext::createLinearClampSampler() const {
+    SDL_GPUSamplerCreateInfo info{};
+    info.min_filter = SDL_GPU_FILTER_LINEAR;
+    info.mag_filter = SDL_GPU_FILTER_LINEAR;
+    info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    return SDL_CreateGPUSampler(device_, &info);
+}
+
 bool GpuContext::uploadBuffer(SDL_GPUBuffer* dst, const void* data, uint32_t byteSize) const {
     SDL_GPUTransferBuffer* tb = createTransferBuffer(byteSize, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD);
     if (!tb) return false;

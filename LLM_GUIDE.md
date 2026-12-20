@@ -14,12 +14,12 @@ This document gives any LLM or engineer everything needed to safely understand, 
     - `ISandboxBackend.hpp` / `BackendFactory.cpp` — 3-tier backend abstraction (`Vulkan -> OpenGL 4.3 -> CPU`).
     - `GeodesicMesh.{hpp,cpp}` — Goldberg hex-pentagon dual sphere mesh (`12` pentagons + hexagons, `N = 10*F^2 + 2`) with baked neighbor, tangent, area, and UV lookup LUTs.
     - `GeodesicSim.{hpp,cpp}` — Standalone polar-singularity-free geodesic simulation (Hadean cooling, 8 drifting volcanic hotspots, auto plate breakaway, Barnes Priority-Flood lakes above & below sea level, evaporites, glacio-eustatic sea level & viscoelastic rebound).
-    - `Config.{hpp,cpp}`, `Snapshot.{hpp,cpp}`, `WorldBlueprint.{hpp,cpp}`, `EarthPresets.{hpp,cpp}`, `Camera.hpp`, `FontAtlas.hpp`, `FrameProfiler.hpp`, `HalfFloat.hpp`.
+    - `Config.{hpp,cpp}`, `Snapshot.{hpp,cpp}`, `WorldBlueprint.{hpp,cpp}`, `EarthPresets.{hpp,cpp}`, `Camera.hpp`, `FontAtlas.hpp` (embedded `512×256` antialiased SDF vector font), `FrameProfiler.hpp`, `HalfFloat.hpp`, `TectonicSolver.hpp` (Forsyth & Uyeda torque solver + GDH1 oceanic cooling + CFL substepping), `TectonicOffload.hpp` (`AsyncTectonicWorker` CPU thread overlap).
   - `lithos/src/gpu/` — Hardware backends:
     - `VulkanBackend.{hpp,cpp}`, `GpuContext.{hpp,cpp}`, `Simulation.{hpp,cpp}`, `Renderer.{hpp,cpp}` — Tier 1 SDL3 GPU / Vulkan SPIR-V backend (reads `lithos/shaders/*.spv`).
     - `GlBackend.{hpp,cpp}`, `GlLoader.{hpp,cpp}`, `GlShaders.hpp` — Tier 2 OpenGL 4.3 Core Compute backend (zero external GL loader; embedded GLSL strings).
-  - `lithos/src/cpu/CpuBackend.{hpp,cpp}` — Tier 3 multithreaded CPU backend (also powers Android Lite).
-  - `lithos/src/ui/` — `Hud.{hpp,cpp}` and `BlueprintEditor.{hpp,cpp}` (zero external UI dependencies).
+  - `lithos/src/cpu/CpuBackend.{hpp,cpp}` — Tier 3 multithreaded CPU backend (also powers Android Lite; uses single-live state + 4 shared scratch arrays instead of per-layer ping-pong).
+  - `lithos/src/ui/` — `Hud.{hpp,cpp}` and `BlueprintEditor.{hpp,cpp}` (zero external UI dependencies; includes New-World-only `FULL WTH` toggle and `8192×4096` resolution preset with live RAM/VRAM guard).
   - `lithos/shaders/` — 20 Vulkan GLSL 450 source files (`.comp`, `.vert`, `.frag`).
   - `lithos/tests/geodesic_verify.cpp` — Headless high-resolution logic & collapse verification test.
 - `android/` — Android Lite Gradle + NDK project (`-DLITHOS_ANDROID_LITE=ON -DLITHOS_ENABLE_VULKAN=OFF`).
@@ -77,10 +77,18 @@ This document gives any LLM or engineer everything needed to safely understand, 
    - Do **not** remove `#include <algorithm>` from `GeodesicMesh.cpp` (needed for `std::clamp`).
 
 6. **Anti-Striping 3D Tectonics & Speed-Invariant Timestep**
-   - **Fixed geological substep**: `main.cpp` drives `stepGeoPass` with a fixed `kFixedGeoDt = 0.20` accumulator (up to 4 substeps/frame) so `1X` and `4X` speeds execute identical physics (`0.0000%` divergence).
-   - **3D Euler-pole motion + `phys.w` pulse**: All 3 backends (`tectonics.comp`, `kTectonicsComp`, `CpuBackend.cpp`) compute rigid 3D angular velocity `plateOmega = cross(pSeed, vSeed)` and accumulate per-plate angular travel in `platePhase_` (CPU side), pulsing `GpuPlate::avgStress` (`phys.w`) to `1.0` for a single `1.02 * PI / H` great-circle backward step. Never reintroduce equirectangular `invCosLat`, `poleFade` shear cliffs, per-axis CFL clamps, or `floor()` sub-pixel deadzones.
-   - **Divergence sign & breakaway**: `sepVel = dot(vSrc - vSelf, bDir)` is **positive** when diverging (`> 0.0015` = rift gap) and negative when converging. Breakaway splits fire at `splitAccumMa_ >= 36.0f` along a 3D great-circle + `organicSplitNoise` fracture with a `justSplit` guard so `srcPid != pid` never overwrites newly split pixels on the same tick.
-   - **Sliver healing & smooth shading**: Use stride-1 (`±1`) neighbor stencils in tectonics, `sandwiched` checks in `plate_heal` (`sameCount <= 3 || sandwiched`), `!sandwiched` guards on `bEdge` fault lines, `cosLat²`-weighted spherical averaging in `isostasy_volcanism`, and seamless periodic bilinear value noise (`96×48`, modulo-wrapped — never `& 95`) for `seedVar` instead of `floor(uv * 256.0)` tiles or diagonal sine `crevasse` stripes.
+   - **CFL Substepping + Euler Rotation**: `TectonicSolver.hpp` (`solvePlatesForsythUyeda`) computes Forsyth & Uyeda (1975) slab-pull/ridge-push/basal-drag torques on CPU (`AsyncTectonicWorker`) and clamps displacement per substep within CFL limits (`substeps` 1..8) so `0.25X / 1X / 4X` speeds are drift-free and artifact-free. Both `tectonics.comp`/`kTectonicsComp` and `CpuBackend.cpp` integrate rigid 3D Euler poles (`plateOmega`) using monotonic Catmull-Rom advection and plurality/majority-vote plate-ID healing (`plate_heal.comp`).
+   - **GDH1 Ocean Cooling & Breakaway**: Seafloor subsidence follows Stein & Stein (1992) GDH1 (`oceanCoolingElevKm`). Diverging rift splits fire along 3D great-circle + `organicSplitNoise` fractures with a `justSplit` guard (`0xB17E0001u`).
+   - **Sliver healing & smooth shading**: Stride-1 (`±1`) neighbor stencils in tectonics, `sandwiched` checks in `plate_heal` (`sameCount <= 3 || sandwiched`), `!sandwiched` guards on `bEdge` fault lines, `cosLat²`-weighted spherical averaging in `isostasy_volcanism`, and seamless periodic bilinear LUT noise (`96×48`, modulo-wrapped) for `seedVar`.
+
+7. **Compact VRAM Pool, Cloud Layer & SDF Font Formats**
+   - **Single-Live GPU/CPU Pool + OOM Rollback**: GPU backends use a single live set + 2 shared scratch textures (`132 B/px` Full Weather, `124 B/px` Lite) instead of full ping-pong pairs (~4.2 GB VRAM for `8192×4096`), with `evaluateGridMemoryBudget()` guards and automatic previous-resolution rollback on allocation failure. `CpuBackend` uses single-live `Vec4f` arrays + `scratchA_..D_` (`allocateSim()` returns `bool` on `std::bad_alloc`).
+   - **Texture Precision Parity**:
+     - `crust`: `RGBA32F` (needs 32-bit elevation/age precision).
+     - `tectonic`, `mantle`, `atmo`, `climate`, `flora`, `hazard`, `hydro`, `province`, `ocean`: `RGBA16F` (`Snapshot.hpp` converts `tectonic` seamlessly between `RGBA16F` GPU and `RGBA32F` snapshot payloads).
+     - `normalBiome`: `RGBA8` (`nx*0.5+0.5, ny*0.5+0.5, nz, biomeId`) — every consumer (`weather_climate`, `hydro_river`, `ocean_currents`, `world.frag`) **must** decode `nbRaw.xy * 2.0 - 1.0`.
+     - `cloud`: `RGBA8` (`tradeCum, midCyclone, cirrusAnvil, stormCore`), allocated **only** when `fullWeatherEnabled` is active for that world (toggled on **new/regenerated/resized/loaded** worlds via `FULL WTH`; keeps `>= 55–70%` clear blue open ocean).
+   - **Crisp SDF Font**: `FontAtlas.hpp` generates a `512×256` RGBA8 SDF vector atlas (`kGlyphW=6`, `kGlyphH=8` logical advance), rendered with screen-space derivative AA in `hud.frag`/`kHudFrag` and scale-aware `smoothstep` in `CpuBackend::rasterizeHud`.
 
 ---
 

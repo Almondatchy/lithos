@@ -61,6 +61,7 @@ public:
     SDL_GPUSampler* createNearestWrapSampler() const;
     SDL_GPUSampler* createLinearWrapSampler() const;
     SDL_GPUSampler* createNearestClampSampler() const;
+    SDL_GPUSampler* createLinearClampSampler() const;
 
     bool uploadBuffer(SDL_GPUBuffer* dst, const void* data, uint32_t byteSize) const;
     bool uploadTexture2D(SDL_GPUTexture* dst, uint32_t w, uint32_t h, uint32_t bytesPerPixel, const void* data) const;

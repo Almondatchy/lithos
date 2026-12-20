@@ -45,6 +45,11 @@ bool VulkanBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const 
     return simInitialized_ && sim_.resize(gridW, gridH, seed, climate);
 }
 
+void VulkanBackend::setFullWeatherEnabled(bool enabled) {
+    ISandboxBackend::setFullWeatherEnabled(enabled);
+    sim_.setFullWeatherEnabled(enabled);
+}
+
 void VulkanBackend::setWorldBlueprint(const WorldBlueprint* blueprint) {
     sim_.setWorldBlueprint(blueprint);
 }

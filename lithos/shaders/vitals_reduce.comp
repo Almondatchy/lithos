@@ -4,9 +4,9 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 // Set 0: Read-only storage textures 0..5
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inClimate;
-layout(set = 0, binding = 3, rg16f)   uniform readonly image2D inCloud;
+layout(set = 0, binding = 3, rgba8)   uniform readonly image2D inCloud;
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inFlora;
 layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inProvince;
 
@@ -58,7 +58,7 @@ void main() {
             vec4 c  = imageLoad(inCrust, p);
             vec4 t  = imageLoad(inTectonic, p);
             vec4 l  = imageLoad(inClimate, p);
-            vec2 cl = imageLoad(inCloud, p).xy;
+            vec4 cl = (u.extra.w >= 1.5) ? imageLoad(inCloud, p) : vec4(0.0);
             vec4 fl = imageLoad(inFlora, p);
             vec4 pv = imageLoad(inProvince, p);
 
@@ -67,7 +67,7 @@ void main() {
             float tempC = l.x;
             float precip = l.y;
             float ice = clamp(l.z, 0.0, 1.0);
-            float cloudCov = clamp(cl.x * 0.72 + cl.y * 0.45, 0.0, 1.0);
+            float cloudCov = clamp(max(cl.a, max(cl.g, cl.r * 0.72 + cl.b * 0.45)), 0.0, 1.0);
             float bio = clamp(fl.x, 0.0, 1.0);
             float lip = pv.z;
 

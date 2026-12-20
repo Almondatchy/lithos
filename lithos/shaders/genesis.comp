@@ -16,11 +16,11 @@ layout(set = 0, binding = 1, std430) readonly buffer PlateBuffer {
 
 // Set 1: Read-write resources (storage textures 0..7)
 layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D outTectonic;
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
 layout(set = 1, binding = 3, rgba16f) uniform writeonly image2D outAtmosphere;
 layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D outClimate;
-layout(set = 1, binding = 5, rg16f)   uniform writeonly image2D outCloud;
+layout(set = 1, binding = 5, rgba8)   uniform writeonly image2D outCloud;
 layout(set = 1, binding = 6, rgba16f) uniform writeonly image2D outFlora;
 layout(set = 1, binding = 7, rgba16f) uniform writeonly image2D outHazard;
 
@@ -274,7 +274,9 @@ void main() {
     float rhoM = 3.32;
     float rhoC = 2.72;
     float cElev = (contThick * (rhoM - rhoC) / rhoM) - 4.45 + sediment * 0.48;
-    float oElev = -4.35 + (1.0 - crustAge) * 1.95 + (oceanThick - 6.5) * 0.35 + sediment * 0.22
+    float tMa = clamp(crustAge, 0.0, 1.2) * 160.0;
+    float gdh1 = (tMa < 20.0) ? (-2.600 - 0.365 * sqrt(max(0.0, tMa))) : (-5.651 + 2.473 * exp(-0.0278 * tMa));
+    float oElev = gdh1 + (oceanThick - 6.5) * 0.35 + sediment * 0.22
                 + abyssHills + seamountRelief - fractureSeam * 0.72;
     float elev = mix(oElev, cElev, clamp(contMask + sunkenMask * 0.92, 0.0, 1.0));
     if (convergence > 0.05 && pA.colorType.w < 0.5) elev -= boundaryMask * clamp(convergence, 0.0, 1.4) * 3.9;
@@ -335,8 +337,13 @@ void main() {
         ice = 0.0;
     }
 
-    float lowCloud = useBlueprint ? clamp(precip * 0.85 + smoothstep(0.55, 0.9, detailNoise) * 0.25, 0.0, 1.0) : 0.18;
-    float highCloud = useBlueprint ? clamp(smoothstep(0.45, 0.85, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.3 + 0.7 * moisture), 0.0, 1.0) : 0.0;
+    vec4 cloudOut = vec4(0.0);
+    if (useBlueprint) {
+        cloudOut = vec4(clamp(precip * 0.72 + smoothstep(0.58, 0.9, detailNoise) * 0.25, 0.0, 1.0),
+                        clamp(precip * 0.55, 0.0, 1.0),
+                        clamp(smoothstep(0.50, 0.88, periodicFbm(uv + vec2(0.25, 0.5), 10.0, seed + 1423u)) * (0.25 + 0.65 * moisture), 0.0, 1.0),
+                        clamp(max(0.0, precip - 0.72) * 1.4, 0.0, 1.0));
+    }
 
     // Dynamic flora seeding (R=biomass, G=health, B=ash, A=scar) — sterile on molten Hadean Earth
     vec4 flora = vec4(0.0);
@@ -355,7 +362,9 @@ void main() {
     imageStore(outMantle, gid, vec4(mantleHeat, lithoTemp, crustAge, 0.0));
     imageStore(outAtmosphere, gid, vec4(windU, windV, pressure, moisture));
     imageStore(outClimate, gid, vec4(surfTemp, precip, ice, 0.0));
-    imageStore(outCloud, gid, vec4(lowCloud, highCloud, 0.0, 0.0));
+    if (u.extra.w >= 1.5 || (gid.x == 0 && gid.y == 0)) {
+        imageStore(outCloud, gid, (u.extra.w >= 1.5) ? cloudOut : vec4(0.0));
+    }
     imageStore(outFlora, gid, flora);
     imageStore(outHazard, gid, vec4(0.0));
 }

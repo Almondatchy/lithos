@@ -1,4 +1,5 @@
 #include "core/GeodesicSim.hpp"
+#include "core/TectonicSolver.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -93,7 +94,7 @@ inline float bedrockFromCrust(const GeodesicCellState& c) {
     constexpr float rhoC = 2.72f;
     float contMask = smoothstepG(2.0f, 14.0f, c.contThick);
     float cElev = (c.contThick * (rhoM - rhoC) / rhoM) - 4.35f + c.sediment * 0.44f;
-    float oElev = -4.25f + (1.0f - c.oceanAge) * 1.95f + (c.oceanThick - 6.5f) * 0.35f + c.sediment * 0.20f;
+    float oElev = oceanCoolingElevKm(c.oceanAge) + (c.oceanThick - 6.5f) * 0.35f + c.sediment * 0.20f;
     float base = mixG(oElev, cElev, contMask) + (c.mantleHeat - 0.35f) * 0.65f + c.magma * 0.55f;
     if (c.upliftSubduct < -0.10f && contMask < 0.45f) {
         base += c.upliftSubduct * 3.1f; // subduction trench
@@ -588,6 +589,46 @@ void GeodesicSim::stepTectonics(float dtGeo, float tectScale) {
     const uint32_t N = mesh_.cellCount();
     const float dt = dtGeo * tectScale;
     const float spacing = mesh_.avgCellSpacingRad();
+
+    // Forsyth & Uyeda (1975) 3D torque hierarchy on free multi-plate planets
+    if (plates_.size() > 2u && dt > 1e-6f) {
+        const size_t numP = plates_.size();
+        const float torqueDt = clampG(dt * 0.045f, 0.0f, 0.08f);
+        for (size_t i = 0; i < numP; ++i) {
+            bool iCont = (plates_[i].isContinental > 0.5f);
+            const Vec3d& r = plates_[i].seedDir;
+            Vec3d t{ 0.0f, 0.0f, 0.0f };
+            for (size_t j = 0; j < numP; ++j) {
+                if (j == i) continue;
+                Vec3d d{ plates_[j].seedDir.x - r.x, plates_[j].seedDir.y - r.y, plates_[j].seedDir.z - r.z };
+                float d2 = d.x * d.x + d.y * d.y + d.z * d.z + 0.08f;
+                float invD = 1.0f / std::sqrt(d2);
+                float w = 1.0f / (d2 * d2 + 0.15f);
+                bool jCont = (plates_[j].isContinental > 0.5f);
+                float fMag = (!iCont && jCont) ? (0.14f * clampG(plates_[i].density - 2.6f, 0.25f, 0.8f) * w)
+                           : (!iCont && !jCont) ? (-0.016f * w)
+                           : (iCont && !jCont)  ? (0.005f * w)
+                                                : (-0.018f * w);
+                Vec3d f{ d.x * invD * fMag, d.y * invD * fMag, d.z * invD * fMag };
+                Vec3d rxF = crossG(r, f);
+                t.x += rxF.x; t.y += rxF.y; t.z += rxF.z;
+            }
+            float keelDrag = iCont ? 1.45f : 0.45f;
+            Vec3d& om = plates_[i].omega;
+            om.x = om.x * (1.0f - torqueDt * 0.35f * keelDrag) + t.x * torqueDt;
+            om.y = om.y * (1.0f - torqueDt * 0.35f * keelDrag) + t.y * torqueDt;
+            om.z = om.z * (1.0f - torqueDt * 0.35f * keelDrag) + t.z * torqueDt;
+            float len = std::sqrt(dotG(om, om));
+            float target = iCont ? 0.065f : 0.135f;
+            if (len > 1e-5f) {
+                float cLen = clampG(len, target * 0.45f, target * 1.45f);
+                float sc = cLen / len;
+                om.x *= sc; om.y *= sc; om.z *= sc;
+            }
+            Vec3d dr = crossG(om, r);
+            plates_[i].seedDir = normG({ r.x + dr.x * dt * 0.5f, r.y + dr.y * dt * 0.5f, r.z + dr.z * dt * 0.5f });
+        }
+    }
 
     // Stage 1: Semi-Lagrangian spherical advection with BUOYANCY-ORDERED override!
     // Buoyant continental crust ALWAYS overrides dense oceanic crust — NO MORE COLLAPSE!

@@ -458,8 +458,8 @@ void Hud::textField(IHudCanvas& r, HudState& st, TextFieldId fieldId, float x, f
 }
 
 void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, bool isLauncher) {
-    const float cardW = std::min(760.0f, viewW - 48.0f);
-    const float cardH = std::min(514.0f, viewH - 48.0f);
+    const float cardW = std::min(780.0f, viewW - 36.0f);
+    const float cardH = std::min(584.0f, viewH - 28.0f);
     const float cx = (viewW - cardW) * 0.5f;
     const float cy = (viewH - cardH) * 0.5f;
 
@@ -467,14 +467,14 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     st.wantCaptureMouse = true;
 
     r.pushRect(cx, cy, cardW, cardH, kBgModal);
-    r.pushRect(cx, cy, cardW, 56.0f, kBgHeader);
-    r.pushRect(cx, cy + 55.0f, cardW, 1.0f, kBorder);
+    r.pushRect(cx, cy, cardW, 54.0f, kBgHeader);
+    r.pushRect(cx, cy + 53.0f, cardW, 1.0f, kBorder);
     r.pushRectOutline(cx, cy, cardW, cardH, 1.0f, kBorder);
 
-    r.pushRect(cx + 18.0f, cy + 16.0f, 6.0f, 24.0f, kAmber);
-    r.pushText(cx + 32.0f, cy + 14.0f, 2.0f, kText,
+    r.pushRect(cx + 18.0f, cy + 15.0f, 6.0f, 24.0f, kAmber);
+    r.pushText(cx + 32.0f, cy + 13.0f, 2.0f, kText,
                isLauncher ? "LITHOS" : "CONFIGURATION");
-    r.pushText(cx + 32.0f, cy + 35.0f, 1.05f, st.config.isFallbackBackend ? kAmber : kTextMuted,
+    r.pushText(cx + 32.0f, cy + 34.0f, 1.02f, st.config.isFallbackBackend ? kAmber : kTextMuted,
                st.config.isFallbackBackend ? st.config.fallbackReason.c_str()
                : (isLauncher ? "PLANETARY TECTONICS, BIOSPHERE & DISASTER SANDBOX"
                              : "CHANGES APPLY LIVE & SAVE AUTOMATICALLY TO LITHOS.CFG"));
@@ -483,7 +483,7 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     std::snprintf(gpuTag, sizeof(gpuTag), "%s  |  %s",
                   st.config.activeBackendLabel.c_str(), st.config.gpuDriverName.c_str());
     float gw = r.measureText(0.95f, gpuTag);
-    r.pushText(cx + cardW - gw - 18.0f, cy + 23.0f, 0.95f,
+    r.pushText(cx + cardW - gw - 18.0f, cy + 22.0f, 0.95f,
                st.config.isFallbackBackend ? kAmber : kCyan, gpuTag);
 
     float padX = 24.0f;
@@ -491,86 +491,137 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
     float colW = (cardW - padX * 2.0f - colGap) * 0.5f;
     float lx = cx + padX;
     float rx = lx + colW + colGap;
-    float y0 = cy + 74.0f;
+    float y0 = cy + 68.0f;
 
-    r.pushRect(lx + colW + colGap * 0.5f, y0, 1.0f, cardH - 150.0f, kBorder);
+    r.pushRect(lx + colW + colGap * 0.5f, y0, 1.0f, cardH - 138.0f, kBorder);
 
     float y = y0;
-    r.pushText(lx, y, 1.2f, kCyan, "WORLD & SIMULATION");
-    y += 22.0f;
+    r.pushText(lx, y, 1.18f, kCyan, "WORLD & SIMULATION");
+    y += 20.0f;
 
-    uint32_t vramMB = estimateGridVramMB(st.config.draft.gridWidth, st.config.draft.gridHeight);
-    char gridHdr[64];
-    std::snprintf(gridHdr, sizeof(gridHdr), "GRID RESOLUTION  (~%u MB VRAM)", vramMB);
-    r.pushText(lx, y, 1.05f, kTextMuted, gridHdr);
-    y += 16.0f;
+    const bool isCpuSel = (st.config.draft.backend == BackendPref::CPU) ||
+                          (st.config.draft.backend == BackendPref::Auto && st.config.activeBackendKind == BackendKind::CPU);
+    const GridMemoryCheck mem = evaluateGridMemoryBudget(
+        st.config.draft.gridWidth, st.config.draft.gridHeight,
+        st.config.draft.fullWeatherEnabled, isCpuSel);
 
-    float gBtnW = (colW - 8.0f) * 0.5f;
-    for (uint32_t i = 0; i < uint32_t(kGridPresets.size()); ++i) {
+    const char* memBadge = (mem.safety == MemorySafety::Safe) ? "SAFE" :
+                           (mem.safety == MemorySafety::Tight) ? "TIGHT" : "OVER BUDGET";
+    HudColor memCol = (mem.safety == MemorySafety::Safe) ? kGreen :
+                      (mem.safety == MemorySafety::Tight) ? kAmber : kHazardRed;
+
+    char gridHdr[80];
+    if (isCpuSel) {
+        std::snprintf(gridHdr, sizeof(gridHdr), "GRID  (~%u MB RAM | FREE %llu MB)",
+                      mem.estRamMB, static_cast<unsigned long long>(mem.availRamMB));
+    } else {
+        std::snprintf(gridHdr, sizeof(gridHdr), "GRID  (~%u MB VRAM | ~%u MB RAM)",
+                      mem.estVramMB, mem.estRamMB);
+    }
+    r.pushText(lx, y, 1.0f, kTextMuted, gridHdr);
+    y += 15.0f;
+
+    // 5 resolution presets: Row 0 -> 512, 1024, 2048 (3 cols); Row 1 -> 4096, 8192 (2 cols)
+    float g3W = (colW - 12.0f) / 3.0f;
+    for (uint32_t i = 0; i < 3; ++i) {
         const auto& gp = kGridPresets[i];
-        float bx = lx + float(i % 2) * (gBtnW + 8.0f);
-        float by = y + float(i / 2) * 32.0f;
+        float bx = lx + float(i) * (g3W + 6.0f);
         bool active = (st.config.draft.gridWidth == gp.width && st.config.draft.gridHeight == gp.height);
-        if (button(r, st, bx, by, gBtnW, 26.0f, gp.label, active, true, 1.15f)) {
+        if (button(r, st, bx, y, g3W, 25.0f, gp.label, active, true, 1.02f)) {
             st.config.draft.gridWidth = gp.width;
             st.config.draft.gridHeight = gp.height;
+            st.config.overBudgetArmed = false;
         }
     }
-    y += 76.0f;
+    y += 29.0f;
+    float g2W = (colW - 8.0f) * 0.5f;
+    for (uint32_t i = 3; i < uint32_t(kGridPresets.size()); ++i) {
+        const auto& gp = kGridPresets[i];
+        float bx = lx + float(i - 3) * (g2W + 8.0f);
+        bool active = (st.config.draft.gridWidth == gp.width && st.config.draft.gridHeight == gp.height);
+        const char* tip = (gp.width >= 8192)
+            ? "Ultra 8K planetary grid (33.5M cells). Requires ~3.6 GB VRAM + headroom."
+            : "High-res 4K planetary grid (8.4M cells). Requires ~0.9 GB VRAM.";
+        if (button(r, st, bx, y, g2W, 25.0f, gp.label, active, true, 1.05f, tip)) {
+            st.config.draft.gridWidth = gp.width;
+            st.config.draft.gridHeight = gp.height;
+            st.config.overBudgetArmed = false;
+        }
+    }
+    y += 29.0f;
+    char guardMsg[88];
+    std::snprintf(guardMsg, sizeof(guardMsg), "MEM GUARD: %s  (RAM FREE %llu MB)",
+                  memBadge, static_cast<unsigned long long>(mem.availRamMB));
+    r.pushText(lx, y, 0.94f, memCol, guardMsg);
+    y += 17.0f;
 
-    r.pushText(lx, y, 1.05f, kTextMuted, "WORLD SEED (NUMERIC)");
-    y += 16.0f;
+    // New-World-Only Full Weather & 3-Layer Cloud Simulation Toggle
+    r.pushText(lx, y, 1.0f, kTextMuted,
+               isLauncher ? "WEATHER & LAYERED CLOUDS (NEW WORLD)"
+                          : (st.worldHasFullWeather ? "NEXT NEW WORLD WEATHER (ACTIVE: ON)"
+                                                    : "NEXT NEW WORLD WEATHER (ACTIVE: LITE)"));
+    y += 15.0f;
+    if (button(r, st, lx, y, colW, 26.0f,
+               st.config.draft.fullWeatherEnabled
+                   ? (isLauncher ? "FULL WEATHER + CLOUDS: ON" : "NEXT NEW WORLD: FULL WEATHER ON")
+                   : (isLauncher ? "FULL WEATHER + CLOUDS: OFF" : "NEXT NEW WORLD: LITE CLIMATE"),
+               st.config.draft.fullWeatherEnabled, true, 0.98f,
+               "Full GCM-lite cells & 3-layer clouds leaving clear oceans. Applies to NEW worlds only.")) {
+        st.config.draft.fullWeatherEnabled = !st.config.draft.fullWeatherEnabled;
+        st.config.overBudgetArmed = false;
+    }
+    y += 33.0f;
+
+    r.pushText(lx, y, 1.0f, kTextMuted, "WORLD SEED (NUMERIC)");
+    y += 15.0f;
     float randW = 84.0f;
-    textField(r, st, TextFieldId::Seed, lx, y, colW - randW - 8.0f, 28.0f, st.config.seedText, "1337");
-    if (button(r, st, lx + colW - randW, y, randW, 28.0f, "RANDOM", false, false, 1.1f)) {
+    textField(r, st, TextFieldId::Seed, lx, y, colW - randW - 8.0f, 26.0f, st.config.seedText, "1337");
+    if (button(r, st, lx + colW - randW, y, randW, 26.0f, "RANDOM", false, false, 1.05f)) {
         st.config.randomizeSeedRequested = true;
     }
-    y += 44.0f;
+    y += 34.0f;
 
-    r.pushText(lx, y, 1.05f, kTextMuted, "SNAPSHOT FILE (SAVE / LOAD)");
-    y += 16.0f;
+    r.pushText(lx, y, 1.0f, kTextMuted, "SNAPSHOT FILE (SAVE / LOAD)");
+    y += 15.0f;
     float slotW = (colW - 12.0f) / 3.0f;
     const char* slotNames[3] = { "SLOT 1", "SLOT 2", "SLOT 3" };
     const char* slotFiles[3] = { "world_1.bin", "world_2.bin", "world_3.bin" };
     for (int i = 0; i < 3; ++i) {
         bool active = (st.config.snapshotText == slotFiles[i]);
-        if (button(r, st, lx + float(i) * (slotW + 6.0f), y, slotW, 24.0f, slotNames[i], active, true, 1.05f)) {
+        if (button(r, st, lx + float(i) * (slotW + 6.0f), y, slotW, 22.0f, slotNames[i], active, true, 1.0f)) {
             st.config.snapshotText = slotFiles[i];
             st.config.draft.snapshotPath = slotFiles[i];
         }
     }
-    y += 30.0f;
-    textField(r, st, TextFieldId::SnapshotPath, lx, y, colW, 28.0f, st.config.snapshotText, "lithos_world.bin");
-    y += 40.0f;
-    r.pushText(lx, y, 1.05f, kTextMuted, "SIMULATION SPEED MULTIPLIER");
-    y += 16.0f;
+    y += 26.0f;
+    textField(r, st, TextFieldId::SnapshotPath, lx, y, colW, 26.0f, st.config.snapshotText, "lithos_world.bin");
+    y += 34.0f;
+
+    r.pushText(lx, y, 1.0f, kTextMuted, "SIMULATION SPEED MULTIPLIER");
+    y += 15.0f;
     float spW = (colW - float(kSimSpeedPresets.size() - 1) * 5.0f) / float(kSimSpeedPresets.size());
     for (uint32_t i = 0; i < uint32_t(kSimSpeedPresets.size()); ++i) {
         float sp = kSimSpeedPresets[i];
         bool active = (std::fabs(st.config.draft.simSpeed - sp) < 0.01f);
         if (button(r, st, lx + float(i) * (spW + 5.0f), y, spW, 24.0f,
-                   simSpeedLabel(sp), active, true, 0.98f)) {
+                   simSpeedLabel(sp), active, true, 0.96f)) {
             st.config.draft.simSpeed = sp;
         }
     }
-    y += 30.0f;
-    r.pushText(lx, y, 0.95f, kTextMuted,
-               (st.config.activeBackendKind == BackendKind::CPU)
-                   ? "CPU DEFAULT: 512x256 (GPU SAVED)"
-                   : "DEFAULT GPU PROFILE: 2048x1024");
 
     y = y0;
-    r.pushText(rx, y, 1.2f, kCyan, "BACKEND & DISPLAY");
-    y += 22.0f;
+    r.pushText(rx, y, 1.18f, kCyan, "BACKEND & DISPLAY");
+    y += 20.0f;
 
-    r.pushText(rx, y, 1.05f, kTextMuted, "COMPUTE BACKEND (AUTO: VK -> GL -> CPU)");
-    y += 16.0f;
+    r.pushText(rx, y, 1.0f, kTextMuted, "COMPUTE BACKEND (AUTO: VK -> GL -> CPU)");
+    y += 15.0f;
     float bkW = (colW - 18.0f) / 4.0f;
     for (uint32_t i = 0; i < kBackendPrefCount; ++i) {
         BackendPref bp = BackendPref(i);
         if (button(r, st, rx + float(i) * (bkW + 6.0f), y, bkW, 26.0f,
-                   backendPrefName(bp).data(), st.config.draft.backend == bp, true, 0.98f)) {
+                   backendPrefName(bp).data(), st.config.draft.backend == bp, true, 0.96f)) {
             st.config.draft.backend = bp;
+            st.config.overBudgetArmed = false;
         }
     }
     y += 30.0f;
@@ -578,111 +629,132 @@ void Hud::drawConfigCard(IHudCanvas& r, float viewW, float viewH, HudState& st, 
         r.pushText(rx, y, 0.95f, kAmber, "RESTART TO SWITCH BACKEND");
     } else {
         char bkMsg[64];
-        std::snprintf(bkMsg, sizeof(bkMsg), "ACTIVE: %s", st.config.activeBackendLabel.c_str());
-        r.pushText(rx, y, 0.95f, kTextMuted, bkMsg);
+        std::snprintf(bkMsg, sizeof(bkMsg), "ACTIVE: %s  (COMPACT VRAM + CPU OFFLOAD)", st.config.activeBackendLabel.c_str());
+        r.pushText(rx, y, 0.92f, kTextMuted, bkMsg);
     }
     y += 18.0f;
 
-    r.pushText(rx, y, 1.05f, kTextMuted, "WINDOW MODE");
-    y += 16.0f;
+    r.pushText(rx, y, 1.0f, kTextMuted, "WINDOW MODE");
+    y += 15.0f;
     float halfW = (colW - 8.0f) * 0.5f;
-    if (button(r, st, rx, y, halfW, 28.0f, "WINDOWED", !st.config.draft.fullscreen, true, 1.1f)) {
+    if (button(r, st, rx, y, halfW, 26.0f, "WINDOWED", !st.config.draft.fullscreen, true, 1.08f)) {
         st.config.draft.fullscreen = false;
     }
-    if (button(r, st, rx + halfW + 8.0f, y, halfW, 28.0f, "FULLSCREEN", st.config.draft.fullscreen, true, 1.1f)) {
+    if (button(r, st, rx + halfW + 8.0f, y, halfW, 26.0f, "FULLSCREEN", st.config.draft.fullscreen, true, 1.08f)) {
         st.config.draft.fullscreen = true;
     }
-    y += 44.0f;
+    y += 38.0f;
 
-    r.pushText(rx, y, 1.05f, kTextMuted, "SWAPCHAIN PRESENT MODE");
-    y += 16.0f;
+    r.pushText(rx, y, 1.0f, kTextMuted, "SWAPCHAIN PRESENT MODE");
+    y += 15.0f;
     float pmW = (colW - 12.0f) / 3.0f;
     for (uint32_t i = 0; i < kPresentModeCount; ++i) {
         PresentModePref pm = PresentModePref(i);
-        if (button(r, st, rx + float(i) * (pmW + 6.0f), y, pmW, 28.0f,
-                   presentModeName(pm).data(), st.config.draft.presentMode == pm, true, 1.02f)) {
+        if (button(r, st, rx + float(i) * (pmW + 6.0f), y, pmW, 26.0f,
+                   presentModeName(pm).data(), st.config.draft.presentMode == pm, true, 1.0f)) {
             st.config.draft.presentMode = pm;
         }
     }
-    y += 44.0f;
+    y += 38.0f;
 
-    r.pushText(rx, y, 1.05f, kTextMuted, "DEFAULT VIEW & INTERPOLATION");
-    y += 16.0f;
+    r.pushText(rx, y, 1.0f, kTextMuted, "DEFAULT VIEW & INTERPOLATION");
+    y += 15.0f;
     float triW = (colW - 12.0f) / 3.0f;
-    if (button(r, st, rx, y, triW, 28.0f, st.config.draft.globeView ? "GLOBE" : "FLAT",
+    if (button(r, st, rx, y, triW, 26.0f, st.config.draft.globeView ? "GLOBE" : "FLAT",
                st.config.draft.globeView, true, 0.96f, "Default camera projection (G).")) {
         st.config.draft.globeView = !st.config.draft.globeView;
     }
-    if (button(r, st, rx + triW + 6.0f, y, triW, 28.0f,
+    if (button(r, st, rx + triW + 6.0f, y, triW, 26.0f,
                interpModeName(st.config.draft.interpMode).data(),
                st.config.draft.interpMode == InterpMode::BicubicAA, true, 0.96f,
                "Cycle filtering & AA: RAW, BILIN, or AA+BC (I).")) {
         st.config.draft.interpMode = InterpMode((uint32_t(st.config.draft.interpMode) + 1u) % kInterpModeCount);
     }
-    if (button(r, st, rx + (triW + 6.0f) * 2.0f, y, triW, 28.0f,
+    if (button(r, st, rx + (triW + 6.0f) * 2.0f, y, triW, 26.0f,
                st.config.draft.showRivers ? "RIV: ON" : "RIV: OFF",
                st.config.draft.showRivers, true, 0.94f, "Show river channels overlay by default.")) {
         st.config.draft.showRivers = !st.config.draft.showRivers;
     }
-    y += 38.0f;
+    y += 36.0f;
 
-    r.pushText(rx, y, 1.05f, kTextMuted, "HAZARDS  |  VALIDATION  |  LAUNCHER");
-    y += 16.0f;
-    if (button(r, st, rx, y, triW, 28.0f,
+    r.pushText(rx, y, 1.0f, kTextMuted, "HAZARDS  |  VALIDATION  |  LAUNCHER");
+    y += 15.0f;
+    if (button(r, st, rx, y, triW, 26.0f,
                st.config.draft.autoDisasters ? "HAZ: ON" : "HAZ: OFF",
                st.config.draft.autoDisasters, false, 0.94f)) {
         st.config.draft.autoDisasters = !st.config.draft.autoDisasters;
     }
-    if (button(r, st, rx + triW + 6.0f, y, triW, 28.0f,
+    if (button(r, st, rx + triW + 6.0f, y, triW, 26.0f,
                st.config.draft.enableValidation ? "VAL: ON" : "VAL: OFF",
                st.config.draft.enableValidation, false, 0.94f)) {
         st.config.draft.enableValidation = !st.config.draft.enableValidation;
     }
-    if (button(r, st, rx + (triW + 6.0f) * 2.0f, y, triW, 28.0f,
+    if (button(r, st, rx + (triW + 6.0f) * 2.0f, y, triW, 26.0f,
                st.config.draft.showLauncherOnStartup ? "LNCH: ON" : "LNCH: OFF",
                st.config.draft.showLauncherOnStartup, true, 0.92f)) {
         st.config.draft.showLauncherOnStartup = !st.config.draft.showLauncherOnStartup;
     }
-    y += 38.0f;
+    y += 36.0f;
 
     std::string cfgLabel = st.config.configPathHint;
     if (cfgLabel.size() > 44) cfgLabel = "..." + cfgLabel.substr(cfgLabel.size() - 41);
-    r.pushText(rx, y, 0.95f, kTextMuted, "CONFIG FILE:");
-    r.pushText(rx, y + 13.0f, 0.95f, kText, cfgLabel);
+    r.pushText(rx, y, 0.92f, kTextMuted, "CONFIG FILE:");
+    r.pushText(rx, y + 12.0f, 0.92f, kText, cfgLabel);
+    if (mem.safety == MemorySafety::OverBudget) {
+        r.pushText(rx, y + 28.0f, 0.92f, kHazardRed,
+                   st.config.overBudgetArmed ? "ARMED: CLICK AGAIN TO FORCE OVER-BUDGET"
+                                             : "WARN: RESOLUTION EXCEEDS SAFE RAM/VRAM");
+    }
 
     // Footer actions
-    float footY = cy + cardH - 54.0f;
+    float footY = cy + cardH - 50.0f;
     r.pushRect(cx, footY - 12.0f, cardW, 1.0f, kBorder);
 
-    if (button(r, st, lx, footY, 92.0f, 34.0f, "DEFAULTS", false, true, 1.0f)) {
+    if (button(r, st, lx, footY, 88.0f, 32.0f, "DEFAULTS", false, true, 0.98f)) {
         st.config.defaultsRequested = true;
+        st.config.overBudgetArmed = false;
     }
-    if (button(r, st, lx + 99.0f, footY, 108.0f, 34.0f, "DESIGN WORLD", false, true, 0.96f)) {
+    if (button(r, st, lx + 95.0f, footY, 108.0f, 32.0f, "DESIGN WORLD", false, true, 0.95f)) {
         st.config.designWorldRequested = true;
     }
-    if (button(r, st, lx + 214.0f, footY, 92.0f, 34.0f, "EARTH ERAS", false, false, 0.96f,
+    if (button(r, st, lx + 210.0f, footY, 92.0f, 32.0f, "EARTH ERAS", false, false, 0.95f,
                "Load one of 5 built-in paleogeographic Earth eras.")) {
         st.eraModal.open = true;
         st.eraModal.selected = st.activeEarthEra;
     }
-    if (button(r, st, lx + 313.0f, footY, 64.0f, 34.0f, "HELP", false, true, 1.02f,
+    if (button(r, st, lx + 309.0f, footY, 62.0f, 32.0f, "HELP", false, true, 1.0f,
                "Open Field Guide (F1).")) {
         st.help.open = true;
     }
 
     if (isLauncher) {
-        if (button(r, st, cx + cardW - 266.0f, footY, 84.0f, 34.0f, "QUIT", false, true, 1.12f)) {
+        if (button(r, st, cx + cardW - 270.0f, footY, 84.0f, 32.0f, "QUIT", false, true, 1.1f)) {
             st.config.quitRequested = true;
         }
-        if (button(r, st, cx + cardW - 172.0f, footY, 148.0f, 34.0f, "LAUNCH WORLD", true, false, 1.18f)) {
-            st.config.launchRequested = true;
+        const char* launchLabel = (mem.safety == MemorySafety::OverBudget && st.config.overBudgetArmed)
+                                      ? "FORCE LAUNCH!" : "LAUNCH WORLD";
+        if (button(r, st, cx + cardW - 176.0f, footY, 152.0f, 32.0f, launchLabel, true, false, 1.14f)) {
+            if (mem.safety == MemorySafety::OverBudget && !st.config.overBudgetArmed) {
+                st.config.overBudgetArmed = true;
+            } else {
+                st.config.overBudgetArmed = false;
+                st.config.launchRequested = true;
+            }
         }
     } else {
-        if (button(r, st, cx + cardW - 266.0f, footY, 86.0f, 34.0f, "CANCEL", false, true, 1.12f)) {
+        if (button(r, st, cx + cardW - 270.0f, footY, 86.0f, 32.0f, "CANCEL", false, true, 1.1f)) {
+            st.config.overBudgetArmed = false;
             st.config.cancelRequested = true;
         }
-        if (button(r, st, cx + cardW - 170.0f, footY, 146.0f, 34.0f, "APPLY & SAVE", true, false, 1.16f)) {
-            st.config.applyRequested = true;
+        const char* applyLabel = (mem.safety == MemorySafety::OverBudget && st.config.overBudgetArmed)
+                                     ? "FORCE APPLY!" : "APPLY & SAVE";
+        if (button(r, st, cx + cardW - 174.0f, footY, 150.0f, 32.0f, applyLabel, true, false, 1.14f)) {
+            if (mem.safety == MemorySafety::OverBudget && !st.config.overBudgetArmed) {
+                st.config.overBudgetArmed = true;
+            } else {
+                st.config.overBudgetArmed = false;
+                st.config.applyRequested = true;
+            }
         }
     }
 }
@@ -1073,9 +1145,15 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
     ty += 11.0f;
 
     float halfW = (railW - 18.0f) * 0.5f;
-    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "STORMS", st.toggles.clouds, true, 0.84f,
-               "Toggle strong convective storm cores (ocean mist removed).")) {
-        st.toggles.clouds = !st.toggles.clouds;
+    if (st.worldHasFullWeather) {
+        if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "CLOUDS", st.toggles.clouds, true, 0.84f,
+                   "Toggle 3-layer GCM cloud decks & storms (clear oceans preserved).")) {
+            st.toggles.clouds = !st.toggles.clouds;
+        }
+    } else {
+        st.toggles.clouds = false;
+        button(r, st, railX + 7.0f, ty, halfW, 18.0f, "CLD:OFF", false, false, 0.80f,
+               "Full weather & clouds disabled when this world was created (enable in Config for new worlds).");
     }
     if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "RIFT LAB", st.toggles.riftLabMode, true, 0.78f,
                "Toggle minimal Continent & Rift Lab simulation mode.")) {

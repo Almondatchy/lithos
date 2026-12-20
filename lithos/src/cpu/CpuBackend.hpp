@@ -2,6 +2,7 @@
 
 #include "core/FontAtlas.hpp"
 #include "core/ISandboxBackend.hpp"
+#include "core/TectonicOffload.hpp"
 #include "core/WorldBlueprint.hpp"
 
 #include <SDL3/SDL.h>
@@ -21,24 +22,6 @@ struct Vec4f {
     float y = 0.0f;
     float z = 0.0f;
     float w = 0.0f;
-};
-
-struct CpuPingPong {
-    std::vector<Vec4f> a;
-    std::vector<Vec4f> b;
-    bool curIsA = true;
-
-    std::vector<Vec4f>& curr() { return curIsA ? a : b; }
-    std::vector<Vec4f>& prev() { return curIsA ? b : a; }
-    const std::vector<Vec4f>& curr() const { return curIsA ? a : b; }
-    const std::vector<Vec4f>& prev() const { return curIsA ? b : a; }
-    void swap() { curIsA = !curIsA; }
-
-    void resize(size_t n) {
-        a.assign(n, Vec4f{});
-        b.assign(n, Vec4f{});
-        curIsA = true;
-    }
 };
 
 struct CpuHudCmd {
@@ -67,6 +50,8 @@ public:
     PresentModePref setPresentMode(PresentModePref requested) override;
 
     void setWorldBlueprint(const WorldBlueprint* blueprint) override;
+    void setFullWeatherEnabled(bool enabled) override { fullWeatherEnabled_ = enabled; }
+    bool fullWeatherEnabled() const { return fullWeatherEnabled_; }
     bool initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) override;
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) override;
     void regenerate(uint32_t seed, const ClimateParams& climate) override;
@@ -133,7 +118,9 @@ private:
     void updateVitals(float seaLevelOffset);
     void pushDisasterEvent(DisasterKind kind, float u, float v, float magnitude, const char* label);
 
-    void allocateSim();
+    bool allocateSim();
+    void releaseSimPool();
+    void ensureCloudBuffer();
     void generatePlates(uint32_t seed);
     void ensureFramebuffer(int w, int h);
     void rasterizeWorld(int fbW, int fbH, const WorldRenderUniforms& u);
@@ -179,6 +166,7 @@ private:
 
     // Simulation state
     bool simInitialized_ = false;
+    bool fullWeatherEnabled_ = true;
     uint32_t gridW_ = 512;
     uint32_t gridH_ = 256;
     uint32_t numPlates_ = 14;
@@ -188,20 +176,25 @@ private:
     std::vector<GpuPlate> plates_;
     std::vector<float> platePhase_;
     std::vector<GpuSliceColumn> sliceCols_;
+    AsyncTectonicWorker tectonicWorker_;
 
-    CpuPingPong crust_;
-    CpuPingPong tectonic_;
-    std::vector<Vec4f> plateScratch_; // Extra RAM scratch buffer for rift-healing & majority vote
-    CpuPingPong mantle_;
-    CpuPingPong atmo_;
-    CpuPingPong climate_;
-    CpuPingPong cloud_;
-    CpuPingPong flora_;               // R=biomass, G=health, B=ash, A=scar
-    CpuPingPong hazard_;              // R=seismic, G=tsunami, B=cyclone, A=eruption
-    CpuPingPong hydro_;               // R=riverFlow, G=precipRate, B=wetness, A=snowPhase
-    CpuPingPong province_;            // R=volcanicArc, G=riftZone, B=lipBasaltKm, A=provinceAge
-    CpuPingPong ocean_;               // R=currU, G=currV, B=sstAnomaly, A=upwelling
-    std::vector<Vec4f> normalBiome_;
+    // 12 single-live grids + 4 shared scratch buffers (saves ~33% RAM vs 11 ping-pong pairs)
+    std::vector<Vec4f> crust_;
+    std::vector<Vec4f> tectonic_;
+    std::vector<Vec4f> mantle_;
+    std::vector<Vec4f> atmo_;
+    std::vector<Vec4f> climate_;
+    std::vector<Vec4f> cloud_;        // 1x1 dummy when fullWeatherEnabled_ == false
+    std::vector<Vec4f> flora_;        // R=biomass, G=health, B=ash, A=scar
+    std::vector<Vec4f> hazard_;       // R=seismic, G=tsunami, B=cyclone, A=eruption
+    std::vector<Vec4f> hydro_;        // R=riverFlow, G=precipRate, B=wetness, A=lakeDepthKm
+    std::vector<Vec4f> province_;     // R=volcanicArc, G=riftZone, B=lipBasaltKm, A=provinceAge
+    std::vector<Vec4f> ocean_;        // R=currU, G=currV, B=sstAnomaly, A=upwelling
+    std::vector<Vec4f> normalBiome_;  // RGB=normal, A=biomeId
+    std::vector<Vec4f> scratchA_;
+    std::vector<Vec4f> scratchB_;
+    std::vector<Vec4f> scratchC_;
+    std::vector<Vec4f> scratchD_;
 
     float naturalEventCooldown_ = 4.0f;
     float lastSeaLevelOffset_ = 0.0f;

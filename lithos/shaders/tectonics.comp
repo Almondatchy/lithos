@@ -10,7 +10,7 @@ struct Plate {
 
 // Set 0: Read-only resources (textures first, then buffers)
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inMantle;
 layout(set = 0, binding = 3, std430) readonly buffer PlateBuffer {
     Plate plates[];
@@ -18,7 +18,7 @@ layout(set = 0, binding = 3, std430) readonly buffer PlateBuffer {
 
 // Set 1: Read-write storage textures (outTectonic writes candidate plateScratch)
 layout(set = 1, binding = 0, rgba32f) uniform writeonly image2D outCrust;
-layout(set = 1, binding = 1, rgba32f) uniform writeonly image2D outTectonic;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D outTectonic;
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D outMantle;
 
 // Set 2: Uniform buffer
@@ -64,26 +64,100 @@ vec2 wrapSphereUV(vec2 uv) {
     return vec2(u, v);
 }
 
-vec4 fetchBilinearCrust(vec2 uv, int W, int H) {
-    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
-    ivec2 i0 = ivec2(floor(p));
-    vec2 f = fract(p);
-    vec4 a = imageLoad(inCrust, wrapSphere(i0, W, H));
-    vec4 b = imageLoad(inCrust, wrapSphere(i0 + ivec2(1, 0), W, H));
-    vec4 c = imageLoad(inCrust, wrapSphere(i0 + ivec2(0, 1), W, H));
-    vec4 d = imageLoad(inCrust, wrapSphere(i0 + ivec2(1, 1), W, H));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+vec4 catmullRomWeights(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return vec4(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3
+    );
 }
 
-vec4 fetchBilinearMantle(vec2 uv, int W, int H) {
+vec4 fetchCatmullRomMonoCrust(vec2 uv, int W, int H) {
     vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
     ivec2 i0 = ivec2(floor(p));
     vec2 f = fract(p);
-    vec4 a = imageLoad(inMantle, wrapSphere(i0, W, H));
-    vec4 b = imageLoad(inMantle, wrapSphere(i0 + ivec2(1, 0), W, H));
-    vec4 c = imageLoad(inMantle, wrapSphere(i0 + ivec2(0, 1), W, H));
-    vec4 d = imageLoad(inMantle, wrapSphere(i0 + ivec2(1, 1), W, H));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+    vec4 lo = vec4(1e9);
+    vec4 hi = vec4(-1e9);
+    vec4 sum = vec4(0.0);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec4 row = vec4(0.0);
+        float wRow = (dy == -1) ? wy.x : ((dy == 0) ? wy.y : ((dy == 1) ? wy.z : wy.w));
+        for (int dx = -1; dx <= 2; ++dx) {
+            float wCol = (dx == -1) ? wx.x : ((dx == 0) ? wx.y : ((dx == 1) ? wx.z : wx.w));
+            vec4 v = imageLoad(inCrust, wrapSphere(i0 + ivec2(dx, dy), W, H));
+            row += v * wCol;
+            if ((dx == 0 || dx == 1) && (dy == 0 || dy == 1)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+        }
+        sum += row * wRow;
+    }
+    return clamp(sum, lo, hi);
+}
+
+vec4 fetchCatmullRomMonoMantle(vec2 uv, int W, int H) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+    vec4 lo = vec4(1e9);
+    vec4 hi = vec4(-1e9);
+    vec4 sum = vec4(0.0);
+    for (int dy = -1; dy <= 2; ++dy) {
+        vec4 row = vec4(0.0);
+        float wRow = (dy == -1) ? wy.x : ((dy == 0) ? wy.y : ((dy == 1) ? wy.z : wy.w));
+        for (int dx = -1; dx <= 2; ++dx) {
+            float wCol = (dx == -1) ? wx.x : ((dx == 0) ? wx.y : ((dx == 1) ? wx.z : wx.w));
+            vec4 v = imageLoad(inMantle, wrapSphere(i0 + ivec2(dx, dy), W, H));
+            row += v * wCol;
+            if ((dx == 0 || dx == 1) && (dy == 0 || dy == 1)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+        }
+        sum += row * wRow;
+    }
+    return clamp(sum, lo, hi);
+}
+
+void samplePlatePlurality(vec2 uv, int W, int H, uint numPlates, out uint bestPid, out float bestPidF) {
+    vec2 p = vec2(uv.x * float(W) - 0.5, uv.y * float(H) - 0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = fract(p);
+    float maxPid = float(numPlates - 1u);
+
+    uint ids[4];
+    float ws[4];
+    ids[0] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0, W, H)).x), 0.0, maxPid));
+    ids[1] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0 + ivec2(1, 0), W, H)).x), 0.0, maxPid));
+    ids[2] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0 + ivec2(0, 1), W, H)).x), 0.0, maxPid));
+    ids[3] = uint(clamp(round(imageLoad(inTectonic, wrapSphere(i0 + ivec2(1, 1), W, H)).x), 0.0, maxPid));
+    ws[0] = (1.0 - f.x) * (1.0 - f.y);
+    ws[1] = f.x * (1.0 - f.y);
+    ws[2] = (1.0 - f.x) * f.y;
+    ws[3] = f.x * f.y;
+
+    uint winId = ids[0];
+    float winW = -1.0;
+    for (int a = 0; a < 4; ++a) {
+        float tot = 0.0;
+        for (int b = 0; b < 4; ++b) {
+            if (ids[b] == ids[a]) tot += ws[b];
+        }
+        if (tot > winW) {
+            winW = tot;
+            winId = ids[a];
+        }
+    }
+    bestPid = winId;
+    bestPidF = float(winId);
 }
 
 float hash21(vec2 p, uint seed) {
@@ -134,31 +208,31 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     vec3 p3 = uvToSphere(uv);
     float dtGeo = u.timeInfo.x * u.climate1.y;
-    float pxArcRad = PI / float(max(64, H));
 
     vec4 tectC = imageLoad(inTectonic, gid);
     uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
     Plate myPlate = plateBuf.plates[pid];
 
-    // True 3D rigid Euler-pole velocity with per-plate 1-px arc pulse (phys.w):
-    // eliminates polar shear/combing, per-axis CFL distortion, and sub-pixel floor() deadzones!
+    // Continuous sub-pixel RK2 spherical backtracking + monotonic Catmull-Rom cubic resampling:
+    // completely eliminates 1-px pulse phase tears, polar drift mismatch, and speed-dependent striping!
     vec3 omSelf = plateOmega(myPlate);
     vec3 vSelf = cross(omSelf, p3);
-    float vSelfLen = length(vSelf);
-    bool pulse = (dtGeo > 1e-6 && myPlate.phys.w > 0.5 && vSelfLen > 1e-7);
-    float rotAng = pulse ? (1.02 * pxArcRad) : 0.0;
-    vec3 pSrc = pulse ? normalize(p3 - vSelf * (rotAng / vSelfLen)) : p3;
-    vec2 srcUV = pulse ? sphereToUV(pSrc) : uv;
+    bool advect = (dtGeo > 1e-6 && myPlate.phys.w > 0.5);
+    float dRot = dtGeo * 0.85;
+    vec3 pMid = advect ? normalize(p3 - 0.5 * dRot * vSelf) : p3;
+    vec3 pSrc = advect ? normalize(p3 - dRot * cross(omSelf, pMid)) : p3;
+    vec2 srcUV = advect ? sphereToUV(pSrc) : uv;
 
     vec4 curCrust = imageLoad(inCrust, gid);
     vec4 curMant  = imageLoad(inMantle, gid);
-    vec4 crust = pulse ? fetchBilinearCrust(srcUV, W, H) : curCrust;
-    vec4 mant  = pulse ? fetchBilinearMantle(srcUV, W, H) : curMant;
+    vec4 crust = advect ? fetchCatmullRomMonoCrust(srcUV, W, H) : curCrust;
+    vec4 mant  = advect ? fetchCatmullRomMonoMantle(srcUV, W, H) : curMant;
 
-    ivec2 srcCoord = pulse ? wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H) : gid;
-    float srcPidF = imageLoad(inTectonic, srcCoord).x;
-    uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
-    vec4 srcCrust = imageLoad(inCrust, srcCoord);
+    uint srcPid = pid;
+    float srcPidF = tectC.x;
+    if (advect) {
+        samplePlatePlurality(srcUV, W, H, u.gridInfo.z, srcPid, srcPidF);
+    }
 
     // Zero-VRAM automatic plate breakaway along curved 3D organic fracture (magic tag 0xB17E0001u)
     uint splitTag = floatBitsToUint(u.brush1.y);
@@ -169,7 +243,6 @@ void main() {
 
     float newPidF = tectC.x;
     uint newPid = pid;
-    bool riftGap = false;
     bool onSplitSeam = false;
     bool justSplit = false;
     if (splitActive && pid == splitParent && splitChild < u.gridInfo.z) {
@@ -187,24 +260,22 @@ void main() {
         }
         if (abs(side) < 0.042) {
             onSplitSeam = true;
-            riftGap = true;
         }
         justSplit = true;
     }
-    if (!justSplit && pulse && srcPid != pid) {
+    if (!justSplit && advect && srcPid != pid) {
         Plate pS = plateBuf.plates[srcPid];
         vec3 back = pSrc - p3;
         float bl = length(back);
         vec3 bDir = (bl > 1e-6) ? (back / bl) : vec3(0.0);
         vec3 vSrc = cross(plateOmega(pS), p3);
-        // Fixed sign: +sepVel means diverging rift (plates pull apart); -sepVel means converging!
         float sepVel = dot(vSrc - vSelf, bDir);
         bool selfCont = (curCrust.x >= 10.0);
-        bool srcCont  = (srcCrust.x >= 10.0);
-        if (sepVel > 0.0015) {
-            riftGap = true;
-            crust = curCrust;
-            mant = curMant;
+        bool srcCont  = (crust.x >= 10.0);
+        if (sepVel > 0.0005) {
+            // Diverging margin stays on its own side; smooth 8-neighbor maxDiv handles rifting without zebra steps
+            newPidF = tectC.x;
+            newPid = pid;
         } else if (selfCont && !srcCont) {
             // Keep buoyant continental crust intact; dense ocean subducts underneath!
             crust = curCrust;
@@ -226,7 +297,6 @@ void main() {
     bool subductingHere = false;
     bool bothContinental = false;
 
-    // Stride-1 stencil avoids skipping adjacent rows (prevents 2-px zebra stripes)
     const ivec2 offs[8] = ivec2[8](
         ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
         ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1)
@@ -273,19 +343,16 @@ void main() {
         float lithoCool = (mant.y > 0.52) ? 0.42 : 0.16;
         mant.y = mix(mant.y, 0.24 + 0.54 * clamp(mant.x, 0.0, 1.0), clamp(dtGeo * lithoCool, 0.0, 0.65));
 
-        if (riftGap) {
-            // Preserve continental crust flanks; only birth young oceanic basalt along thin/oceanic gaps!
+        if (onSplitSeam) {
             float heal = clamp(dtGeo * 0.85 + 0.05, 0.04, 0.28);
-            if (crust.x < 14.0) {
+            if (crust.x < 12.0) {
                 crust.y = clamp(mix(crust.y, 5.1, heal), 3.2, 9.5);
                 mant.z = mix(mant.z, 0.02, heal);
-                float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
-                crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
             } else {
-                crust.x = max(onSplitSeam ? 10.0 : 14.0, crust.x - heal * (onSplitSeam ? 5.2 : 1.4));
+                crust.x = max(8.0, crust.x - heal * 5.2);
             }
-            mant.x = clamp(mant.x + (onSplitSeam ? 0.45 : 0.08 * dtGeo), 0.0, 1.25);
-            magma = clamp(magma + (onSplitSeam ? 0.55 : 0.18 * dtGeo), 0.0, 1.35);
+            mant.x = clamp(mant.x + 0.45, 0.0, 1.25);
+            magma = clamp(magma + 0.55, 0.0, 1.35);
             uplift = mix(uplift, 0.18, 0.25);
         }
 
@@ -317,11 +384,13 @@ void main() {
             }
 
             if (maxDiv > 0.04) {
-                if (crust.x > 16.0) {
-                    crust.x = max(12.0, crust.x - maxDiv * dtGeo * 0.95);
-                } else if (crust.x < 8.0) {
-                    crust.y = clamp(mix(crust.y, 4.9, clamp(dtGeo * 1.1, 0.0, 1.0)), 2.8, 10.0);
-                    mant.z *= exp(-dtGeo * 2.2);
+                if (crust.x > 6.0) {
+                    crust.x = max(0.0, crust.x - maxDiv * dtGeo * 2.1);
+                }
+                if (crust.x < 8.0) {
+                    float fHeal = clamp(maxDiv * dtGeo * 1.4, 0.0, 0.65);
+                    crust.y = clamp(mix(crust.y, 5.0, fHeal), 2.8, 10.0);
+                    mant.z = mix(mant.z, 0.02, fHeal);
                 }
                 magma = clamp(magma + maxDiv * dtGeo * 0.60, 0.0, 1.25);
                 mant.x = clamp(mant.x + maxDiv * dtGeo * 0.16, 0.0, 1.25);

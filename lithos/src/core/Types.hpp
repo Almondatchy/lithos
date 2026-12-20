@@ -300,6 +300,7 @@ struct ClimateParams {
     float tectonicScale = 1.00f;   // 0.0..3.0
     bool autoDisasters = true;     // Autonomous natural eruptions, quakes, tsunamis, cyclones
     bool autoCO2 = true;           // Coupled volcanic/LIP CO2 degassing vs silicate weathering
+    bool fullWeatherEnabled = true; // Locked per-world: GCM-lite cells + 3-layer clouds (new worlds only)
 };
 
 struct LayerToggles {

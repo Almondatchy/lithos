@@ -1,4 +1,5 @@
 #include "gpu/Simulation.hpp"
+#include "core/TectonicSolver.hpp"
 #include "core/WorldBlueprint.hpp"
 
 #include <algorithm>
@@ -10,35 +11,6 @@
 namespace lithos {
 
 namespace {
-
-// IEEE-754 half-precision (FP16) to FP32 decoder for RGBA16F/RG16F telemetry readback
-float halfToFloat(uint16_t h) {
-    uint32_t sign = (h & 0x8000u) << 16;
-    uint32_t exp  = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
-
-    if (exp == 0) {
-        if (mant == 0) {
-            bits = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x03FFu;
-            bits = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
-}
 
 void hsvToRgb(float h, float s, float v, float& r, float& g, float& b) {
     float c = v * s;
@@ -60,6 +32,12 @@ uint32_t divUp(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
 }
 
+SimUniforms stampFullWeather(SimUniforms u, bool fullWeather) {
+    float base = (std::fmod(std::max(0.0f, u.isGlobe), 2.0f) >= 0.5f) ? 1.0f : 0.0f;
+    u.isGlobe = base + (fullWeather ? 2.0f : 0.0f);
+    return u;
+}
+
 } // namespace
 
 Simulation::~Simulation() {
@@ -74,45 +52,114 @@ bool Simulation::init(const GpuContext& gpu, uint32_t gridW, uint32_t gridH, uin
     if (!createPipelines()) return false;
     if (!createResources()) return false;
 
+    tectonicWorker_.start();
+
     ClimateParams defaultClimate{};
     regenerate(seed, defaultClimate);
     return true;
+}
+
+void Simulation::setFullWeatherEnabled(bool enabled) {
+    if (fullWeatherEnabled_ == enabled) return;
+    fullWeatherEnabled_ = enabled;
+    ensureCloudResources();
+}
+
+void Simulation::ensureCloudResources() {
+    if (!gpu_ || !gpu_->device() || !tex_.crust) return;
+    if (tex_.cloudAllocatedFull == fullWeatherEnabled_) return;
+
+    SDL_GPUDevice* dev = gpu_->device();
+    SDL_WaitForGPUIdle(dev);
+
+    const uint32_t cw = fullWeatherEnabled_ ? gridW_ : 1u;
+    const uint32_t ch = fullWeatherEnabled_ ? gridH_ : 1u;
+    SDL_GPUTextureUsageFlags ppUsage =
+        SDL_GPU_TEXTUREUSAGE_SAMPLER |
+        SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
+        SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+
+    SDL_GPUTexture* newCloud = gpu_->createTexture2D(cw, ch, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, ppUsage);
+    SDL_GPUTexture* newScratch8 = gpu_->createTexture2D(cw, ch, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, ppUsage);
+    if (!newCloud || !newScratch8) {
+        if (newCloud) SDL_ReleaseGPUTexture(dev, newCloud);
+        if (newScratch8) SDL_ReleaseGPUTexture(dev, newScratch8);
+        return;
+    }
+
+    if (tex_.cloud) SDL_ReleaseGPUTexture(dev, tex_.cloud);
+    if (tex_.scratch8) SDL_ReleaseGPUTexture(dev, tex_.scratch8);
+    tex_.cloud = newCloud;
+    tex_.scratch8 = newScratch8;
+    tex_.cloudAllocatedFull = fullWeatherEnabled_;
+
+    static const uint8_t kZero4[4]{ 0, 0, 0, 0 };
+    if (!fullWeatherEnabled_) {
+        gpu_->uploadTexture2D(tex_.cloud, 1, 1, 4, kZero4);
+    }
 }
 
 bool Simulation::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) {
     if (!gpu_ || !gpu_->device()) return false;
     SDL_GPUDevice* dev = gpu_->device();
     SDL_WaitForGPUIdle(dev);
+    tectonicWorker_.invalidate();
 
     if (cursorFence_) {
         SDL_ReleaseGPUFence(dev, cursorFence_);
         cursorFence_ = nullptr;
     }
-    if (cursorTB_) {
-        SDL_ReleaseGPUTransferBuffer(dev, cursorTB_);
-        cursorTB_ = nullptr;
-    }
     if (vitalsFence_) {
         SDL_ReleaseGPUFence(dev, vitalsFence_);
         vitalsFence_ = nullptr;
     }
-    if (vitalsTB_) {
-        SDL_ReleaseGPUTransferBuffer(dev, vitalsTB_);
-        vitalsTB_ = nullptr;
-    }
     telemetry_.valid = false;
     vitals_.valid = false;
 
-    releaseResources();
+    const uint32_t prevW = gridW_;
+    const uint32_t prevH = gridH_;
+    const uint64_t prevPx = uint64_t(prevW) * uint64_t(prevH);
+
+    // Safe OOM rollback:
+    // - At <= 2K, pre-allocate the new pool BEFORE freeing the old pool so allocation failure leaves live data intact.
+    // - Above 2K (e.g. 4K -> 8K), release the old pool first to stay inside VRAM budget, then restore prevW x prevH on OOM.
+    if (prevPx <= 2048ull * 1024ull && tex_.crust != nullptr) {
+        SimTexPool nextPool{};
+        if (!createTexPool(gridW, gridH, fullWeatherEnabled_, nextPool)) {
+            releaseTexPool(nextPool);
+            std::fprintf(stderr, "[Lithos] GPU resize to %ux%u failed (keeping %ux%u).\n",
+                         gridW, gridH, prevW, prevH);
+            return false;
+        }
+        releaseTexPool(tex_);
+        tex_ = nextPool;
+        gridW_ = gridW;
+        gridH_ = gridH;
+        regenerate(seed, climate);
+        return true;
+    }
+
+    releaseTexPool(tex_);
+    if (!createTexPool(gridW, gridH, fullWeatherEnabled_, tex_)) {
+        releaseTexPool(tex_);
+        std::fprintf(stderr, "[Lithos] GPU resize to %ux%u failed; restoring %ux%u.\n",
+                     gridW, gridH, prevW, prevH);
+        if (createTexPool(prevW, prevH, fullWeatherEnabled_, tex_)) {
+            gridW_ = prevW;
+            gridH_ = prevH;
+            regenerate(seed, climate);
+        }
+        return false;
+    }
+
     gridW_ = gridW;
     gridH_ = gridH;
-
-    if (!createResources()) return false;
     regenerate(seed, climate);
     return true;
 }
 
 void Simulation::shutdown() {
+    tectonicWorker_.shutdown();
     if (!gpu_ || !gpu_->device()) return;
     SDL_GPUDevice* dev = gpu_->device();
     SDL_WaitForGPUIdle(dev);
@@ -162,7 +209,7 @@ bool Simulation::createPipelines() {
         "genesis.comp", 1, 0, 1, 8, 0, 1, 16, 16, 1
     });
     pipeBrush_ = gpu_->createComputePipeline({
-        "brush.comp", 0, 8, 0, 8, 0, 1, 16, 16, 1
+        "brush.comp", 0, 0, 0, 8, 0, 1, 16, 16, 1
     });
     pipeTectonics_ = gpu_->createComputePipeline({
         "tectonics.comp", 0, 3, 1, 3, 0, 1, 16, 16, 1
@@ -171,10 +218,10 @@ bool Simulation::createPipelines() {
         "plate_heal.comp", 0, 3, 0, 3, 0, 1, 16, 16, 1
     });
     pipeIsostasy_ = gpu_->createComputePipeline({
-        "isostasy_volcanism.comp", 0, 3, 0, 2, 0, 1, 16, 16, 1
+        "isostasy_volcanism.comp", 0, 2, 0, 2, 0, 1, 16, 16, 1
     });
     pipeProvinceRift_ = gpu_->createComputePipeline({
-        "province_rift.comp", 1, 5, 0, 4, 0, 1, 16, 16, 1
+        "province_rift.comp", 1, 1, 0, 4, 0, 1, 16, 16, 1
     });
     pipeWeather_ = gpu_->createComputePipeline({
         "weather_climate.comp", 3, 7, 0, 3, 0, 1, 16, 16, 1
@@ -206,34 +253,75 @@ bool Simulation::createPipelines() {
            pipeBioHazard_ && pipeBiome_ && pipeVitals_ && pipeSlice_;
 }
 
-bool Simulation::createResources() {
+bool Simulation::createTexPool(uint32_t w, uint32_t h, bool fullWeather, SimTexPool& p) const {
     SDL_GPUTextureUsageFlags ppUsage =
         SDL_GPU_TEXTUREUSAGE_SAMPLER |
         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_READ |
         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
 
-    auto mkPP = [&](PingPongTex& pp, SDL_GPUTextureFormat fmt) -> bool {
-        pp.a = gpu_->createTexture2D(gridW_, gridH_, fmt, ppUsage);
-        pp.b = gpu_->createTexture2D(gridW_, gridH_, fmt, ppUsage);
-        pp.curIsA = true;
-        return pp.a && pp.b;
+    auto mkTex = [&](uint32_t tw, uint32_t th, SDL_GPUTextureFormat fmt) -> SDL_GPUTexture* {
+        return gpu_->createTexture2D(tw, th, fmt, ppUsage);
     };
 
-    if (!mkPP(crust_,    SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT)) return false;
-    if (!mkPP(tectonic_, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT)) return false;
-    if (!mkPP(mantle_,   SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(atmo_,     SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(climate_,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(cloud_,    SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT))       return false;
-    if (!mkPP(flora_,    SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(hazard_,   SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(hydro_,    SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(province_, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
-    if (!mkPP(ocean_,    SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT)) return false;
+    const uint32_t cw = fullWeather ? w : 1u;
+    const uint32_t ch = fullWeather ? h : 1u;
 
-    plateScratch_ = gpu_->createTexture2D(gridW_, gridH_, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, ppUsage);
-    normalBiome_ = gpu_->createTexture2D(gridW_, gridH_, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, ppUsage);
-    if (!plateScratch_ || !normalBiome_) return false;
+    p.crust       = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT);
+    p.tectonic    = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.mantle      = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.atmo        = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.climate     = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.cloud       = mkTex(cw, ch, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    p.flora       = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.hazard      = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.hydro       = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.province    = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.ocean       = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.normalBiome = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+
+    p.scratch32   = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT);
+    p.scratch16A  = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.scratch16B  = mkTex(w,  h,  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
+    p.scratch8    = mkTex(cw, ch, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+    p.cloudAllocatedFull = fullWeather;
+
+    bool ok = p.crust && p.tectonic && p.mantle && p.atmo && p.climate && p.cloud &&
+              p.flora && p.hazard && p.hydro && p.province && p.ocean && p.normalBiome &&
+              p.scratch32 && p.scratch16A && p.scratch16B && p.scratch8;
+    if (ok && !fullWeather) {
+        static const uint8_t kZero4[4]{ 0, 0, 0, 0 };
+        gpu_->uploadTexture2D(p.cloud, 1, 1, 4, kZero4);
+    }
+    return ok;
+}
+
+void Simulation::releaseTexPool(SimTexPool& p) const {
+    if (!gpu_ || !gpu_->device()) return;
+    SDL_GPUDevice* dev = gpu_->device();
+    auto rel = [dev](SDL_GPUTexture*& t) {
+        if (t) { SDL_ReleaseGPUTexture(dev, t); t = nullptr; }
+    };
+    rel(p.crust);
+    rel(p.tectonic);
+    rel(p.mantle);
+    rel(p.atmo);
+    rel(p.climate);
+    rel(p.cloud);
+    rel(p.flora);
+    rel(p.hazard);
+    rel(p.hydro);
+    rel(p.province);
+    rel(p.ocean);
+    rel(p.normalBiome);
+    rel(p.scratch32);
+    rel(p.scratch16A);
+    rel(p.scratch16B);
+    rel(p.scratch8);
+    p.cloudAllocatedFull = false;
+}
+
+bool Simulation::createResources() {
+    if (!createTexPool(gridW_, gridH_, fullWeatherEnabled_, tex_)) return false;
 
     plateBuffer_ = gpu_->createBuffer(
         kMaxPlates * sizeof(GpuPlate),
@@ -262,27 +350,7 @@ bool Simulation::createResources() {
 
 void Simulation::releaseResources() {
     SDL_GPUDevice* dev = gpu_->device();
-    auto relTex = [dev](SDL_GPUTexture*& t) {
-        if (t) { SDL_ReleaseGPUTexture(dev, t); t = nullptr; }
-    };
-    auto relPP = [&](PingPongTex& pp) {
-        relTex(pp.a);
-        relTex(pp.b);
-    };
-
-    relPP(crust_);
-    relPP(tectonic_);
-    relPP(mantle_);
-    relPP(atmo_);
-    relPP(climate_);
-    relPP(cloud_);
-    relPP(flora_);
-    relPP(hazard_);
-    relPP(hydro_);
-    relPP(province_);
-    relPP(ocean_);
-    relTex(plateScratch_);
-    relTex(normalBiome_);
+    releaseTexPool(tex_);
 
     if (blueprintTex_)     { SDL_ReleaseGPUTexture(dev, blueprintTex_); blueprintTex_ = nullptr; }
     if (blueprintSampler_) { SDL_ReleaseGPUSampler(dev, blueprintSampler_); blueprintSampler_ = nullptr; }
@@ -337,63 +405,48 @@ void Simulation::seedProvinceAndOcean(const SimUniforms& uniforms, bool seedProv
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
     if (seedProvince) {
-        SimUniforms pu = uniforms;
+        SimUniforms pu = stampFullWeather(uniforms, fullWeatherEnabled_);
         pu.dtGeo = -1.0f;
         pu.dtWeather = 0.0f;
-        auto runProv = [&](bool srcIsA) {
-            SDL_GPUStorageTextureReadWriteBinding rw[4]{};
-            rw[0].texture = srcIsA ? crust_.b : crust_.a;
-            rw[1].texture = srcIsA ? tectonic_.b : tectonic_.a;
-            rw[2].texture = srcIsA ? mantle_.b : mantle_.a;
-            rw[3].texture = srcIsA ? province_.b : province_.a;
-            SDL_GPUTexture* ro[5]{
-                srcIsA ? crust_.a : crust_.b,
-                srcIsA ? tectonic_.a : tectonic_.b,
-                srcIsA ? mantle_.a : mantle_.b,
-                srcIsA ? climate_.a : climate_.b,
-                srcIsA ? province_.a : province_.b
-            };
-            SDL_GPUTextureSamplerBinding bpBind{ blueprintTex_, blueprintSampler_ };
-            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 4, nullptr, 0);
-            SDL_BindGPUComputePipeline(pass, pipeProvinceRift_);
-            SDL_BindGPUComputeSamplers(pass, 0, &bpBind, 1);
-            SDL_BindGPUComputeStorageTextures(pass, 0, ro, 5);
-            SDL_PushGPUComputeUniformData(cmd, 0, &pu, sizeof(pu));
-            SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-            SDL_EndGPUComputePass(pass);
-        };
-        runProv(true);
-        runProv(false);
-        province_.curIsA = true;
+        pu.autoDisasters = (blueprint_ && blueprint_->active && blueprint_->hasProvinceDetail()) ? 1.0f : 0.0f;
+        SDL_GPUStorageTextureReadWriteBinding rw[4]{};
+        rw[0].texture = tex_.crust;
+        rw[1].texture = tex_.tectonic;
+        rw[2].texture = tex_.mantle;
+        rw[3].texture = tex_.province;
+        SDL_GPUTexture* ro[1]{ tex_.climate };
+        SDL_GPUTextureSamplerBinding bpBind{ blueprintTex_, blueprintSampler_ };
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 4, nullptr, 0);
+        SDL_BindGPUComputePipeline(pass, pipeProvinceRift_);
+        SDL_BindGPUComputeSamplers(pass, 0, &bpBind, 1);
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 1);
+        SDL_PushGPUComputeUniformData(cmd, 0, &pu, sizeof(pu));
+        SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+        SDL_EndGPUComputePass(pass);
     }
 
     if (seedOcean) {
-        SimUniforms ou = uniforms;
+        SimUniforms ou = stampFullWeather(uniforms, fullWeatherEnabled_);
         ou.dtGeo = 0.0f;
         ou.dtWeather = 0.0f;
-        auto runOcean = [&](bool writeToA) {
-            SDL_GPUStorageTextureReadWriteBinding rw[1]{};
-            rw[0].texture = writeToA ? ocean_.a : ocean_.b;
-            SDL_GPUTexture* ro[4]{
-                crust_.curr(), atmo_.curr(), normalBiome_,
-                writeToA ? ocean_.b : ocean_.a
-            };
-            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
-            SDL_BindGPUComputePipeline(pass, pipeOcean_);
-            SDL_BindGPUComputeStorageTextures(pass, 0, ro, 4);
-            SDL_PushGPUComputeUniformData(cmd, 0, &ou, sizeof(ou));
-            SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-            SDL_EndGPUComputePass(pass);
-        };
-        runOcean(true);
-        runOcean(false);
-        ocean_.curIsA = true;
+        SDL_GPUStorageTextureReadWriteBinding rw[1]{};
+        rw[0].texture = tex_.scratch16A;
+        SDL_GPUTexture* ro[4]{ tex_.crust, tex_.atmo, tex_.normalBiome, tex_.ocean };
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
+        SDL_BindGPUComputePipeline(pass, pipeOcean_);
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 4);
+        SDL_PushGPUComputeUniformData(cmd, 0, &ou, sizeof(ou));
+        SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+        SDL_EndGPUComputePass(pass);
+        std::swap(tex_.ocean, tex_.scratch16A);
     }
 
     SDL_SubmitGPUCommandBuffer(cmd);
 }
 
 void Simulation::regenerate(uint32_t seed, const ClimateParams& climate) {
+    tectonicWorker_.invalidate();
+    ensureCloudResources();
     worldSeed_ = seed;
     splitAccumMa_ = 0.0f;
     splitCount_ = 0;
@@ -427,70 +480,50 @@ void Simulation::regenerate(uint32_t seed, const ClimateParams& climate) {
     u.erosionRate = climate.erosionRate;
     u.tectonicScale = climate.tectonicScale;
     u.autoDisasters = useBp ? 1.0f : 0.0f;
+    u.isGlobe = fullWeatherEnabled_ ? 2.0f : 0.0f;
 
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
-    // Run genesis into both A and B slots so initial prev == curr (no fade-in artifacts)
-    auto runGenesisInto = [&](bool writeToA) {
-        SDL_GPUStorageTextureReadWriteBinding rw[8]{};
-        rw[0].texture = writeToA ? crust_.a : crust_.b;
-        rw[1].texture = writeToA ? tectonic_.a : tectonic_.b;
-        rw[2].texture = writeToA ? mantle_.a : mantle_.b;
-        rw[3].texture = writeToA ? atmo_.a : atmo_.b;
-        rw[4].texture = writeToA ? climate_.a : climate_.b;
-        rw[5].texture = writeToA ? cloud_.a : cloud_.b;
-        rw[6].texture = writeToA ? flora_.a : flora_.b;
-        rw[7].texture = writeToA ? hazard_.a : hazard_.b;
+    SDL_GPUStorageTextureReadWriteBinding rw[8]{};
+    rw[0].texture = tex_.crust;
+    rw[1].texture = tex_.tectonic;
+    rw[2].texture = tex_.mantle;
+    rw[3].texture = tex_.atmo;
+    rw[4].texture = tex_.climate;
+    rw[5].texture = tex_.cloud;
+    rw[6].texture = tex_.flora;
+    rw[7].texture = tex_.hazard;
 
-        SDL_GPUTextureSamplerBinding bpBind{ blueprintTex_, blueprintSampler_ };
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 8, nullptr, 0);
-        SDL_BindGPUComputePipeline(pass, pipeGenesis_);
-        SDL_BindGPUComputeSamplers(pass, 0, &bpBind, 1);
-        SDL_BindGPUComputeStorageBuffers(pass, 0, &plateBuffer_, 1);
-        SDL_PushGPUComputeUniformData(cmd, 0, &u, sizeof(u));
-        SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-        SDL_EndGPUComputePass(pass);
-    };
-
-    runGenesisInto(true);
-    runGenesisInto(false);
+    SDL_GPUTextureSamplerBinding bpBind{ blueprintTex_, blueprintSampler_ };
+    SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 8, nullptr, 0);
+    SDL_BindGPUComputePipeline(pass, pipeGenesis_);
+    SDL_BindGPUComputeSamplers(pass, 0, &bpBind, 1);
+    SDL_BindGPUComputeStorageBuffers(pass, 0, &plateBuffer_, 1);
+    SDL_PushGPUComputeUniformData(cmd, 0, &u, sizeof(u));
+    SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+    SDL_EndGPUComputePass(pass);
 
     SDL_SubmitGPUCommandBuffer(cmd);
 
-    crust_.curIsA = tectonic_.curIsA = mantle_.curIsA = true;
-    atmo_.curIsA = climate_.curIsA = cloud_.curIsA = true;
-    flora_.curIsA = hazard_.curIsA = hydro_.curIsA = true;
-    province_.curIsA = ocean_.curIsA = true;
-
-    // Seed normalBiome cache & hydro / province / ocean cleanly
     refreshVisualCache(u);
     {
         SDL_GPUCommandBuffer* hydroCmd = SDL_AcquireGPUCommandBuffer(dev);
-        auto runHydroSeed = [&](bool writeToA) {
-            SimUniforms seedU = u;
-            seedU.dtWeather = 0.0f;
-            SDL_GPUStorageTextureReadWriteBinding rw[1]{};
-            rw[0].texture = writeToA ? hydro_.a : hydro_.b;
-            SDL_GPUTexture* ro[6]{
-                writeToA ? crust_.a : crust_.b,
-                writeToA ? atmo_.a : atmo_.b,
-                writeToA ? climate_.a : climate_.b,
-                writeToA ? hazard_.a : hazard_.b,
-                writeToA ? hydro_.b : hydro_.a,
-                normalBiome_
-            };
-            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(hydroCmd, rw, 1, nullptr, 0);
-            SDL_BindGPUComputePipeline(pass, pipeHydro_);
-            SDL_BindGPUComputeStorageTextures(pass, 0, ro, 6);
-            SDL_PushGPUComputeUniformData(hydroCmd, 0, &seedU, sizeof(seedU));
-            SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-            SDL_EndGPUComputePass(pass);
+        SimUniforms seedU = u;
+        seedU.dtWeather = 0.0f;
+        SDL_GPUStorageTextureReadWriteBinding hrw[1]{};
+        hrw[0].texture = tex_.scratch16A;
+        SDL_GPUTexture* hro[6]{
+            tex_.crust, tex_.atmo, tex_.climate, tex_.hazard, tex_.hydro, tex_.normalBiome
         };
-        runHydroSeed(true);
-        runHydroSeed(false);
+        SDL_GPUComputePass* hpass = SDL_BeginGPUComputePass(hydroCmd, hrw, 1, nullptr, 0);
+        SDL_BindGPUComputePipeline(hpass, pipeHydro_);
+        SDL_BindGPUComputeStorageTextures(hpass, 0, hro, 6);
+        SDL_PushGPUComputeUniformData(hydroCmd, 0, &seedU, sizeof(seedU));
+        SDL_DispatchGPUCompute(hpass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+        SDL_EndGPUComputePass(hpass);
         SDL_SubmitGPUCommandBuffer(hydroCmd);
-        hydro_.curIsA = true;
+        std::swap(tex_.hydro, tex_.scratch16A);
     }
 
     seedProvinceAndOcean(u, true, true);
@@ -502,298 +535,209 @@ void Simulation::applyBrushPass(const SimUniforms& uniforms) {
     uint32_t tool = uniforms.brushTool & 0xFFu;
     if (!uniforms.brushActive || tool == 0u) return;
 
+    SimUniforms bu = stampFullWeather(uniforms, fullWeatherEnabled_);
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
     if (tool >= 16u && tool <= 18u) {
-        SimUniforms bu = uniforms;
         bu.dtGeo = 0.0f;
         SDL_GPUStorageTextureReadWriteBinding rw[4]{};
-        rw[0].texture = crust_.prev();
-        rw[1].texture = tectonic_.prev();
-        rw[2].texture = mantle_.prev();
-        rw[3].texture = province_.prev();
-        SDL_GPUTexture* ro[5]{
-            crust_.curr(), tectonic_.curr(), mantle_.curr(), climate_.curr(), province_.curr()
-        };
+        rw[0].texture = tex_.crust;
+        rw[1].texture = tex_.tectonic;
+        rw[2].texture = tex_.mantle;
+        rw[3].texture = tex_.province;
+        SDL_GPUTexture* ro[1]{ tex_.climate };
         SDL_GPUTextureSamplerBinding bpBind{ blueprintTex_, blueprintSampler_ };
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 4, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeProvinceRift_);
         SDL_BindGPUComputeSamplers(pass, 0, &bpBind, 1);
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 5);
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 1);
         SDL_PushGPUComputeUniformData(cmd, 0, &bu, sizeof(bu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
         SDL_SubmitGPUCommandBuffer(cmd);
-
-        crust_.swap();
-        tectonic_.swap();
-        mantle_.swap();
-        province_.swap();
         return;
     }
 
     SDL_GPUStorageTextureReadWriteBinding rw[8]{};
-    rw[0].texture = crust_.prev();
-    rw[1].texture = tectonic_.prev();
-    rw[2].texture = mantle_.prev();
-    rw[3].texture = atmo_.prev();
-    rw[4].texture = climate_.prev();
-    rw[5].texture = cloud_.prev();
-    rw[6].texture = flora_.prev();
-    rw[7].texture = hazard_.prev();
-    SDL_GPUTexture* ro[8]{
-        crust_.curr(), tectonic_.curr(), mantle_.curr(), atmo_.curr(),
-        climate_.curr(), cloud_.curr(), flora_.curr(), hazard_.curr()
-    };
+    rw[0].texture = tex_.crust;
+    rw[1].texture = tex_.tectonic;
+    rw[2].texture = tex_.mantle;
+    rw[3].texture = tex_.atmo;
+    rw[4].texture = tex_.climate;
+    rw[5].texture = tex_.cloud;
+    rw[6].texture = tex_.flora;
+    rw[7].texture = tex_.hazard;
 
     SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 8, nullptr, 0);
     SDL_BindGPUComputePipeline(pass, pipeBrush_);
-    SDL_BindGPUComputeStorageTextures(pass, 0, ro, 8);
-    SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+    SDL_PushGPUComputeUniformData(cmd, 0, &bu, sizeof(bu));
     SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
     SDL_EndGPUComputePass(pass);
 
     SDL_SubmitGPUCommandBuffer(cmd);
-
-    crust_.swap();
-    tectonic_.swap();
-    mantle_.swap();
-    atmo_.swap();
-    climate_.swap();
-    cloud_.swap();
-    flora_.swap();
-    hazard_.swap();
 }
 
 void Simulation::stepGeoPass(const SimUniforms& uniforms) {
-    SimUniforms stepU = uniforms;
-    const float dtEff = uniforms.dtGeo * uniforms.tectonicScale;
-    bool platesDirty = false;
-    if (dtEff > 1e-6f && !plates_.empty()) {
-        if (platePhase_.size() < kMaxPlates) platePhase_.assign(kMaxPlates, 0.0f);
-        if (numPlates_ < kMaxPlates) {
-            splitAccumMa_ += dtEff;
-            if (splitAccumMa_ >= 36.0f) {
-                splitAccumMa_ = 0.0f;
-                uint32_t parentPid = numPlates_;
-                for (uint32_t attempt = 0; attempt < numPlates_; ++attempt) {
-                    uint32_t cand = (splitCount_ * 5u + attempt) % numPlates_;
-                    if (plates_[cand].isContinental > 0.5f) {
-                        parentPid = cand;
-                        break;
-                    }
-                }
-                if (parentPid < numPlates_) {
-                    uint32_t childPid = numPlates_++;
-                    uint32_t sh = worldSeed_ ^ ((splitCount_ + 1u) * 0x9E3779B9u) ^ (parentPid * 0x85EBCA6Bu);
-                    float ang = float(sh & 0xFFFFu) / 65535.0f * 6.2831853f;
-                    float nU = std::cos(ang);
-                    float nV = std::sin(ang);
-                    const GpuPlate par = plates_[parentPid];
-                    GpuPlate& ch = plates_[childPid];
-                    ch = par;
-                    ch.seedU = std::fmod(par.seedU + nU * 0.065f + 1.0f, 1.0f);
-                    ch.seedV = std::clamp(par.seedV + nV * 0.065f, 0.08f, 0.92f);
-                    float divSpd = 0.014f;
-                    ch.velU = par.velU + nU * divSpd * 0.5f;
-                    ch.velV = par.velV + nV * divSpd * 0.5f;
-                    plates_[parentPid].velU = par.velU - nU * divSpd * 0.5f;
-                    plates_[parentPid].velV = par.velV - nV * divSpd * 0.5f;
-                    platePhase_[childPid] = 0.0f;
-                    float hue = std::fmod(float(childPid) * 0.6180339f + 0.11f, 1.0f);
-                    hsvToRgb(hue, 0.50f, 0.74f, ch.colorR, ch.colorG, ch.colorB);
-
-                    platesDirty = true;
-                    stepU.numPlates = numPlates_;
-                    stepU.brushU = par.seedU;
-                    stepU.brushV = par.seedV;
-                    stepU.brushRadius = nU;
-                    stepU.brushStrength = nV;
-                    stepU.brushTool = parentPid;
-                    stepU.brushActive = 0xB17E0001u;
-                    float childF = 0.0f;
-                    std::memcpy(&childF, &childPid, sizeof(childF));
-                    stepU.brushDeltaU = childF;
-                    stepU.brushDeltaV = float(sh & 0x0FFFu);
-                    ++splitCount_;
-                }
-            }
-        }
-        // Per-plate 3D Euler-pole angular drift pulse (packed into unused phys.w / avgStress)
-        const float pxArcRad = 3.14159265f / float(std::max(64u, gridH_));
-        for (uint32_t i = 0; i < numPlates_; ++i) {
-            const GpuPlate& p = plates_[i];
-            float lon = (p.seedU - 0.5f) * 6.2831853f;
-            float lat = (0.5f - p.seedV) * 3.14159265f;
-            float cl = std::cos(lat), sl = std::sin(lat), cn = std::cos(lon), sn = std::sin(lon);
-            float psx = cl * sn, psy = sl, psz = cl * cn;
-            float vx = cn * (p.velU * 2.0f * cl) + (-sl * sn) * (-p.velV);
-            float vy = cl * (-p.velV);
-            float vz = (-sn) * (p.velU * 2.0f * cl) + (-sl * cn) * (-p.velV);
-            float ox = psy * vz - psz * vy;
-            float oy = psz * vx - psx * vz;
-            float oz = psx * vy - psy * vx;
-            float omLen = std::sqrt(ox * ox + oy * oy + oz * oz);
-            platePhase_[i] += (omLen * dtEff * 0.85f) / pxArcRad;
-            float newPulse = 0.0f;
-            if (platePhase_[i] >= 1.0f) {
-                newPulse = 1.0f;
-                platePhase_[i] = std::min(1.0f, platePhase_[i] - 1.0f);
-            }
-            if (plates_[i].avgStress != newPulse) {
-                plates_[i].avgStress = newPulse;
-                platesDirty = true;
-            }
-        }
-        if (platesDirty) {
-            gpu_->uploadBuffer(plateBuffer_, plates_.data(), uint32_t(kMaxPlates * sizeof(GpuPlate)));
-        }
+    SimUniforms gu = stampFullWeather(uniforms, fullWeatherEnabled_);
+    TectonicStepPlan plan = tectonicWorker_.acquirePlan(
+        plates_, numPlates_, gridH_, gu.dtGeo, gu.tectonicScale,
+        splitAccumMa_, splitCount_, worldSeed_);
+    if (plan.platesDirty && !plates_.empty()) {
+        gpu_->uploadBuffer(plateBuffer_, plates_.data(), uint32_t(kMaxPlates * sizeof(GpuPlate)));
     }
 
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
-    // Stage 1: Tectonics & Mantle advection -> candidate tectonic in plateScratch_
-    {
-        SDL_GPUStorageTextureReadWriteBinding rw[3]{};
-        rw[0].texture = crust_.prev();
-        rw[1].texture = plateScratch_;
-        rw[2].texture = mantle_.prev();
-        SDL_GPUTexture* ro[3]{ crust_.curr(), tectonic_.curr(), mantle_.curr() };
+    // Stage 1 + 1B: CFL-substepped continuous RK2 Tectonics + 3x3 Plate-ID Heal
+    for (uint32_t sub = 0; sub < plan.substeps; ++sub) {
+        SimUniforms stepU = gu;
+        stepU.numPlates = numPlates_;
+        if (gu.dtGeo > 1e-6f && plan.substeps > 1u) {
+            stepU.dtGeo = plan.subDtGeo;
+        }
+        if (sub == 0u && plan.split.active) {
+            applyTectonicSplitUniforms(stepU, plan.split, numPlates_);
+        }
 
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 3, nullptr, 0);
-        SDL_BindGPUComputePipeline(pass, pipeTectonics_);
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 3);
-        SDL_BindGPUComputeStorageBuffers(pass, 0, &plateBuffer_, 1);
-        SDL_PushGPUComputeUniformData(cmd, 0, &stepU, sizeof(stepU));
-        SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-        SDL_EndGPUComputePass(pass);
-        crust_.swap();
-        mantle_.swap();
+        // Stage 1: Tectonics & Mantle advection into shared scratch32/16A/16B
+        {
+            SDL_GPUStorageTextureReadWriteBinding rw[3]{};
+            rw[0].texture = tex_.scratch32;
+            rw[1].texture = tex_.scratch16A;
+            rw[2].texture = tex_.scratch16B;
+            SDL_GPUTexture* ro[3]{ tex_.crust, tex_.tectonic, tex_.mantle };
+
+            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 3, nullptr, 0);
+            SDL_BindGPUComputePipeline(pass, pipeTectonics_);
+            SDL_BindGPUComputeStorageTextures(pass, 0, ro, 3);
+            SDL_BindGPUComputeStorageBuffers(pass, 0, &plateBuffer_, 1);
+            SDL_PushGPUComputeUniformData(cmd, 0, &stepU, sizeof(stepU));
+            SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+            SDL_EndGPUComputePass(pass);
+        }
+
+        // Stage 1B: 3x3 majority-vote plate-ID heal writing back directly to live tectonic/crust/mantle
+        {
+            SDL_GPUStorageTextureReadWriteBinding rw[3]{};
+            rw[0].texture = tex_.tectonic;
+            rw[1].texture = tex_.crust;
+            rw[2].texture = tex_.mantle;
+            SDL_GPUTexture* ro[3]{ tex_.scratch16A, tex_.scratch32, tex_.scratch16B };
+
+            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 3, nullptr, 0);
+            SDL_BindGPUComputePipeline(pass, pipePlateHeal_);
+            SDL_BindGPUComputeStorageTextures(pass, 0, ro, 3);
+            SDL_PushGPUComputeUniformData(cmd, 0, &stepU, sizeof(stepU));
+            SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+            SDL_EndGPUComputePass(pass);
+        }
     }
 
-    // Stage 1B: 3x3 majority-vote plate-ID heal & young oceanic seam smoothing
-    {
-        SDL_GPUStorageTextureReadWriteBinding rw[3]{};
-        rw[0].texture = tectonic_.prev();
-        rw[1].texture = crust_.prev();
-        rw[2].texture = mantle_.prev();
-        SDL_GPUTexture* ro[3]{ plateScratch_, crust_.curr(), mantle_.curr() };
-
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 3, nullptr, 0);
-        SDL_BindGPUComputePipeline(pass, pipePlateHeal_);
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 3);
-        SDL_PushGPUComputeUniformData(cmd, 0, &stepU, sizeof(stepU));
-        SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-        SDL_EndGPUComputePass(pass);
-        tectonic_.swap();
-        crust_.swap();
-        mantle_.swap();
-    }
-
-    // Stage 2: Isostasy & Volcanism (separate pass guarantees Vulkan barrier)
+    // Stage 2: Isostasy & Volcanism (outCrust=scratch32, ioTectonic in-place)
     {
         SDL_GPUStorageTextureReadWriteBinding rw[2]{};
-        rw[0].texture = crust_.prev();
-        rw[1].texture = tectonic_.prev();
-        SDL_GPUTexture* ro[3]{ crust_.curr(), tectonic_.curr(), mantle_.curr() };
+        rw[0].texture = tex_.scratch32;
+        rw[1].texture = tex_.tectonic;
+        SDL_GPUTexture* ro[2]{ tex_.crust, tex_.mantle };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 2, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeIsostasy_);
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 3);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 2);
+        SDL_PushGPUComputeUniformData(cmd, 0, &gu, sizeof(gu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        crust_.swap();
-        tectonic_.swap();
+        std::swap(tex_.crust, tex_.scratch32);
     }
 
-    // Stage 2B: Volcanic Arcs, Continental Rift Zones -> Proto-Ocean Birth, & LIP Traps
+    // Stage 2B: Volcanic Arcs, Continental Rift Zones -> Proto-Ocean Birth, & LIP Traps (in-place read-write)
     {
         SDL_GPUStorageTextureReadWriteBinding rw[4]{};
-        rw[0].texture = crust_.prev();
-        rw[1].texture = tectonic_.prev();
-        rw[2].texture = mantle_.prev();
-        rw[3].texture = province_.prev();
-        SDL_GPUTexture* ro[5]{
-            crust_.curr(), tectonic_.curr(), mantle_.curr(), climate_.curr(), province_.curr()
-        };
+        rw[0].texture = tex_.crust;
+        rw[1].texture = tex_.tectonic;
+        rw[2].texture = tex_.mantle;
+        rw[3].texture = tex_.province;
+        SDL_GPUTexture* ro[1]{ tex_.climate };
         SDL_GPUTextureSamplerBinding bpBind{ blueprintTex_, blueprintSampler_ };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 4, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeProvinceRift_);
         SDL_BindGPUComputeSamplers(pass, 0, &bpBind, 1);
-        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 5);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 1);
+        SDL_PushGPUComputeUniformData(cmd, 0, &gu, sizeof(gu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        crust_.swap();
-        tectonic_.swap();
-        mantle_.swap();
-        province_.swap();
     }
 
-    // Stage 3: Erosion & Glacial balance
+    // Stage 3: Erosion & Glacial balance (outCrust=scratch32, outClimate=scratch16A)
     {
         SDL_GPUStorageTextureReadWriteBinding rw[2]{};
-        rw[0].texture = crust_.prev();
-        rw[1].texture = climate_.prev();
-        SDL_GPUTexture* ro[2]{ crust_.curr(), climate_.curr() };
+        rw[0].texture = tex_.scratch32;
+        rw[1].texture = tex_.scratch16A;
+        SDL_GPUTexture* ro[2]{ tex_.crust, tex_.climate };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 2, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeErosion_);
         SDL_BindGPUComputeStorageTextures(pass, 0, ro, 2);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_PushGPUComputeUniformData(cmd, 0, &gu, sizeof(gu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        crust_.swap();
-        climate_.swap();
+        std::swap(tex_.crust, tex_.scratch32);
+        std::swap(tex_.climate, tex_.scratch16A);
     }
 
     SDL_SubmitGPUCommandBuffer(cmd);
+
+    // Precompute next step's Forsyth & Uyeda plate solver on background CPU thread while GPU renders & steps weather
+    tectonicWorker_.schedulePrefetch(
+        plates_, numPlates_, gridH_, gu.dtGeo, gu.tectonicScale,
+        splitAccumMa_, splitCount_, worldSeed_);
 }
 
 void Simulation::stepWeatherPass(const SimUniforms& uniforms) {
+    SimUniforms wu = stampFullWeather(uniforms, fullWeatherEnabled_);
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
-    // Stage 1: Atmospheric circulation, pressure, moisture, rain, cloud deck
+    // Stage 1: Atmospheric circulation, pressure, moisture, rain, 3-layer cloud deck
     {
         SDL_GPUStorageTextureReadWriteBinding rw[3]{};
-        rw[0].texture = atmo_.prev();
-        rw[1].texture = climate_.prev();
-        rw[2].texture = cloud_.prev();
+        rw[0].texture = tex_.scratch16A;
+        rw[1].texture = tex_.scratch16B;
+        rw[2].texture = tex_.scratch8;
         SDL_GPUTextureSamplerBinding samp[3]{
-            { normalBiome_,     blueprintSampler_ },
-            { province_.curr(), blueprintSampler_ },
-            { ocean_.curr(),    blueprintSampler_ }
+            { tex_.normalBiome, blueprintSampler_ },
+            { tex_.province,    blueprintSampler_ },
+            { tex_.ocean,       blueprintSampler_ }
         };
         SDL_GPUTexture* ro[7]{
-            crust_.curr(), tectonic_.curr(), atmo_.curr(), climate_.curr(),
-            cloud_.curr(), flora_.curr(), hazard_.curr()
+            tex_.crust, tex_.tectonic, tex_.atmo, tex_.climate,
+            tex_.cloud, tex_.flora, tex_.hazard
         };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 3, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeWeather_);
         SDL_BindGPUComputeSamplers(pass, 0, samp, 3);
         SDL_BindGPUComputeStorageTextures(pass, 0, ro, 7);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_PushGPUComputeUniformData(cmd, 0, &wu, sizeof(wu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        atmo_.swap();
-        climate_.swap();
-        cloud_.swap();
+        std::swap(tex_.atmo, tex_.scratch16A);
+        std::swap(tex_.climate, tex_.scratch16B);
+        if (fullWeatherEnabled_) {
+            std::swap(tex_.cloud, tex_.scratch8);
+        }
     }
 
     // Stage 2: Fast river & ice update
     {
-        SimUniforms hydroU = uniforms;
+        SimUniforms hydroU = wu;
         hydroU.dtGeo = 0.0f;
         SDL_GPUStorageTextureReadWriteBinding rw[2]{};
-        rw[0].texture = crust_.prev();
-        rw[1].texture = climate_.prev();
-        SDL_GPUTexture* ro[2]{ crust_.curr(), climate_.curr() };
+        rw[0].texture = tex_.scratch32;
+        rw[1].texture = tex_.scratch16A;
+        SDL_GPUTexture* ro[2]{ tex_.crust, tex_.climate };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 2, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeErosion_);
@@ -801,81 +745,82 @@ void Simulation::stepWeatherPass(const SimUniforms& uniforms) {
         SDL_PushGPUComputeUniformData(cmd, 0, &hydroU, sizeof(hydroU));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        crust_.swap();
-        climate_.swap();
+        std::swap(tex_.crust, tex_.scratch32);
+        std::swap(tex_.climate, tex_.scratch16A);
     }
 
     // Stage 3: Dynamic greenery, ash fallout, burn scar & disaster propagation
     {
         SDL_GPUStorageTextureReadWriteBinding rw[2]{};
-        rw[0].texture = flora_.prev();
-        rw[1].texture = hazard_.prev();
-        SDL_GPUTextureSamplerBinding provSamp{ province_.curr(), blueprintSampler_ };
+        rw[0].texture = tex_.scratch16A;
+        rw[1].texture = tex_.scratch16B;
+        SDL_GPUTextureSamplerBinding provSamp{ tex_.province, blueprintSampler_ };
         SDL_GPUTexture* ro[6]{
-            crust_.curr(), tectonic_.curr(), atmo_.curr(), climate_.curr(),
-            flora_.curr(), hazard_.curr()
+            tex_.crust, tex_.tectonic, tex_.atmo, tex_.climate,
+            tex_.flora, tex_.hazard
         };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 2, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeBioHazard_);
         SDL_BindGPUComputeSamplers(pass, 0, &provSamp, 1);
         SDL_BindGPUComputeStorageTextures(pass, 0, ro, 6);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_PushGPUComputeUniformData(cmd, 0, &wu, sizeof(wu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        flora_.swap();
-        hazard_.swap();
+        std::swap(tex_.flora, tex_.scratch16A);
+        std::swap(tex_.hazard, tex_.scratch16B);
     }
 
-    // Stage 4: River accumulation, precipitation rate, soil wetness & snow phase
+    // Stage 4: River accumulation, precipitation rate, soil wetness & lake depth
     {
         SDL_GPUStorageTextureReadWriteBinding rw[1]{};
-        rw[0].texture = hydro_.prev();
+        rw[0].texture = tex_.scratch16A;
         SDL_GPUTexture* ro[6]{
-            crust_.curr(), atmo_.curr(), climate_.curr(), hazard_.curr(), hydro_.curr(), normalBiome_
+            tex_.crust, tex_.atmo, tex_.climate, tex_.hazard, tex_.hydro, tex_.normalBiome
         };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeHydro_);
         SDL_BindGPUComputeStorageTextures(pass, 0, ro, 6);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_PushGPUComputeUniformData(cmd, 0, &wu, sizeof(wu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        hydro_.swap();
+        std::swap(tex_.hydro, tex_.scratch16A);
     }
 
     // Stage 5: Ocean surface gyre currents, SST anomaly & coastal upwelling
     {
         SDL_GPUStorageTextureReadWriteBinding rw[1]{};
-        rw[0].texture = ocean_.prev();
+        rw[0].texture = tex_.scratch16A;
         SDL_GPUTexture* ro[4]{
-            crust_.curr(), atmo_.curr(), normalBiome_, ocean_.curr()
+            tex_.crust, tex_.atmo, tex_.normalBiome, tex_.ocean
         };
 
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
         SDL_BindGPUComputePipeline(pass, pipeOcean_);
         SDL_BindGPUComputeStorageTextures(pass, 0, ro, 4);
-        SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+        SDL_PushGPUComputeUniformData(cmd, 0, &wu, sizeof(wu));
         SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
         SDL_EndGPUComputePass(pass);
-        ocean_.swap();
+        std::swap(tex_.ocean, tex_.scratch16A);
     }
 
     SDL_SubmitGPUCommandBuffer(cmd);
 }
 
 void Simulation::refreshVisualCache(const SimUniforms& uniforms) {
+    SimUniforms vu = stampFullWeather(uniforms, fullWeatherEnabled_);
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
     SDL_GPUStorageTextureReadWriteBinding rw[1]{};
-    rw[0].texture = normalBiome_;
-    SDL_GPUTexture* ro[3]{ crust_.curr(), climate_.curr(), hydro_.curr() };
+    rw[0].texture = tex_.normalBiome;
+    SDL_GPUTexture* ro[3]{ tex_.crust, tex_.climate, tex_.hydro };
 
     SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
     SDL_BindGPUComputePipeline(pass, pipeBiome_);
     SDL_BindGPUComputeStorageTextures(pass, 0, ro, 3);
-    SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+    SDL_PushGPUComputeUniformData(cmd, 0, &vu, sizeof(vu));
     SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
     SDL_EndGPUComputePass(pass);
 
@@ -883,19 +828,20 @@ void Simulation::refreshVisualCache(const SimUniforms& uniforms) {
 }
 
 void Simulation::updateSliceSample(const SimUniforms& uniforms) {
+    SimUniforms su = stampFullWeather(uniforms, fullWeatherEnabled_);
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
 
     SDL_GPUStorageBufferReadWriteBinding rwBuf[1]{};
     rwBuf[0].buffer = sliceBuffer_;
     SDL_GPUTexture* ro[5]{
-        crust_.curr(), tectonic_.curr(), mantle_.curr(), climate_.curr(), cloud_.curr()
+        tex_.crust, tex_.tectonic, tex_.mantle, tex_.climate, tex_.cloud
     };
 
     SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, rwBuf, 1);
     SDL_BindGPUComputePipeline(pass, pipeSlice_);
     SDL_BindGPUComputeStorageTextures(pass, 0, ro, 5);
-    SDL_PushGPUComputeUniformData(cmd, 0, &uniforms, sizeof(uniforms));
+    SDL_PushGPUComputeUniformData(cmd, 0, &su, sizeof(su));
     SDL_DispatchGPUCompute(pass, divUp(kSliceSamples, 64), 1, 1);
     SDL_EndGPUComputePass(pass);
 
@@ -916,10 +862,10 @@ void Simulation::requestCursorTelemetry(float u, float v, float seaLevelOffset) 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
 
-    auto dl1 = [&](SDL_GPUTexture* tex, uint32_t offset) {
+    auto dl1 = [&](SDL_GPUTexture* tex, uint32_t offset, uint32_t rx, uint32_t ry) {
         SDL_GPUTextureRegion src{};
         src.texture = tex;
-        src.x = px; src.y = py; src.z = 0;
+        src.x = rx; src.y = ry; src.z = 0;
         src.w = 1;  src.h = 1;  src.d = 1;
 
         SDL_GPUTextureTransferInfo dst{};
@@ -932,17 +878,17 @@ void Simulation::requestCursorTelemetry(float u, float v, float seaLevelOffset) 
     };
 
     // Pack 1x1 pixel readbacks cleanly on 32-byte aligned offsets
-    dl1(crust_.curr(),    0);   // 16 bytes (RGBA32F)
-    dl1(tectonic_.curr(), 32);  // 16 bytes (RGBA32F)
-    dl1(atmo_.curr(),     64);  //  8 bytes (RGBA16F)
-    dl1(climate_.curr(),  96);  //  8 bytes (RGBA16F)
-    dl1(cloud_.curr(),    128); //  4 bytes (RG16F)
-    dl1(normalBiome_,     160); //  8 bytes (RGBA16F)
-    dl1(flora_.curr(),    192); //  8 bytes (RGBA16F)
-    dl1(hazard_.curr(),   224); //  8 bytes (RGBA16F)
-    dl1(hydro_.curr(),    256); //  8 bytes (RGBA16F)
-    dl1(province_.curr(), 288); //  8 bytes (RGBA16F)
-    dl1(ocean_.curr(),    320); //  8 bytes (RGBA16F)
+    dl1(tex_.crust,       0,   px, py); // 16 bytes (RGBA32F)
+    dl1(tex_.tectonic,    32,  px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.atmo,        64,  px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.climate,     96,  px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.cloud,       128, fullWeatherEnabled_ ? px : 0u, fullWeatherEnabled_ ? py : 0u); // 4 bytes (RGBA8)
+    dl1(tex_.normalBiome, 160, px, py); //  4 bytes (RGBA8)
+    dl1(tex_.flora,       192, px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.hazard,      224, px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.hydro,       256, px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.province,    288, px, py); //  8 bytes (RGBA16F)
+    dl1(tex_.ocean,       320, px, py); //  8 bytes (RGBA16F)
 
     SDL_EndGPUCopyPass(copy);
     cursorFence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
@@ -961,14 +907,13 @@ void Simulation::pollCursorTelemetry() {
     const uint8_t* bytes = static_cast<const uint8_t*>(ptr);
 
     float crust[4]{};
-    float tect[4]{};
-    std::memcpy(crust, bytes + 0,  16);
-    std::memcpy(tect,  bytes + 32, 16);
+    std::memcpy(crust, bytes + 0, 16);
 
+    const uint16_t* tectH  = reinterpret_cast<const uint16_t*>(bytes + 32);
     const uint16_t* atmoH  = reinterpret_cast<const uint16_t*>(bytes + 64);
     const uint16_t* climH  = reinterpret_cast<const uint16_t*>(bytes + 96);
-    const uint16_t* cldH   = reinterpret_cast<const uint16_t*>(bytes + 128);
-    const uint16_t* nbH    = reinterpret_cast<const uint16_t*>(bytes + 160);
+    const uint8_t*  cldU8  = bytes + 128;
+    const uint8_t*  nbU8   = bytes + 160;
     const uint16_t* floraH = reinterpret_cast<const uint16_t*>(bytes + 192);
     const uint16_t* hazH   = reinterpret_cast<const uint16_t*>(bytes + 224);
     const uint16_t* hydroH = reinterpret_cast<const uint16_t*>(bytes + 256);
@@ -982,30 +927,38 @@ void Simulation::pollCursorTelemetry() {
     telemetry_.oceanicKm = crust[1];
     telemetry_.sedimentKm = crust[2];
     telemetry_.elevationKm = crust[3] - pendingSeaLevel_;
-    telemetry_.plateId = uint32_t(std::clamp(std::lround(tect[0]), 0l, long(numPlates_ - 1)));
-    telemetry_.stress = tect[1];
-    telemetry_.magmaFlux = tect[3];
-    telemetry_.windSpeed = std::hypot(halfToFloat(atmoH[0]), halfToFloat(atmoH[1]));
-    telemetry_.tempC = halfToFloat(climH[0]);
-    telemetry_.precip = halfToFloat(climH[1]);
-    telemetry_.iceThick = halfToFloat(climH[2]);
-    telemetry_.cloud = std::clamp(halfToFloat(cldH[0]) * 0.75f + halfToFloat(cldH[1]) * 0.55f, 0.0f, 1.0f);
-    telemetry_.biomeId = uint32_t(std::clamp(std::lround(halfToFloat(nbH[3])), 0l, long(kBiomeCount - 1)));
-    telemetry_.flora = std::clamp(halfToFloat(floraH[0]), 0.0f, 1.0f);
-    telemetry_.ash = std::clamp(halfToFloat(floraH[2]), 0.0f, 1.0f);
-    telemetry_.seismic = std::max(0.0f, halfToFloat(hazH[0]));
-    telemetry_.waveHeight = halfToFloat(hazH[1]);
-    telemetry_.cyclone = std::max(0.0f, halfToFloat(hazH[2]));
-    telemetry_.riverFlow = std::max(0.0f, halfToFloat(hydroH[0]));
-    telemetry_.precipRate = std::clamp(halfToFloat(hydroH[1]), 0.0f, 1.0f);
-    telemetry_.wetness = std::clamp(halfToFloat(hydroH[2]), 0.0f, 1.0f);
-    telemetry_.snowPhase = std::clamp(halfToFloat(hydroH[3]), 0.0f, 1.0f);
-    telemetry_.volcanicArc = std::clamp(halfToFloat(provH[0]), 0.0f, 1.0f);
-    telemetry_.riftIntensity = std::clamp(halfToFloat(provH[1]), 0.0f, 1.0f);
-    telemetry_.lipBasaltKm = std::max(0.0f, halfToFloat(provH[2]));
-    telemetry_.oceanCurrSpeed = std::hypot(halfToFloat(ocH[0]), halfToFloat(ocH[1]));
-    telemetry_.sstAnomaly = halfToFloat(ocH[2]);
-    telemetry_.upwelling = std::clamp(halfToFloat(ocH[3]), 0.0f, 1.0f);
+    telemetry_.plateId = uint32_t(std::clamp(std::lround(halfBitsToFloat(tectH[0])), 0l, long(numPlates_ - 1)));
+    telemetry_.stress = halfBitsToFloat(tectH[1]);
+    telemetry_.magmaFlux = halfBitsToFloat(tectH[3]);
+    telemetry_.windSpeed = std::hypot(halfBitsToFloat(atmoH[0]), halfBitsToFloat(atmoH[1]));
+    telemetry_.tempC = halfBitsToFloat(climH[0]);
+    telemetry_.precip = halfBitsToFloat(climH[1]);
+    telemetry_.iceThick = halfBitsToFloat(climH[2]);
+    if (fullWeatherEnabled_) {
+        float cr = float(cldU8[0]) / 255.0f;
+        float cg = float(cldU8[1]) / 255.0f;
+        float cb = float(cldU8[2]) / 255.0f;
+        float ca = float(cldU8[3]) / 255.0f;
+        telemetry_.cloud = std::clamp(std::max(ca, std::max(cg, cr * 0.75f + cb * 0.48f)), 0.0f, 1.0f);
+    } else {
+        telemetry_.cloud = 0.0f;
+    }
+    telemetry_.biomeId = uint32_t(std::clamp(int(nbU8[3]), 0, int(kBiomeCount - 1)));
+    telemetry_.flora = std::clamp(halfBitsToFloat(floraH[0]), 0.0f, 1.0f);
+    telemetry_.ash = std::clamp(halfBitsToFloat(floraH[2]), 0.0f, 1.0f);
+    telemetry_.seismic = std::max(0.0f, halfBitsToFloat(hazH[0]));
+    telemetry_.waveHeight = halfBitsToFloat(hazH[1]);
+    telemetry_.cyclone = std::max(0.0f, halfBitsToFloat(hazH[2]));
+    telemetry_.riverFlow = std::max(0.0f, halfBitsToFloat(hydroH[0]));
+    telemetry_.precipRate = std::clamp(halfBitsToFloat(hydroH[1]), 0.0f, 1.0f);
+    telemetry_.wetness = std::clamp(halfBitsToFloat(hydroH[2]), 0.0f, 1.0f);
+    telemetry_.snowPhase = std::clamp(halfBitsToFloat(hydroH[3]), 0.0f, 1.0f);
+    telemetry_.volcanicArc = std::clamp(halfBitsToFloat(provH[0]), 0.0f, 1.0f);
+    telemetry_.riftIntensity = std::clamp(halfBitsToFloat(provH[1]), 0.0f, 1.0f);
+    telemetry_.lipBasaltKm = std::max(0.0f, halfBitsToFloat(provH[2]));
+    telemetry_.oceanCurrSpeed = std::hypot(halfBitsToFloat(ocH[0]), halfBitsToFloat(ocH[1]));
+    telemetry_.sstAnomaly = halfBitsToFloat(ocH[2]);
+    telemetry_.upwelling = std::clamp(halfBitsToFloat(ocH[3]), 0.0f, 1.0f);
 
     SDL_UnmapGPUTransferBuffer(dev, cursorTB_);
 }
@@ -1017,6 +970,7 @@ void Simulation::requestPlanetVitals() {
     vu.gridW = gridW_;
     vu.gridH = gridH_;
     vu.seaLevelOffset = lastSeaLevelOffset_;
+    vu.isGlobe = fullWeatherEnabled_ ? 2.0f : 0.0f;
 
     SDL_GPUDevice* dev = gpu_->device();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
@@ -1024,8 +978,8 @@ void Simulation::requestPlanetVitals() {
     SDL_GPUStorageBufferReadWriteBinding rwBuf[1]{};
     rwBuf[0].buffer = vitalsBuffer_;
     SDL_GPUTexture* ro[6]{
-        crust_.curr(), tectonic_.curr(), climate_.curr(),
-        cloud_.curr(), flora_.curr(), province_.curr()
+        tex_.crust, tex_.tectonic, tex_.climate,
+        tex_.cloud, tex_.flora, tex_.province
     };
 
     SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, nullptr, 0, rwBuf, 1);
@@ -1124,17 +1078,23 @@ bool Simulation::exportSnapshot(WorldSnapshot& outSnap, uint32_t seed, float tim
     outSnap.slice = slice;
     outSnap.plates = plates_;
 
-    downloadTextureBytes(crust_.curr(),    16, outSnap.crustBytes);
-    downloadTextureBytes(tectonic_.curr(), 16, outSnap.tectonicBytes);
-    downloadTextureBytes(mantle_.curr(),   8,  outSnap.mantleBytes);
-    downloadTextureBytes(atmo_.curr(),     8,  outSnap.atmoBytes);
-    downloadTextureBytes(climate_.curr(),  8,  outSnap.climateBytes);
-    downloadTextureBytes(cloud_.curr(),    4,  outSnap.cloudBytes);
-    downloadTextureBytes(flora_.curr(),    8,  outSnap.floraBytes);
-    downloadTextureBytes(hazard_.curr(),   8,  outSnap.hazardBytes);
-    downloadTextureBytes(hydro_.curr(),    8,  outSnap.hydroBytes);
-    downloadTextureBytes(province_.curr(), 8,  outSnap.provinceBytes);
-    downloadTextureBytes(ocean_.curr(),    8,  outSnap.oceanBytes);
+    downloadTextureBytes(tex_.crust, 16, outSnap.crustBytes);
+    std::vector<uint8_t> tect16;
+    downloadTextureBytes(tex_.tectonic, 8, tect16);
+    rgba16fToRgba32f(tect16, outSnap.tectonicBytes);
+    downloadTextureBytes(tex_.mantle,   8, outSnap.mantleBytes);
+    downloadTextureBytes(tex_.atmo,     8, outSnap.atmoBytes);
+    downloadTextureBytes(tex_.climate,  8, outSnap.climateBytes);
+    if (fullWeatherEnabled_) {
+        downloadTextureBytes(tex_.cloud, 4, outSnap.cloudBytes);
+    } else {
+        outSnap.cloudBytes.clear();
+    }
+    downloadTextureBytes(tex_.flora,    8, outSnap.floraBytes);
+    downloadTextureBytes(tex_.hazard,   8, outSnap.hazardBytes);
+    downloadTextureBytes(tex_.hydro,    8, outSnap.hydroBytes);
+    downloadTextureBytes(tex_.province, 8, outSnap.provinceBytes);
+    downloadTextureBytes(tex_.ocean,    8, outSnap.oceanBytes);
     return true;
 }
 
@@ -1145,36 +1105,48 @@ bool Simulation::importSnapshot(const WorldSnapshot& snap, const ClimateParams& 
         return false;
     }
 
+    tectonicWorker_.invalidate();
+    ensureCloudResources();
     lastSeaLevelOffset_ = climate.seaLevelOffset;
     SDL_WaitForGPUIdle(gpu_->device());
+    worldSeed_ = snap.seed;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
     numPlates_ = snap.numPlates;
     plates_ = snap.plates;
     gpu_->uploadBuffer(plateBuffer_, plates_.data(), uint32_t(kMaxPlates * sizeof(GpuPlate)));
 
-    auto uploadBoth = [&](PingPongTex& pp, uint32_t bpp, const std::vector<uint8_t>& data) {
-        uploadTextureBytes(pp.a, bpp, data);
-        uploadTextureBytes(pp.b, bpp, data);
-        pp.curIsA = true;
-    };
-    uploadBoth(crust_,    16, snap.crustBytes);
-    uploadBoth(tectonic_, 16, snap.tectonicBytes);
-    uploadBoth(mantle_,   8,  snap.mantleBytes);
-    uploadBoth(atmo_,     8,  snap.atmoBytes);
-    uploadBoth(climate_,  8,  snap.climateBytes);
-    uploadBoth(cloud_,    4,  snap.cloudBytes);
+    uploadTextureBytes(tex_.crust, 16, snap.crustBytes);
+    {
+        std::vector<uint8_t> tect16;
+        rgba32fToRgba16f(snap.tectonicBytes, tect16);
+        uploadTextureBytes(tex_.tectonic, 8, tect16);
+    }
+    uploadTextureBytes(tex_.mantle,  8, snap.mantleBytes);
+    uploadTextureBytes(tex_.atmo,    8, snap.atmoBytes);
+    uploadTextureBytes(tex_.climate, 8, snap.climateBytes);
+    if (fullWeatherEnabled_) {
+        const size_t expectedCloud = size_t(gridW_) * size_t(gridH_) * 4u;
+        if (snap.cloudBytes.size() == expectedCloud) {
+            uploadTextureBytes(tex_.cloud, 4, snap.cloudBytes);
+        } else {
+            std::vector<uint8_t> emptyCloud(expectedCloud, 0);
+            uploadTextureBytes(tex_.cloud, 4, emptyCloud);
+        }
+    }
     const size_t expectedFlora = size_t(gridW_) * size_t(gridH_) * 8u;
     std::vector<uint8_t> zeros;
     if (snap.floraBytes.size() == expectedFlora) {
-        uploadBoth(flora_, 8, snap.floraBytes);
+        uploadTextureBytes(tex_.flora, 8, snap.floraBytes);
     } else {
         zeros.assign(expectedFlora, 0);
-        uploadBoth(flora_, 8, zeros);
+        uploadTextureBytes(tex_.flora, 8, zeros);
     }
     if (snap.hazardBytes.size() == expectedFlora) {
-        uploadBoth(hazard_, 8, snap.hazardBytes);
+        uploadTextureBytes(tex_.hazard, 8, snap.hazardBytes);
     } else {
         if (zeros.size() != expectedFlora) zeros.assign(expectedFlora, 0);
-        uploadBoth(hazard_, 8, zeros);
+        uploadTextureBytes(tex_.hazard, 8, zeros);
     }
 
     SimUniforms u{};
@@ -1187,41 +1159,36 @@ bool Simulation::importSnapshot(const WorldSnapshot& snap, const ClimateParams& 
     u.sliceStartV = snap.slice.startV;
     u.sliceEndU = snap.slice.endU;
     u.sliceEndV = snap.slice.endV;
+    u.isGlobe = fullWeatherEnabled_ ? 2.0f : 0.0f;
 
     refreshVisualCache(u);
 
     if (snap.hydroBytes.size() == expectedFlora) {
-        uploadBoth(hydro_, 8, snap.hydroBytes);
+        uploadTextureBytes(tex_.hydro, 8, snap.hydroBytes);
     } else {
-        // Legacy v1/v2 snapshot: seed hydrology cleanly from climate & crust
         SDL_GPUDevice* dev = gpu_->device();
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(dev);
-        auto runHydroSeed = [&](bool writeToA) {
-            SimUniforms seedU = u;
-            seedU.dtWeather = 0.0f;
-            SDL_GPUStorageTextureReadWriteBinding rw[1]{};
-            rw[0].texture = writeToA ? hydro_.a : hydro_.b;
-            SDL_GPUTexture* ro[6]{
-                crust_.curr(), atmo_.curr(), climate_.curr(), hazard_.curr(),
-                writeToA ? hydro_.b : hydro_.a, normalBiome_
-            };
-            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
-            SDL_BindGPUComputePipeline(pass, pipeHydro_);
-            SDL_BindGPUComputeStorageTextures(pass, 0, ro, 6);
-            SDL_PushGPUComputeUniformData(cmd, 0, &seedU, sizeof(seedU));
-            SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
-            SDL_EndGPUComputePass(pass);
+        SimUniforms seedU = u;
+        seedU.dtWeather = 0.0f;
+        SDL_GPUStorageTextureReadWriteBinding rw[1]{};
+        rw[0].texture = tex_.scratch16A;
+        SDL_GPUTexture* ro[6]{
+            tex_.crust, tex_.atmo, tex_.climate, tex_.hazard, tex_.hydro, tex_.normalBiome
         };
-        runHydroSeed(true);
-        runHydroSeed(false);
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(cmd, rw, 1, nullptr, 0);
+        SDL_BindGPUComputePipeline(pass, pipeHydro_);
+        SDL_BindGPUComputeStorageTextures(pass, 0, ro, 6);
+        SDL_PushGPUComputeUniformData(cmd, 0, &seedU, sizeof(seedU));
+        SDL_DispatchGPUCompute(pass, divUp(gridW_, 16), divUp(gridH_, 16), 1);
+        SDL_EndGPUComputePass(pass);
         SDL_SubmitGPUCommandBuffer(cmd);
-        hydro_.curIsA = true;
+        std::swap(tex_.hydro, tex_.scratch16A);
     }
 
     const bool hasProv = (snap.provinceBytes.size() == expectedFlora);
     const bool hasOc   = (snap.oceanBytes.size() == expectedFlora);
-    if (hasProv) uploadBoth(province_, 8, snap.provinceBytes);
-    if (hasOc)   uploadBoth(ocean_, 8, snap.oceanBytes);
+    if (hasProv) uploadTextureBytes(tex_.province, 8, snap.provinceBytes);
+    if (hasOc)   uploadTextureBytes(tex_.ocean,    8, snap.oceanBytes);
     if (!hasProv || !hasOc) {
         seedProvinceAndOcean(u, !hasProv, !hasOc);
     }

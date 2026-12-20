@@ -118,12 +118,17 @@ public:
     bool isFallback() const { return isFallback_; }
     const std::string& fallbackReason() const { return fallbackReason_; }
 
+    // Per-world full weather & cloud simulation toggle (locked once world begins)
+    virtual void setFullWeatherEnabled(bool enabled) { fullWeatherEnabled_ = enabled; }
+    bool fullWeatherEnabled() const { return fullWeatherEnabled_; }
+
     // Default grid recommended by this backend when falling back automatically
     uint32_t defaultGridWidth() const { return (kind() == BackendKind::CPU) ? 512u : kDefaultGridWidth; }
     uint32_t defaultGridHeight() const { return (kind() == BackendKind::CPU) ? 256u : kDefaultGridHeight; }
 
 private:
     bool isFallback_ = false;
+    bool fullWeatherEnabled_ = true;
     std::string fallbackReason_;
 };
 

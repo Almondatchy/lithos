@@ -5,7 +5,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 // Set 0: Read-only resources (sampler 0, then readonly storage textures 1..6)
 layout(set = 0, binding = 0) uniform sampler2D texProvince;
 layout(set = 0, binding = 1, rgba32f) uniform readonly image2D inCrust;
-layout(set = 0, binding = 2, rgba32f) uniform readonly image2D inTectonic;
+layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inTectonic;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inAtmo;
 layout(set = 0, binding = 4, rgba16f) uniform readonly image2D inClimate;
 layout(set = 0, binding = 5, rgba16f) uniform readonly image2D inFlora;

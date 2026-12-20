@@ -2,12 +2,21 @@
 
 #include <SDL3/SDL_filesystem.h>
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#  include <unistd.h>
+#endif
 
 namespace lithos {
 
@@ -90,10 +99,94 @@ uint32_t findSimSpeedIndex(float speed) {
     return best;
 }
 
-uint32_t estimateGridVramMB(uint32_t w, uint32_t h) {
-    // 192 B/cell + province ping-pong (16B) + ocean ping-pong (16B) => 224 B/cell + ~7% alignment margin
-    double bytes = double(w) * double(h) * 224.0 * 1.07;
+uint32_t estimateGridVramMB(uint32_t w, uint32_t h, bool fullWeather) {
+    // Exact compacted single-live + shared-scratch GPU allocation (~132 B/px fullWeather, ~124 B/px lite) + 7% driver margin
+    double bytesPerPx = fullWeather ? 132.0 : 124.0;
+    double bytes = double(w) * double(h) * bytesPerPx * 1.07;
     return std::max(1u, uint32_t(std::lround(bytes / (1024.0 * 1024.0))));
+}
+
+SystemMemoryInfo querySystemMemoryInfo() {
+    static SystemMemoryInfo cached{};
+    static auto lastProbe = std::chrono::steady_clock::time_point{};
+    auto now = std::chrono::steady_clock::now();
+    if (lastProbe.time_since_epoch().count() != 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - lastProbe).count() < 1000) {
+        return cached;
+    }
+    lastProbe = now;
+
+    SystemMemoryInfo info{};
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        info.totalRamMB = uint64_t(ms.ullTotalPhys / (1024ULL * 1024ULL));
+        info.availRamMB = uint64_t(ms.ullAvailPhys / (1024ULL * 1024ULL));
+    }
+#elif defined(__linux__)
+    std::ifstream mf("/proc/meminfo");
+    if (mf) {
+        std::string key;
+        uint64_t valKb = 0;
+        std::string unit;
+        uint64_t totalKb = 0, availKb = 0, freeKb = 0;
+        while (mf >> key >> valKb) {
+            std::getline(mf, unit);
+            if (key == "MemTotal:") totalKb = valKb;
+            else if (key == "MemAvailable:") availKb = valKb;
+            else if (key == "MemFree:") freeKb = valKb;
+        }
+        if (totalKb > 0) info.totalRamMB = totalKb / 1024ULL;
+        if (availKb > 0) info.availRamMB = availKb / 1024ULL;
+        else if (freeKb > 0) info.availRamMB = freeKb / 1024ULL;
+    }
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        info.totalRamMB = (uint64_t(pages) * uint64_t(psize)) / (1024ULL * 1024ULL);
+        info.availRamMB = (info.totalRamMB * 65ULL) / 100ULL;
+    }
+#endif
+    if (info.totalRamMB == 0) info.totalRamMB = 8192;
+    if (info.availRamMB == 0) info.availRamMB = info.totalRamMB / 2ULL;
+    // Conservative VRAM+GTT headroom estimate: dedicated/shared GPUs typically handle up to ~60% of total system RAM
+    // without driver/pagefile thrash (clamped at 2048..16384 MB when exact DXGI/NVML query isn't present).
+    info.estVramBudgetMB = std::clamp<uint64_t>((info.totalRamMB * 55ULL) / 100ULL, 1536ULL, 16384ULL);
+    cached = info;
+    return info;
+}
+
+GridMemoryCheck evaluateGridMemoryBudget(uint32_t w, uint32_t h, bool fullWeather, bool isCpuBackend) {
+    SystemMemoryInfo sys = querySystemMemoryInfo();
+    GridMemoryCheck out{};
+    out.availRamMB = sys.availRamMB;
+    out.budgetVramMB = sys.estVramBudgetMB;
+
+    double px = double(w) * double(h);
+    if (isCpuBackend) {
+        out.estVramMB = 0;
+        // Compacted CPU single-live + 4 shared scratch arrays (~256 B/px Weather ON, ~240 B/px Weather OFF) + framebuffer
+        double cpuBytes = px * (fullWeather ? 256.0 : 240.0) + 32.0 * 1024.0 * 1024.0;
+        out.estRamMB = std::max(8u, uint32_t(std::lround(cpuBytes / (1024.0 * 1024.0))));
+        double ratio = double(out.estRamMB) / double(std::max<uint64_t>(256ULL, sys.availRamMB));
+        if (ratio > 0.85) out.safety = MemorySafety::OverBudget;
+        else if (ratio > 0.62) out.safety = MemorySafety::Tight;
+        else out.safety = MemorySafety::Safe;
+    } else {
+        out.estVramMB = estimateGridVramMB(w, h, fullWeather);
+        // Host RAM offload (plate buffers, LUTs, telemetry staging) ~20 B/px + 64 MB base
+        double hostBytes = px * 20.0 + 64.0 * 1024.0 * 1024.0;
+        out.estRamMB = std::max(64u, uint32_t(std::lround(hostBytes / (1024.0 * 1024.0))));
+        double vRatio = double(out.estVramMB) / double(std::max<uint64_t>(512ULL, sys.estVramBudgetMB));
+        double rRatio = double(out.estRamMB) / double(std::max<uint64_t>(256ULL, sys.availRamMB));
+        double worst = std::max(vRatio, rRatio);
+        if (worst > 0.90) out.safety = MemorySafety::OverBudget;
+        else if (worst > 0.68) out.safety = MemorySafety::Tight;
+        else out.safety = MemorySafety::Safe;
+    }
+    return out;
 }
 
 bool loadAppSettings(AppSettings& outSettings) {
@@ -151,6 +244,8 @@ bool loadAppSettings(AppSettings& outSettings) {
             s.autoDisasters = parseBool(val, s.autoDisasters);
         } else if (key == "auto_co2") {
             s.autoCO2 = parseBool(val, s.autoCO2);
+        } else if (key == "full_weather") {
+            s.fullWeatherEnabled = parseBool(val, s.fullWeatherEnabled);
         } else if (key == "interp_mode") {
             if (val == "off" || val == "raw" || val == "0") s.interpMode = InterpMode::Off;
             else if (val == "bilinear" || val == "bilin" || val == "1") s.interpMode = InterpMode::Bilinear;
@@ -203,6 +298,7 @@ bool saveAppSettings(const AppSettings& s) {
       << "globe_view=" << (s.globeView ? 1 : 0) << "\n"
       << "auto_disasters=" << (s.autoDisasters ? 1 : 0) << "\n"
       << "auto_co2=" << (s.autoCO2 ? 1 : 0) << "\n"
+      << "full_weather=" << (s.fullWeatherEnabled ? 1 : 0) << "\n"
       << "interp_mode=" << uint32_t(s.interpMode) << "\n"
       << "show_rivers=" << (s.showRivers ? 1 : 0) << "\n"
       << "show_currents=" << (s.showCurrents ? 1 : 0) << "\n"

@@ -8,7 +8,7 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inClimate;
 layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inHydro;
 
 // Set 1: Read-write storage texture (cached normal.xyz + biomeId in .w)
-layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D outNormalBiome;
+layout(set = 1, binding = 0, rgba8) uniform writeonly image2D outNormalBiome;
 
 // Set 2: Uniform buffer
 layout(set = 2, binding = 0, std140) uniform SimUniforms {
@@ -90,5 +90,6 @@ void main() {
     vec4 clim = imageLoad(inClimate, gid);
     vec4 hydro = imageLoad(inHydro, gid);
     float absLat = abs((float(gid.y) + 0.5) / float(H) - 0.5) * 2.0;
-    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat, hydro.w, crust.x)));
+    float bid = classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat, hydro.w, crust.x);
+    imageStore(outNormalBiome, gid, vec4(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, clamp(n.z, 0.0, 1.0), bid / 255.0));
 }

@@ -61,6 +61,7 @@ struct ConfigUiState {
     std::string fallbackReason;
     std::string configPathHint = "~/.config/lithos/lithos.cfg";
     bool validationActiveNow = false;
+    bool overBudgetArmed = false;
 
     void syncFromSettings(const AppSettings& s) {
         draft = s;
@@ -106,6 +107,7 @@ struct HudState {
 
     LayerToggles toggles{};
     ClimateParams climate{};
+    bool worldHasFullWeather = true; // Frozen per active world; Config changes apply to next new world only
 
     // Display telemetry
     float timeMa = 0.0f;

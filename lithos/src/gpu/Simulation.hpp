@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/Snapshot.hpp"
+#include "core/TectonicOffload.hpp"
 #include "core/Types.hpp"
 #include "gpu/GpuContext.hpp"
 
@@ -12,14 +13,26 @@ namespace lithos {
 
 class WorldBlueprint;
 
-struct PingPongTex {
-    SDL_GPUTexture* a = nullptr;
-    SDL_GPUTexture* b = nullptr;
-    bool curIsA = true;
+// Compacted single-live + 4-shared-scratch GPU texture pool (~132 B/px Full, ~124 B/px Lite)
+struct SimTexPool {
+    SDL_GPUTexture* crust       = nullptr; // RGBA32F (16 B/px)
+    SDL_GPUTexture* tectonic    = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* mantle      = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* atmo        = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* climate     = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* cloud       = nullptr; // RGBA8   ( 4 B/px, or 1x1 dummy in Lite mode)
+    SDL_GPUTexture* flora       = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* hazard      = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* hydro       = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* province    = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* ocean       = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* normalBiome = nullptr; // RGBA8   ( 4 B/px)
 
-    SDL_GPUTexture* curr() const { return curIsA ? a : b; }
-    SDL_GPUTexture* prev() const { return curIsA ? b : a; }
-    void swap() { curIsA = !curIsA; }
+    SDL_GPUTexture* scratch32   = nullptr; // RGBA32F (16 B/px)
+    SDL_GPUTexture* scratch16A  = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* scratch16B  = nullptr; // RGBA16F ( 8 B/px)
+    SDL_GPUTexture* scratch8    = nullptr; // RGBA8   ( 4 B/px, or 1x1 dummy in Lite mode)
+    bool cloudAllocatedFull = false;
 };
 
 class Simulation {
@@ -33,6 +46,9 @@ public:
     bool init(const GpuContext& gpu, uint32_t gridW, uint32_t gridH, uint32_t seed);
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate);
     void shutdown();
+
+    void setFullWeatherEnabled(bool enabled);
+    bool fullWeatherEnabled() const { return fullWeatherEnabled_; }
 
     void setWorldBlueprint(const WorldBlueprint* blueprint);
     void regenerate(uint32_t seed, const ClimateParams& climate);
@@ -63,23 +79,26 @@ public:
     uint32_t gridH() const { return gridH_; }
     uint32_t numPlates() const { return numPlates_; }
 
-    const PingPongTex& crust() const { return crust_; }
-    const PingPongTex& tectonic() const { return tectonic_; }
-    const PingPongTex& mantle() const { return mantle_; }
-    const PingPongTex& atmo() const { return atmo_; }
-    const PingPongTex& climate() const { return climate_; }
-    const PingPongTex& cloud() const { return cloud_; }
-    const PingPongTex& flora() const { return flora_; }
-    const PingPongTex& hazard() const { return hazard_; }
-    const PingPongTex& hydro() const { return hydro_; }
-    const PingPongTex& province() const { return province_; }
-    const PingPongTex& ocean() const { return ocean_; }
-    SDL_GPUTexture* normalBiome() const { return normalBiome_; }
+    SDL_GPUTexture* crust() const { return tex_.crust; }
+    SDL_GPUTexture* tectonic() const { return tex_.tectonic; }
+    SDL_GPUTexture* mantle() const { return tex_.mantle; }
+    SDL_GPUTexture* atmo() const { return tex_.atmo; }
+    SDL_GPUTexture* climate() const { return tex_.climate; }
+    SDL_GPUTexture* cloud() const { return tex_.cloud; }
+    SDL_GPUTexture* flora() const { return tex_.flora; }
+    SDL_GPUTexture* hazard() const { return tex_.hazard; }
+    SDL_GPUTexture* hydro() const { return tex_.hydro; }
+    SDL_GPUTexture* province() const { return tex_.province; }
+    SDL_GPUTexture* ocean() const { return tex_.ocean; }
+    SDL_GPUTexture* normalBiome() const { return tex_.normalBiome; }
     SDL_GPUBuffer* plateBuffer() const { return plateBuffer_; }
     SDL_GPUBuffer* sliceBuffer() const { return sliceBuffer_; }
 
 private:
     bool createPipelines();
+    bool createTexPool(uint32_t w, uint32_t h, bool fullWeather, SimTexPool& outPool) const;
+    void releaseTexPool(SimTexPool& pool) const;
+    void ensureCloudResources();
     bool createResources();
     void releaseResources();
     void generatePlatesCpu(uint32_t seed);
@@ -95,8 +114,10 @@ private:
     uint32_t worldSeed_ = 0;
     float splitAccumMa_ = 0.0f;
     uint32_t splitCount_ = 0;
+    bool fullWeatherEnabled_ = true;
     std::vector<GpuPlate> plates_;
     std::vector<float> platePhase_;
+    AsyncTectonicWorker tectonicWorker_;
 
     // Compute pipelines
     SDL_GPUComputePipeline* pipeGenesis_ = nullptr;
@@ -114,20 +135,7 @@ private:
     SDL_GPUComputePipeline* pipeVitals_ = nullptr;
     SDL_GPUComputePipeline* pipeSlice_ = nullptr;
 
-    // GPU textures (ping-pong prev/curr for smooth temporal interpolation)
-    PingPongTex crust_;
-    PingPongTex tectonic_;
-    PingPongTex mantle_;
-    PingPongTex atmo_;
-    PingPongTex climate_;
-    PingPongTex cloud_;
-    PingPongTex flora_;
-    PingPongTex hazard_;
-    PingPongTex hydro_;
-    PingPongTex province_;
-    PingPongTex ocean_;
-    SDL_GPUTexture* plateScratch_ = nullptr;
-    SDL_GPUTexture* normalBiome_ = nullptr;
+    SimTexPool tex_{};
 
     // GPU buffers & blueprint input texture
     SDL_GPUBuffer* plateBuffer_ = nullptr;

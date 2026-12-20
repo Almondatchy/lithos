@@ -5,7 +5,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 // Set 0: Read-only storage textures 0..3
 layout(set = 0, binding = 0, rgba32f) uniform readonly image2D inCrust;
 layout(set = 0, binding = 1, rgba16f) uniform readonly image2D inAtmo;
-layout(set = 0, binding = 2, rgba16f) uniform readonly image2D inNormalBiome;
+layout(set = 0, binding = 2, rgba8)   uniform readonly image2D inNormalBiome;
 layout(set = 0, binding = 3, rgba16f) uniform readonly image2D inOcean;
 
 // Set 1: Write-only storage texture (R=currU, G=currV, B=sstAnomaly, A=upwelling)
@@ -94,9 +94,10 @@ void main() {
     float rawU = mix(oAdv.x, gyreDriveU, clamp(dtW * 0.35, 0.0, 0.55));
     float rawV = mix(oAdv.y, gyreDriveV, clamp(dtW * 0.35, 0.0, 0.55));
 
-    vec4 nb = imageLoad(inNormalBiome, gid);
-    float invGradScale = 1.0 / (1.15 * max(0.15, nb.z));
-    vec2 gradE = vec2(-nb.x * invGradScale, -nb.y * invGradScale);
+    vec4 nbRaw = imageLoad(inNormalBiome, gid);
+    vec3 nbN = vec3(nbRaw.x * 2.0 - 1.0, nbRaw.y * 2.0 - 1.0, nbRaw.z);
+    float invGradScale = 1.0 / (1.15 * max(0.15, nbN.z));
+    vec2 gradE = vec2(-nbN.x * invGradScale, -nbN.y * invGradScale);
     float slopeMag = length(gradE);
     float nextUpwell = oAdv.w * exp(-dtW * 0.45);
     if (elev > -1.8 && slopeMag > 0.05) {

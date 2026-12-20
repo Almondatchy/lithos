@@ -1,4 +1,6 @@
 #include "gpu/GlBackend.hpp"
+#include "core/Snapshot.hpp"
+#include "core/TectonicSolver.hpp"
 #include "core/WorldBlueprint.hpp"
 #include "gpu/GlShaders.hpp"
 
@@ -22,11 +24,11 @@ layout(binding = 1) uniform sampler2D texProvince;
 layout(binding = 2) uniform sampler2D texOcean;
 
 layout(binding = 0, rgba32f) uniform readonly image2D inCrust;
-layout(binding = 1, rgba32f) uniform readonly image2D inTectonic;
+layout(binding = 1, rgba16f) uniform readonly image2D inTectonic;
 layout(binding = 2, rgba16f) uniform readonly image2D inAtmo;
 layout(binding = 3, rgba16f) uniform readonly image2D inClimate;
-layout(binding = 4, rg16f)   uniform readonly image2D inCloud;
-layout(binding = 5, rgba16f) uniform readonly image2D inNormalBiome;
+layout(binding = 4, rgba8)   uniform readonly image2D inCloud;
+layout(binding = 5, rgba8)   uniform readonly image2D inNormalBiome;
 layout(binding = 6, rgba16f) uniform readonly image2D inFlora;
 layout(binding = 7, rgba16f) uniform readonly image2D inHazard;
 
@@ -35,7 +37,7 @@ layout(std430, binding = 2) writeonly buffer CursorOut {
 } outBuf;
 
 layout(std140, binding = 0) uniform CursorCoord {
-    ivec4 coord; // x, y
+    ivec4 coord; // x, y, fullWeatherEnabled
 } c;
 
 void main() {
@@ -44,8 +46,9 @@ void main() {
     outBuf.vals[1]  = imageLoad(inTectonic, p);
     outBuf.vals[2]  = imageLoad(inAtmo, p);
     outBuf.vals[3]  = imageLoad(inClimate, p);
-    outBuf.vals[4]  = imageLoad(inCloud, p);
-    outBuf.vals[5]  = imageLoad(inNormalBiome, p);
+    outBuf.vals[4]  = (c.coord.z > 0) ? imageLoad(inCloud, p) : vec4(0.0);
+    vec4 nb = imageLoad(inNormalBiome, p);
+    outBuf.vals[5]  = vec4(nb.x * 2.0 - 1.0, nb.y * 2.0 - 1.0, nb.z, round(nb.w * 255.0));
     outBuf.vals[6]  = imageLoad(inFlora, p);
     outBuf.vals[7]  = imageLoad(inHazard, p);
     outBuf.vals[8]  = texelFetch(texHydro, p, 0);
@@ -72,6 +75,17 @@ void hsvToRgbGl(float h, float s, float v, float& r, float& g, float& b) {
 
 uint32_t divUpGl(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
+}
+
+SimUniforms stampFullWeatherGl(SimUniforms u, bool fullWeather) {
+    float base = (std::fmod(std::max(0.0f, u.isGlobe), 2.0f) >= 0.5f) ? 1.0f : 0.0f;
+    u.isGlobe = base + (fullWeather ? 2.0f : 0.0f);
+    return u;
+}
+
+float smoothstepGl(float e0, float e1, float x) {
+    float t = std::clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
 }
 
 } // namespace
@@ -212,8 +226,8 @@ bool GlBackend::initDevice(const char* title, int width, int height, bool fullsc
     gl_.TexStorage2D(gl::kTEXTURE_2D, 1, gl::kRGBA8, FontAtlasData::kAtlasW, FontAtlasData::kTexH);
     gl_.TexSubImage2D(gl::kTEXTURE_2D, 0, 0, 0, FontAtlasData::kAtlasW, FontAtlasData::kTexH,
                       gl::kRGBA, gl::kUNSIGNED_BYTE, fontAtlas_.pixels.data());
-    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MIN_FILTER, gl::kNEAREST);
-    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MAG_FILTER, gl::kNEAREST);
+    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MIN_FILTER, gl::kLINEAR);
+    gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_MAG_FILTER, gl::kLINEAR);
     gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_WRAP_S, gl::kCLAMP_TO_EDGE);
     gl_.TexParameteri(gl::kTEXTURE_2D, gl::kTEXTURE_WRAP_T, gl::kCLAMP_TO_EDGE);
 
@@ -227,6 +241,7 @@ bool GlBackend::initDevice(const char* title, int width, int height, bool fullsc
 }
 
 void GlBackend::shutdown() {
+    tectonicWorker_.shutdown();
     if (glCtx_) {
         if (window_) SDL_GL_MakeCurrent(window_, glCtx_);
         if (gl_.Finish) gl_.Finish();
@@ -431,27 +446,100 @@ void GlBackend::uploadBlueprintTexture() {
     uploadedBpVersion_ = blueprint_->version;
 }
 
-bool GlBackend::createSimResources() {
-    auto mkPP = [&](GlPingPong& pp, gl::GLenum fmt, bool linearFilter) {
-        pp.a = createTex2D(gridW_, gridH_, fmt, true, linearFilter);
-        pp.b = createTex2D(gridW_, gridH_, fmt, true, linearFilter);
-        pp.curIsA = true;
-    };
-    // Hardware linear filtering on continuous fields (~4x faster world.frag);
-    // keep tectonic_ NEAREST so discrete plate IDs never bleed across borders.
-    mkPP(crust_,    gl::kRGBA32F, true);
-    mkPP(tectonic_, gl::kRGBA32F, false);
-    plateScratch_ = createTex2D(gridW_, gridH_, gl::kRGBA32F, true, false);
-    mkPP(mantle_,   gl::kRGBA16F, true);
-    mkPP(atmo_,     gl::kRGBA16F, true);
-    mkPP(climate_,  gl::kRGBA16F, true);
-    mkPP(cloud_,    gl::kRG16F,   true);
-    mkPP(flora_,    gl::kRGBA16F, true);
-    mkPP(hazard_,   gl::kRGBA16F, true);
-    mkPP(hydro_,    gl::kRGBA16F, true);
-    mkPP(province_, gl::kRGBA16F, true);
-    mkPP(ocean_,    gl::kRGBA16F, true);
-    normalBiome_ = createTex2D(gridW_, gridH_, gl::kRGBA16F, true, true);
+void GlBackend::setFullWeatherEnabled(bool enabled) {
+    if (fullWeatherEnabled_ == enabled) return;
+    fullWeatherEnabled_ = enabled;
+    ensureCloudResources();
+}
+
+void GlBackend::ensureCloudResources() {
+    if (!glCtx_ || !tex_.crust) return;
+    if (tex_.cloudAllocatedFull == fullWeatherEnabled_) return;
+    if (gl_.Finish) gl_.Finish();
+
+    while (gl_.GetError() != 0) {}
+    const uint32_t cw = fullWeatherEnabled_ ? gridW_ : 1u;
+    const uint32_t ch = fullWeatherEnabled_ ? gridH_ : 1u;
+    gl::GLuint newCloud = createTex2D(cw, ch, gl::kRGBA8, true, true);
+    gl::GLuint newScratch8 = createTex2D(cw, ch, gl::kRGBA8, true, true);
+    if (gl_.GetError() != 0 || !newCloud || !newScratch8) {
+        if (newCloud) gl_.DeleteTextures(1, &newCloud);
+        if (newScratch8) gl_.DeleteTextures(1, &newScratch8);
+        return;
+    }
+
+    if (tex_.cloud) gl_.DeleteTextures(1, &tex_.cloud);
+    if (tex_.scratch8) gl_.DeleteTextures(1, &tex_.scratch8);
+    tex_.cloud = newCloud;
+    tex_.scratch8 = newScratch8;
+    tex_.cloudAllocatedFull = fullWeatherEnabled_;
+
+    if (!fullWeatherEnabled_) {
+        static const uint8_t kZero4[4]{ 0, 0, 0, 0 };
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.cloud);
+        gl_.TexSubImage2D(gl::kTEXTURE_2D, 0, 0, 0, 1, 1, gl::kRGBA, gl::kUNSIGNED_BYTE, kZero4);
+    }
+}
+
+bool GlBackend::createTexPool(uint32_t w, uint32_t h, bool fullWeather, GlTexPool& p) const {
+    while (gl_.GetError() != 0) {}
+    const uint32_t cw = fullWeather ? w : 1u;
+    const uint32_t ch = fullWeather ? h : 1u;
+
+    // Hardware linear filtering on continuous fields; keep tectonic NEAREST so discrete plate IDs never bleed.
+    p.crust       = createTex2D(w,  h,  gl::kRGBA32F, true, true);
+    p.tectonic    = createTex2D(w,  h,  gl::kRGBA16F, true, false);
+    p.mantle      = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.atmo        = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.climate     = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.cloud       = createTex2D(cw, ch, gl::kRGBA8,   true, true);
+    p.flora       = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.hazard      = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.hydro       = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.province    = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.ocean       = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.normalBiome = createTex2D(w,  h,  gl::kRGBA8,   true, true);
+
+    p.scratch32   = createTex2D(w,  h,  gl::kRGBA32F, true, true);
+    p.scratch16A  = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.scratch16B  = createTex2D(w,  h,  gl::kRGBA16F, true, true);
+    p.scratch8    = createTex2D(cw, ch, gl::kRGBA8,   true, true);
+    p.cloudAllocatedFull = fullWeather;
+
+    const bool ok = (gl_.GetError() == 0) &&
+                    p.crust && p.tectonic && p.mantle && p.atmo && p.climate && p.cloud &&
+                    p.flora && p.hazard && p.hydro && p.province && p.ocean && p.normalBiome &&
+                    p.scratch32 && p.scratch16A && p.scratch16B && p.scratch8;
+    if (ok && !fullWeather) {
+        static const uint8_t kZero4[4]{ 0, 0, 0, 0 };
+        gl_.BindTexture(gl::kTEXTURE_2D, p.cloud);
+        gl_.TexSubImage2D(gl::kTEXTURE_2D, 0, 0, 0, 1, 1, gl::kRGBA, gl::kUNSIGNED_BYTE, kZero4);
+    }
+    return ok;
+}
+
+void GlBackend::releaseTexPool(GlTexPool& p) const {
+    auto delTex = [&](gl::GLuint& t) { if (t) { gl_.DeleteTextures(1, &t); t = 0; } };
+    delTex(p.crust);
+    delTex(p.tectonic);
+    delTex(p.mantle);
+    delTex(p.atmo);
+    delTex(p.climate);
+    delTex(p.cloud);
+    delTex(p.flora);
+    delTex(p.hazard);
+    delTex(p.hydro);
+    delTex(p.province);
+    delTex(p.ocean);
+    delTex(p.normalBiome);
+    delTex(p.scratch32);
+    delTex(p.scratch16A);
+    delTex(p.scratch16B);
+    delTex(p.scratch8);
+    p.cloudAllocatedFull = false;
+}
+
+bool GlBackend::createSharedBuffers() {
     blueprintTex_ = createTex2D(kBlueprintW, kBlueprintH * 3u, gl::kRGBA8, true, false);
     uploadedBpVersion_ = 0;
 
@@ -480,48 +568,46 @@ bool GlBackend::createSimResources() {
     vitalsSlot_ = 0;
     vitals_ = PlanetVitals{};
 
-    return crust_.a && tectonic_.a && plateScratch_ && mantle_.a && atmo_.a && climate_.a && cloud_.a &&
-           flora_.a && hazard_.a && hydro_.a && province_.a && ocean_.a && normalBiome_ && blueprintTex_ &&
-           plateSsbo_ && sliceSsbo_ && cursorSsbo_[0] && cursorSsbo_[1] && vitalsSsbo_[0] && vitalsSsbo_[1];
+    return blueprintTex_ && plateSsbo_ && sliceSsbo_ &&
+           cursorSsbo_[0] && cursorSsbo_[1] && vitalsSsbo_[0] && vitalsSsbo_[1];
 }
 
-void GlBackend::releaseSimResources() {
-    auto delTex = [&](gl::GLuint& t) { if (t) { gl_.DeleteTextures(1, &t); t = 0; } };
-    auto delPP = [&](GlPingPong& pp) { delTex(pp.a); delTex(pp.b); };
-    delPP(crust_);
-    delPP(tectonic_);
-    delTex(plateScratch_);
-    delPP(mantle_);
-    delPP(atmo_);
-    delPP(climate_);
-    delPP(cloud_);
-    delPP(flora_);
-    delPP(hazard_);
-    delPP(hydro_);
-    delPP(province_);
-    delPP(ocean_);
-    delTex(normalBiome_);
-    delTex(blueprintTex_);
+void GlBackend::releaseSharedBuffers() {
+    if (blueprintTex_) { gl_.DeleteTextures(1, &blueprintTex_); blueprintTex_ = 0; }
     uploadedBpVersion_ = 0;
 
     auto delBuf = [&](gl::GLuint& b) { if (b) { gl_.DeleteBuffers(1, &b); b = 0; } };
     delBuf(plateSsbo_);
     delBuf(sliceSsbo_);
     for (int i = 0; i < 2; ++i) {
-        if (cursorFence_[i] && gl_.DeleteSync) {
-            gl_.DeleteSync(cursorFence_[i]);
-        }
+        if (cursorFence_[i] && gl_.DeleteSync) gl_.DeleteSync(cursorFence_[i]);
         cursorFence_[i] = nullptr;
         cursorPending_[i] = false;
         delBuf(cursorSsbo_[i]);
 
-        if (vitalsFence_[i] && gl_.DeleteSync) {
-            gl_.DeleteSync(vitalsFence_[i]);
-        }
+        if (vitalsFence_[i] && gl_.DeleteSync) gl_.DeleteSync(vitalsFence_[i]);
         vitalsFence_[i] = nullptr;
         vitalsPending_[i] = false;
         delBuf(vitalsSsbo_[i]);
     }
+}
+
+bool GlBackend::createSimResources() {
+    if (!createTexPool(gridW_, gridH_, fullWeatherEnabled_, tex_)) {
+        releaseTexPool(tex_);
+        return false;
+    }
+    if (!createSharedBuffers()) {
+        releaseSharedBuffers();
+        releaseTexPool(tex_);
+        return false;
+    }
+    return true;
+}
+
+void GlBackend::releaseSimResources() {
+    releaseTexPool(tex_);
+    releaseSharedBuffers();
 }
 
 void GlBackend::computeBarrier(gl::GLbitfield bits) const {
@@ -570,6 +656,7 @@ bool GlBackend::initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) {
     gridW_ = gridW;
     gridH_ = gridH;
     if (!createSimResources()) return false;
+    tectonicWorker_.start();
     ClimateParams defaultClimate{};
     regenerate(seed, defaultClimate);
     simInitialized_ = true;
@@ -577,18 +664,70 @@ bool GlBackend::initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) {
 }
 
 bool GlBackend::resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) {
-    gl_.Finish();
+    if (!glCtx_) return false;
+    if (gl_.Finish) gl_.Finish();
+    tectonicWorker_.invalidate();
+
+    for (int i = 0; i < 2; ++i) {
+        if (cursorFence_[i] && gl_.DeleteSync) gl_.DeleteSync(cursorFence_[i]);
+        cursorFence_[i] = nullptr;
+        cursorPending_[i] = false;
+        if (vitalsFence_[i] && gl_.DeleteSync) gl_.DeleteSync(vitalsFence_[i]);
+        vitalsFence_[i] = nullptr;
+        vitalsPending_[i] = false;
+    }
     telemetry_.valid = false;
-    releaseSimResources();
+    vitals_.valid = false;
+
+    const uint32_t prevW = gridW_;
+    const uint32_t prevH = gridH_;
+    const uint64_t prevPx = uint64_t(prevW) * uint64_t(prevH);
+
+    // Safe OOM rollback:
+    // - At <= 2K, pre-allocate nextPool before releasing live pool so OOM keeps the current world intact.
+    // - Above 2K (e.g. 4K -> 8K), release first to stay inside VRAM budget, and restore prevW x prevH on OOM.
+    if (prevPx <= 2048ull * 1024ull && tex_.crust != 0) {
+        GlTexPool nextPool{};
+        if (!createTexPool(gridW, gridH, fullWeatherEnabled_, nextPool)) {
+            releaseTexPool(nextPool);
+            std::fprintf(stderr, "[Lithos][GL] Resize to %ux%u failed (keeping %ux%u).\n",
+                         gridW, gridH, prevW, prevH);
+            return false;
+        }
+        releaseTexPool(tex_);
+        tex_ = nextPool;
+        gridW_ = gridW;
+        gridH_ = gridH;
+        regenerate(seed, climate);
+        simInitialized_ = true;
+        return true;
+    }
+
+    releaseTexPool(tex_);
+    if (!createTexPool(gridW, gridH, fullWeatherEnabled_, tex_)) {
+        releaseTexPool(tex_);
+        std::fprintf(stderr, "[Lithos][GL] Resize to %ux%u failed; restoring %ux%u.\n",
+                     gridW, gridH, prevW, prevH);
+        if (createTexPool(prevW, prevH, fullWeatherEnabled_, tex_)) {
+            gridW_ = prevW;
+            gridH_ = prevH;
+            regenerate(seed, climate);
+        } else {
+            simInitialized_ = false;
+        }
+        return false;
+    }
+
     gridW_ = gridW;
     gridH_ = gridH;
-    if (!createSimResources()) return false;
     regenerate(seed, climate);
     simInitialized_ = true;
     return true;
 }
 
 void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
+    tectonicWorker_.invalidate();
+    ensureCloudResources();
     worldSeed_ = seed;
     splitAccumMa_ = 0.0f;
     splitCount_ = 0;
@@ -619,6 +758,7 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     u.erosionRate = climate.erosionRate;
     u.tectonicScale = climate.tectonicScale;
     u.autoDisasters = useBp ? 1.0f : 0.0f; // extra.y => useBlueprint in genesis.comp
+    u.isGlobe = fullWeatherEnabled_ ? 2.0f : 0.0f;
 
     uploadSimUniforms(u);
     gl_.UseProgram(progGenesis_);
@@ -626,438 +766,338 @@ void GlBackend::regenerate(uint32_t seed, const ClimateParams& climate) {
     gl_.BindTexture(gl::kTEXTURE_2D, blueprintTex_);
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 0, plateSsbo_);
 
-    auto runInto = [&](bool writeA) {
-        gl_.BindImageTexture(0, writeA ? crust_.a    : crust_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(1, writeA ? tectonic_.a : tectonic_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(2, writeA ? mantle_.a   : mantle_.b,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(3, writeA ? atmo_.a     : atmo_.b,     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(4, writeA ? climate_.a  : climate_.b,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(5, writeA ? cloud_.a    : cloud_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
-        gl_.BindImageTexture(6, writeA ? flora_.a    : flora_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(7, writeA ? hazard_.a   : hazard_.b,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-        computeBarrier(gl::kSHADER_IMAGE_ACCESS_BARRIER_BIT | gl::kTEXTURE_FETCH_BARRIER_BIT);
-    };
-    runInto(true);
-    runInto(false);
+    gl_.BindImageTexture(0, tex_.crust,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.tectonic, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.mantle,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(3, tex_.atmo,     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(4, tex_.climate,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(5, tex_.cloud,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA8);
+    gl_.BindImageTexture(6, tex_.flora,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(7, tex_.hazard,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
+    computeBarrier();
 
-    crust_.curIsA = tectonic_.curIsA = mantle_.curIsA = true;
-    atmo_.curIsA = climate_.curIsA = cloud_.curIsA = true;
-    flora_.curIsA = hazard_.curIsA = hydro_.curIsA = true;
-    province_.curIsA = ocean_.curIsA = true;
     lastSeaLevelOffset_ = climate.seaLevelOffset;
-
-    // Seed hydro_ ping-pong textures from initial climate/crust (dtWeather == 0 => seed mode)
-    SimUniforms seedHydroU = u;
-    seedHydroU.dtWeather = 0.0f;
-    uploadSimUniforms(seedHydroU);
-    gl_.UseProgram(progHydro_);
-    gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, crust_.curr());
-    gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-    gl_.BindTexture(gl::kTEXTURE_2D, atmo_.curr());
-    gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-    gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
-    gl_.ActiveTexture(gl::kTEXTURE0 + 3);
-    gl_.BindTexture(gl::kTEXTURE_2D, hazard_.curr());
-    gl_.ActiveTexture(gl::kTEXTURE0 + 4);
-    gl_.BindTexture(gl::kTEXTURE_2D, normalBiome_);
-    gl_.BindImageTexture(0, hydro_.a, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(1, hydro_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-    computeBarrier();
-    gl_.BindImageTexture(0, hydro_.b, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(1, hydro_.a, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-    computeBarrier();
-
     refreshVisualCache(u);
-    const bool useProvBp = (useBp && blueprint_->hasProvinceDetail());
-    seedProvinceAndOcean(u, true, useProvBp, true);
+
+    // Seed hydro from initial climate/crust (dtWeather == 0 => seed mode)
+    {
+        SimUniforms seedHydroU = stampFullWeatherGl(u, fullWeatherEnabled_);
+        seedHydroU.dtWeather = 0.0f;
+        uploadSimUniforms(seedHydroU);
+        gl_.UseProgram(progHydro_);
+        gl_.ActiveTexture(gl::kTEXTURE0);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.crust);
+        gl_.ActiveTexture(gl::kTEXTURE0 + 1);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.atmo);
+        gl_.ActiveTexture(gl::kTEXTURE0 + 2);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
+        gl_.ActiveTexture(gl::kTEXTURE0 + 3);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.hazard);
+        gl_.ActiveTexture(gl::kTEXTURE0 + 4);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.normalBiome);
+        gl_.BindImageTexture(0, tex_.hydro,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(1, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
+        computeBarrier();
+        std::swap(tex_.hydro, tex_.scratch16A);
+    }
+
+    seedProvinceAndOcean(u, true, true);
+    refreshVisualCache(u);
     updateSliceSample(u);
     requestPlanetVitals();
 }
 
-void GlBackend::seedProvinceAndOcean(const SimUniforms& u, bool seedProvince, bool useProvBp, bool seedOcean) {
+void GlBackend::seedProvinceAndOcean(const SimUniforms& u, bool seedProvince, bool seedOcean) {
     if (seedProvince) {
-        SimUniforms spU = u;
+        SimUniforms spU = stampFullWeatherGl(u, fullWeatherEnabled_);
         spU.dtGeo = -1.0f;
-        spU.autoDisasters = useProvBp ? 1.0f : 0.0f;
+        spU.dtWeather = 0.0f;
+        spU.autoDisasters = (blueprint_ != nullptr && blueprint_->active && blueprint_->hasProvinceDetail()) ? 1.0f : 0.0f;
         uploadSimUniforms(spU);
         gl_.UseProgram(progProvinceRift_);
         gl_.ActiveTexture(gl::kTEXTURE0);
         gl_.BindTexture(gl::kTEXTURE_2D, blueprintTex_);
         gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-        gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
 
-        // Populate both province_.a and province_.b (crust/tect/mantle a & b already match)
-        gl_.BindImageTexture(0, crust_.a,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(1, tectonic_.a, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(2, mantle_.a,   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(3, province_.a, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(4, crust_.b,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(5, tectonic_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(6, mantle_.b,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(7, province_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindImageTexture(0, tex_.crust,    0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA32F);
+        gl_.BindImageTexture(1, tex_.tectonic, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+        gl_.BindImageTexture(2, tex_.mantle,   0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+        gl_.BindImageTexture(3, tex_.province, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
         computeBarrier();
-
-        gl_.BindImageTexture(0, crust_.b,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(1, tectonic_.b, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(2, mantle_.b,   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(3, province_.b, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(4, crust_.a,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(5, tectonic_.a, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(6, mantle_.a,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(7, province_.a, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-        computeBarrier();
-        province_.curIsA = true;
     }
 
     if (seedOcean) {
-        SimUniforms soU = u;
+        SimUniforms soU = stampFullWeatherGl(u, fullWeatherEnabled_);
+        soU.dtGeo = 0.0f;
         soU.dtWeather = 0.0f;
         uploadSimUniforms(soU);
         gl_.UseProgram(progOcean_);
         gl_.ActiveTexture(gl::kTEXTURE0);
-        gl_.BindTexture(gl::kTEXTURE_2D, crust_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.crust);
         gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-        gl_.BindTexture(gl::kTEXTURE_2D, atmo_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.atmo);
         gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-        gl_.BindTexture(gl::kTEXTURE_2D, normalBiome_);
-        gl_.BindImageTexture(0, ocean_.a, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(1, ocean_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.normalBiome);
+        gl_.BindImageTexture(0, tex_.ocean,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(1, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
         computeBarrier();
-        gl_.BindImageTexture(0, ocean_.b, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(1, ocean_.a, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-        computeBarrier();
-        ocean_.curIsA = true;
+        std::swap(tex_.ocean, tex_.scratch16A);
     }
 }
 
 void GlBackend::applyBrushPass(const SimUniforms& uniforms) {
-    uploadSimUniforms(uniforms);
-    gl_.UseProgram(progBrush_);
-    // Inputs bound as sampler2D texture units 0..7 to stay within GL 4.3's 8 image units
-    gl::GLuint inTexes[8]{
-        crust_.curr(), tectonic_.curr(), mantle_.curr(), atmo_.curr(),
-        climate_.curr(), cloud_.curr(), flora_.curr(), hazard_.curr()
-    };
-    for (uint32_t i = 0; i < 8; ++i) {
-        gl_.ActiveTexture(gl::kTEXTURE0 + i);
-        gl_.BindTexture(gl::kTEXTURE_2D, inTexes[i]);
-    }
-    gl_.BindImageTexture(0, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(1, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(2, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(3, atmo_.prev(),     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(4, climate_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(5, cloud_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
-    gl_.BindImageTexture(6, flora_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(7, hazard_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-    computeBarrier();
-    crust_.swap(); tectonic_.swap(); mantle_.swap(); atmo_.swap();
-    climate_.swap(); cloud_.swap(); flora_.swap(); hazard_.swap();
-
     uint32_t tool = uint32_t(unpackBrushTool(uniforms.brushTool));
-    if (uniforms.brushActive != 0u && tool >= 16u && tool <= 18u) {
-        SimUniforms pbU = uniforms;
-        pbU.dtGeo = 0.0f;
-        uploadSimUniforms(pbU);
+    if (!uniforms.brushActive || tool == 0u) return;
+
+    SimUniforms bu = stampFullWeatherGl(uniforms, fullWeatherEnabled_);
+    if (tool >= 16u && tool <= 18u) {
+        bu.dtGeo = 0.0f;
+        uploadSimUniforms(bu);
         gl_.UseProgram(progProvinceRift_);
         gl_.ActiveTexture(gl::kTEXTURE0);
         gl_.BindTexture(gl::kTEXTURE_2D, blueprintTex_);
         gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-        gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
-        gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(3, province_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(4, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(5, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(6, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(7, province_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
+        gl_.BindImageTexture(0, tex_.crust,    0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA32F);
+        gl_.BindImageTexture(1, tex_.tectonic, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+        gl_.BindImageTexture(2, tex_.mantle,   0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+        gl_.BindImageTexture(3, tex_.province, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
         computeBarrier();
-        crust_.swap(); tectonic_.swap(); mantle_.swap(); province_.swap();
+        return;
     }
+
+    uploadSimUniforms(bu);
+    gl_.UseProgram(progBrush_);
+    gl_.BindImageTexture(0, tex_.crust,    0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.tectonic, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.mantle,   0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+    gl_.BindImageTexture(3, tex_.atmo,     0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+    gl_.BindImageTexture(4, tex_.climate,  0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+    gl_.BindImageTexture(5, tex_.cloud,    0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA8);
+    gl_.BindImageTexture(6, tex_.flora,    0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+    gl_.BindImageTexture(7, tex_.hazard,   0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
+    computeBarrier();
 }
 
 void GlBackend::stepGeoPass(const SimUniforms& uniforms) {
-    SimUniforms stepU = uniforms;
-    const float dtEff = uniforms.dtGeo * uniforms.tectonicScale;
-    bool platesDirty = false;
-    if (dtEff > 1e-6f && !plates_.empty()) {
-        if (platePhase_.size() < kMaxPlates) platePhase_.assign(kMaxPlates, 0.0f);
-        if (numPlates_ < kMaxPlates) {
-            splitAccumMa_ += dtEff;
-            if (splitAccumMa_ >= 36.0f) {
-                splitAccumMa_ = 0.0f;
-                // Pick a continental plate cyclically to break apart along an organic 3D fracture
-                uint32_t parentPid = numPlates_;
-                for (uint32_t attempt = 0; attempt < numPlates_; ++attempt) {
-                    uint32_t cand = (splitCount_ * 5u + attempt) % numPlates_;
-                    if (plates_[cand].isContinental > 0.5f) {
-                        parentPid = cand;
-                        break;
-                    }
-                }
-                if (parentPid < numPlates_) {
-                    uint32_t childPid = numPlates_++;
-                    uint32_t sh = worldSeed_ ^ ((splitCount_ + 1u) * 0x9E3779B9u) ^ (parentPid * 0x85EBCA6Bu);
-                    float ang = float(sh & 0xFFFFu) / 65535.0f * 6.2831853f;
-                    float nU = std::cos(ang);
-                    float nV = std::sin(ang);
-                    const GpuPlate par = plates_[parentPid];
-                    GpuPlate& ch = plates_[childPid];
-                    ch = par;
-                    ch.seedU = std::fmod(par.seedU + nU * 0.065f + 1.0f, 1.0f);
-                    ch.seedV = std::clamp(par.seedV + nV * 0.065f, 0.08f, 0.92f);
-                    float divSpd = 0.014f;
-                    ch.velU = par.velU + nU * divSpd * 0.5f;
-                    ch.velV = par.velV + nV * divSpd * 0.5f;
-                    plates_[parentPid].velU = par.velU - nU * divSpd * 0.5f;
-                    plates_[parentPid].velV = par.velV - nV * divSpd * 0.5f;
-                    platePhase_[childPid] = 0.0f;
-                    float hue = std::fmod(float(childPid) * 0.6180339f + 0.11f, 1.0f);
-                    hsvToRgbGl(hue, 0.50f, 0.74f, ch.colorR, ch.colorG, ch.colorB);
-
-                    platesDirty = true;
-                    stepU.numPlates = numPlates_;
-                    stepU.brushU = par.seedU;
-                    stepU.brushV = par.seedV;
-                    stepU.brushRadius = nU;
-                    stepU.brushStrength = nV;
-                    stepU.brushTool = parentPid;
-                    stepU.brushActive = 0xB17E0001u;
-                    float childF = 0.0f;
-                    std::memcpy(&childF, &childPid, sizeof(childF));
-                    stepU.brushDeltaU = childF;
-                    stepU.brushDeltaV = float(sh & 0x0FFFu);
-                    ++splitCount_;
-                }
-            }
-        }
-        // Per-plate 3D Euler-pole angular drift pulse (packed into unused phys.w / avgStress)
-        const float pxArcRad = 3.14159265f / float(std::max(64u, gridH_));
-        for (uint32_t i = 0; i < numPlates_; ++i) {
-            const GpuPlate& p = plates_[i];
-            float lon = (p.seedU - 0.5f) * 6.2831853f;
-            float lat = (0.5f - p.seedV) * 3.14159265f;
-            float cl = std::cos(lat), sl = std::sin(lat), cn = std::cos(lon), sn = std::sin(lon);
-            float psx = cl * sn, psy = sl, psz = cl * cn;
-            float vx = cn * (p.velU * 2.0f * cl) + (-sl * sn) * (-p.velV);
-            float vy = cl * (-p.velV);
-            float vz = (-sn) * (p.velU * 2.0f * cl) + (-sl * cn) * (-p.velV);
-            float ox = psy * vz - psz * vy;
-            float oy = psz * vx - psx * vz;
-            float oz = psx * vy - psy * vx;
-            float omLen = std::sqrt(ox * ox + oy * oy + oz * oz);
-            platePhase_[i] += (omLen * dtEff * 0.85f) / pxArcRad;
-            float newPulse = 0.0f;
-            if (platePhase_[i] >= 1.0f) {
-                newPulse = 1.0f;
-                platePhase_[i] = std::min(1.0f, platePhase_[i] - 1.0f);
-            }
-            if (plates_[i].avgStress != newPulse) {
-                plates_[i].avgStress = newPulse;
-                platesDirty = true;
-            }
-        }
-        if (platesDirty) {
-            gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
-            gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
-        }
+    SimUniforms gu = stampFullWeatherGl(uniforms, fullWeatherEnabled_);
+    TectonicStepPlan plan = tectonicWorker_.acquirePlan(
+        plates_, numPlates_, gridH_, gu.dtGeo, gu.tectonicScale,
+        splitAccumMa_, splitCount_, worldSeed_);
+    if (plan.platesDirty && !plates_.empty()) {
+        gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
+        gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
     }
 
-    uploadSimUniforms(stepU);
+    for (uint32_t sub = 0; sub < plan.substeps; ++sub) {
+        SimUniforms stepU = gu;
+        stepU.numPlates = numPlates_;
+        if (gu.dtGeo > 1e-6f && plan.substeps > 1u) {
+            stepU.dtGeo = plan.subDtGeo;
+        }
+        if (sub == 0u && plan.split.active) {
+            applyTectonicSplitUniforms(stepU, plan.split, numPlates_);
+        }
+        uploadSimUniforms(stepU);
 
-    // Stage 1: Spherical tectonics advection -> writes candidate plate ID to plateScratch_
-    gl_.UseProgram(progTectonics_);
-    gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 0, plateSsbo_);
-    gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(3, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(4, plateScratch_,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(5, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-    computeBarrier();
-    crust_.swap(); mantle_.swap();
+        // Stage 1: Spherical tectonics advection -> writes into shared scratches
+        gl_.UseProgram(progTectonics_);
+        gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 0, plateSsbo_);
+        gl_.BindImageTexture(0, tex_.crust,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+        gl_.BindImageTexture(1, tex_.tectonic,   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(2, tex_.mantle,     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(3, tex_.scratch32,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+        gl_.BindImageTexture(4, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindImageTexture(5, tex_.scratch16B, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
+        computeBarrier();
 
-    // Stage 1B: 3x3 majority-vote plate-ID heal & young oceanic crust seam smoothing
-    gl_.UseProgram(progPlateHeal_);
-    gl_.BindImageTexture(0, plateScratch_,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(3, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(4, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(5, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-    computeBarrier();
-    crust_.swap(); tectonic_.swap(); mantle_.swap();
+        // Stage 1B: 3x3 majority-vote plate-ID heal writing directly back to live tectonic/crust/mantle
+        gl_.UseProgram(progPlateHeal_);
+        gl_.BindImageTexture(0, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(1, tex_.scratch32,  0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+        gl_.BindImageTexture(2, tex_.scratch16B, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(3, tex_.tectonic,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindImageTexture(4, tex_.crust,      0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+        gl_.BindImageTexture(5, tex_.mantle,     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
+        computeBarrier();
+    }
 
-    // Stage 2: Isostasy & Volcanism
+    uploadSimUniforms(gu);
+
+    // Stage 2: Isostasy & Volcanism (outCrust = scratch32, ioTectonic in-place READ_WRITE)
     gl_.UseProgram(progIsostasy_);
-    gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(3, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(4, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(0, tex_.crust,     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.mantle,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.scratch32, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(3, tex_.tectonic,  0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    crust_.swap(); tectonic_.swap();
+    std::swap(tex_.crust, tex_.scratch32);
 
-    // Stage 2B: Volcanic Arcs, Continental Rifting -> Proto-Ocean Birth, & LIP Weathering
-    if (uniforms.dtGeo * uniforms.tectonicScale > 1e-6f) {
+    // Stage 2B: Volcanic Arcs, Continental Rifting -> Proto-Ocean Birth, & LIP Weathering (in-place)
+    if (gu.dtGeo * gu.tectonicScale > 1e-6f) {
         gl_.UseProgram(progProvinceRift_);
         gl_.ActiveTexture(gl::kTEXTURE0);
         gl_.BindTexture(gl::kTEXTURE_2D, blueprintTex_);
         gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-        gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
-        gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-        gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(3, province_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(4, crust_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(5, tectonic_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-        gl_.BindImageTexture(6, mantle_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.BindImageTexture(7, province_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
+        gl_.BindImageTexture(0, tex_.crust,    0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA32F);
+        gl_.BindImageTexture(1, tex_.tectonic, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+        gl_.BindImageTexture(2, tex_.mantle,   0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
+        gl_.BindImageTexture(3, tex_.province, 0, gl::kFALSE, 0, gl::kREAD_WRITE, gl::kRGBA16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
         computeBarrier();
-        crust_.swap(); tectonic_.swap(); mantle_.swap(); province_.swap();
     }
 
-    // Stage 3: Erosion & Glacial balance
+    // Stage 3: Erosion & Glacial balance (outCrust = scratch32, outClimate = scratch16A)
     gl_.UseProgram(progErosion_);
-    gl_.BindImageTexture(0, crust_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, climate_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(2, crust_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(3, climate_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(0, tex_.crust,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.climate,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.scratch32,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(3, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    crust_.swap(); climate_.swap();
+    std::swap(tex_.crust, tex_.scratch32);
+    std::swap(tex_.climate, tex_.scratch16A);
+
+    tectonicWorker_.schedulePrefetch(
+        plates_, numPlates_, gridH_, gu.dtGeo, gu.tectonicScale,
+        splitAccumMa_, splitCount_, worldSeed_);
 }
 
 void GlBackend::stepWeatherPass(const SimUniforms& uniforms) {
-    lastSeaLevelOffset_ = uniforms.seaLevelOffset;
-    uploadSimUniforms(uniforms);
+    SimUniforms wu = stampFullWeatherGl(uniforms, fullWeatherEnabled_);
+    lastSeaLevelOffset_ = wu.seaLevelOffset;
+    uploadSimUniforms(wu);
 
-    // Stage 1: Atmospheric circulation (with cached normalBiome gradElev, sulfur cooling & SST coupling)
+    // Stage 1: Atmospheric circulation & 3-layer cloud deck
     gl_.UseProgram(progWeather_);
     gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, flora_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.flora);
     gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-    gl_.BindTexture(gl::kTEXTURE_2D, hazard_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.hazard);
     gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-    gl_.BindTexture(gl::kTEXTURE_2D, normalBiome_);
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.normalBiome);
     gl_.ActiveTexture(gl::kTEXTURE0 + 3);
-    gl_.BindTexture(gl::kTEXTURE_2D, province_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.province);
     gl_.ActiveTexture(gl::kTEXTURE0 + 4);
-    gl_.BindTexture(gl::kTEXTURE_2D, ocean_.curr());
-    gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(2, atmo_.curr(),     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(3, climate_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(4, cloud_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRG16F);
-    gl_.BindImageTexture(5, atmo_.prev(),     0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(6, climate_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(7, cloud_.prev(),    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRG16F);
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.ocean);
+    gl_.BindImageTexture(0, tex_.crust,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.tectonic,   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.atmo,       0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(3, tex_.climate,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(4, tex_.cloud,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA8);
+    gl_.BindImageTexture(5, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(6, tex_.scratch16B, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(7, tex_.scratch8,   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA8);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    atmo_.swap(); climate_.swap(); cloud_.swap();
+    std::swap(tex_.atmo, tex_.scratch16A);
+    std::swap(tex_.climate, tex_.scratch16B);
+    if (fullWeatherEnabled_) {
+        std::swap(tex_.cloud, tex_.scratch8);
+    }
 
     // Stage 2: Fast river & ice update
-    SimUniforms hydroU = uniforms;
+    SimUniforms hydroU = wu;
     hydroU.dtGeo = 0.0f;
     uploadSimUniforms(hydroU);
     gl_.UseProgram(progErosion_);
-    gl_.BindImageTexture(0, crust_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, climate_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(2, crust_.prev(),   0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(3, climate_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(0, tex_.crust,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.climate,    0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.scratch32,  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(3, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    crust_.swap(); climate_.swap();
+    std::swap(tex_.crust, tex_.scratch32);
+    std::swap(tex_.climate, tex_.scratch16A);
 
     // Stage 3: Dynamic greenery, ash plumes, scars & disasters
+    uploadSimUniforms(wu);
     gl_.UseProgram(progBioHazard_);
     gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, crust_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.crust);
     gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-    gl_.BindTexture(gl::kTEXTURE_2D, tectonic_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.tectonic);
     gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-    gl_.BindTexture(gl::kTEXTURE_2D, atmo_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.atmo);
     gl_.ActiveTexture(gl::kTEXTURE0 + 3);
-    gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
     gl_.ActiveTexture(gl::kTEXTURE0 + 4);
-    gl_.BindTexture(gl::kTEXTURE_2D, province_.curr());
-    gl_.BindImageTexture(0, flora_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(1, hazard_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(2, flora_.prev(),  0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(3, hazard_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.province);
+    gl_.BindImageTexture(0, tex_.flora,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(1, tex_.hazard,     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(3, tex_.scratch16B, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    flora_.swap(); hazard_.swap();
+    std::swap(tex_.flora, tex_.scratch16A);
+    std::swap(tex_.hazard, tex_.scratch16B);
 
-    // Stage 4: River accumulation, precipitation rate, soil wetness & snow phase
-    uploadSimUniforms(uniforms);
+    // Stage 4: River accumulation, precipitation rate, soil wetness & lake depth
     gl_.UseProgram(progHydro_);
     gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, crust_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.crust);
     gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-    gl_.BindTexture(gl::kTEXTURE_2D, atmo_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.atmo);
     gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-    gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
     gl_.ActiveTexture(gl::kTEXTURE0 + 3);
-    gl_.BindTexture(gl::kTEXTURE_2D, hazard_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.hazard);
     gl_.ActiveTexture(gl::kTEXTURE0 + 4);
-    gl_.BindTexture(gl::kTEXTURE_2D, normalBiome_);
-    gl_.BindImageTexture(0, hydro_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(1, hydro_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.normalBiome);
+    gl_.BindImageTexture(0, tex_.hydro,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(1, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    hydro_.swap();
+    std::swap(tex_.hydro, tex_.scratch16A);
 
     // Stage 5: Surface ocean gyre currents, SST anomaly & coastal upwelling
     gl_.UseProgram(progOcean_);
     gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, crust_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.crust);
     gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-    gl_.BindTexture(gl::kTEXTURE_2D, atmo_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.atmo);
     gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-    gl_.BindTexture(gl::kTEXTURE_2D, normalBiome_);
-    gl_.BindImageTexture(0, ocean_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(1, ocean_.prev(), 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.normalBiome);
+    gl_.BindImageTexture(0, tex_.ocean,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(1, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
-    ocean_.swap();
+    std::swap(tex_.ocean, tex_.scratch16A);
 }
 
 void GlBackend::refreshVisualCache(const SimUniforms& uniforms) {
-    uploadSimUniforms(uniforms);
+    SimUniforms vu = stampFullWeatherGl(uniforms, fullWeatherEnabled_);
+    uploadSimUniforms(vu);
     gl_.UseProgram(progBiome_);
     gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, hydro_.curr());
-    gl_.BindImageTexture(0, crust_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
-    gl_.BindImageTexture(1, climate_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-    gl_.BindImageTexture(2, normalBiome_,    0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.hydro);
+    gl_.BindImageTexture(0, tex_.crust,       0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.climate,     0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.normalBiome, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA8);
     gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
     computeBarrier();
 }
 
 void GlBackend::updateSliceSample(const SimUniforms& uniforms) {
-    uploadSimUniforms(uniforms);
+    SimUniforms su = stampFullWeatherGl(uniforms, fullWeatherEnabled_);
+    uploadSimUniforms(su);
     gl_.UseProgram(progSliceSample_);
-    gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(2, mantle_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(3, climate_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(4, cloud_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRG16F);
+    gl_.BindImageTexture(0, tex_.crust,    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.tectonic, 0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.mantle,   0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(3, tex_.climate,  0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(4, tex_.cloud,    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA8);
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 1, sliceSsbo_);
     gl_.DispatchCompute(divUpGl(kSliceSamples, 64), 1, 1);
     computeBarrier(gl::kSHADER_STORAGE_BARRIER_BIT);
@@ -1066,7 +1106,6 @@ void GlBackend::updateSliceSample(const SimUniforms& uniforms) {
 void GlBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) {
     if (!simInitialized_) return;
     lastSeaLevelOffset_ = seaLevelOffset;
-    // Skip overwriting a slot whose fence has not signaled yet
     uint32_t s = cursorSlot_;
     if (cursorPending_[s] && cursorFence_[s] && gl_.ClientWaitSync) {
         gl::GLenum st = gl_.ClientWaitSync(cursorFence_[s], 0, 0);
@@ -1077,26 +1116,26 @@ void GlBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) {
 
     int px = int(std::min(gridW_ - 1u, uint32_t(std::clamp(u, 0.0f, 0.9999f) * float(gridW_))));
     int py = int(std::min(gridH_ - 1u, uint32_t(std::clamp(v, 0.0f, 0.9999f) * float(gridH_))));
-    int32_t coord[4] = { px, py, 0, 0 };
+    int32_t coord[4] = { px, py, fullWeatherEnabled_ ? 1 : 0, 0 };
 
     gl_.UseProgram(progCursorSample_);
     gl_.ActiveTexture(gl::kTEXTURE0);
-    gl_.BindTexture(gl::kTEXTURE_2D, hydro_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.hydro);
     gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-    gl_.BindTexture(gl::kTEXTURE_2D, province_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.province);
     gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-    gl_.BindTexture(gl::kTEXTURE_2D, ocean_.curr());
+    gl_.BindTexture(gl::kTEXTURE_2D, tex_.ocean);
     gl_.BindBuffer(gl::kUNIFORM_BUFFER, cursorUbo_);
     gl_.BufferSubData(gl::kUNIFORM_BUFFER, 0, 16, coord);
     gl_.BindBufferBase(gl::kUNIFORM_BUFFER, 0, cursorUbo_);
-    gl_.BindImageTexture(0, crust_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(1, tectonic_.curr(), 0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA32F);
-    gl_.BindImageTexture(2, atmo_.curr(),     0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(3, climate_.curr(),  0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(4, cloud_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRG16F);
-    gl_.BindImageTexture(5, normalBiome_,     0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(6, flora_.curr(),    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
-    gl_.BindImageTexture(7, hazard_.curr(),   0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(0, tex_.crust,       0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA32F);
+    gl_.BindImageTexture(1, tex_.tectonic,    0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(2, tex_.atmo,        0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(3, tex_.climate,     0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(4, tex_.cloud,       0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA8);
+    gl_.BindImageTexture(5, tex_.normalBiome, 0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA8);
+    gl_.BindImageTexture(6, tex_.flora,       0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
+    gl_.BindImageTexture(7, tex_.hazard,      0, gl::kFALSE, 0, gl::kREAD_ONLY, gl::kRGBA16F);
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 2, cursorSsbo_[s]);
     gl_.DispatchCompute(1, 1, 1);
     gl_.MemoryBarrier(gl::kSHADER_STORAGE_BARRIER_BIT | gl::kBUFFER_UPDATE_BARRIER_BIT);
@@ -1114,7 +1153,6 @@ void GlBackend::requestCursorTelemetry(float u, float v, float seaLevelOffset) {
 }
 
 void GlBackend::pollCursorTelemetry() {
-    // Poll oldest slot first without ever blocking the CPU or stalling the GPU pipeline
     for (uint32_t offset = 0; offset < 2u; ++offset) {
         uint32_t s = (cursorSlot_ + offset) & 1u;
         if (!cursorPending_[s]) continue;
@@ -1122,7 +1160,7 @@ void GlBackend::pollCursorTelemetry() {
         if (cursorFence_[s] && gl_.ClientWaitSync) {
             gl::GLenum st = gl_.ClientWaitSync(cursorFence_[s], gl::kSYNC_FLUSH_COMMANDS_BIT, 0);
             if (st != gl::kALREADY_SIGNALED && st != gl::kCONDITION_SATISFIED) {
-                continue; // GPU not done yet; try again next frame (zero stall!)
+                continue;
             }
             gl_.DeleteSync(cursorFence_[s]);
             cursorFence_[s] = nullptr;
@@ -1147,7 +1185,9 @@ void GlBackend::pollCursorTelemetry() {
         telemetry_.tempC = vals[3][0];
         telemetry_.precip = vals[3][1];
         telemetry_.iceThick = vals[3][2];
-        telemetry_.cloud = std::clamp(vals[4][0] * 0.75f + vals[4][1] * 0.55f, 0.0f, 1.0f);
+        telemetry_.cloud = fullWeatherEnabled_
+            ? std::clamp(std::max(vals[4][3], std::max(vals[4][1], vals[4][0] * 0.75f + vals[4][2] * 0.48f)), 0.0f, 1.0f)
+            : 0.0f;
         telemetry_.biomeId = uint32_t(std::clamp(std::lround(vals[5][3]), 0l, long(kBiomeCount - 1u)));
         telemetry_.flora = vals[6][0];
         telemetry_.ash = vals[6][2];
@@ -1157,7 +1197,8 @@ void GlBackend::pollCursorTelemetry() {
         telemetry_.riverFlow = vals[8][0];
         telemetry_.precipRate = vals[8][1];
         telemetry_.wetness = vals[8][2];
-        telemetry_.snowPhase = vals[8][3];
+        telemetry_.lakeDepthKm = vals[8][3];
+        telemetry_.snowPhase = smoothstepGl(2.5f, -2.5f, telemetry_.tempC);
         telemetry_.volcanicArc = vals[9][0];
         telemetry_.riftIntensity = vals[9][1];
         telemetry_.lipBasaltKm = vals[9][2];
@@ -1181,12 +1222,13 @@ void GlBackend::requestPlanetVitals() {
     vu.gridW = gridW_;
     vu.gridH = gridH_;
     vu.seaLevelOffset = lastSeaLevelOffset_;
+    vu.isGlobe = fullWeatherEnabled_ ? 2.0f : 0.0f;
     uploadSimUniforms(vu);
 
     gl_.UseProgram(progVitalsReduce_);
     gl::GLuint texes[6]{
-        crust_.curr(), tectonic_.curr(), climate_.curr(),
-        cloud_.curr(), flora_.curr(), province_.curr()
+        tex_.crust, tex_.tectonic, tex_.climate,
+        tex_.cloud, tex_.flora, tex_.province
     };
     for (uint32_t i = 0; i < 6; ++i) {
         gl_.ActiveTexture(gl::kTEXTURE0 + i);
@@ -1239,7 +1281,6 @@ void GlBackend::pollPlanetVitals() {
     }
 }
 
-
 void GlBackend::downloadTexBytes(gl::GLuint tex, gl::GLenum format, gl::GLenum type, uint32_t bpp,
                                  std::vector<uint8_t>& outBytes) const {
     outBytes.resize(size_t(gridW_) * size_t(gridH_) * size_t(bpp));
@@ -1268,96 +1309,122 @@ bool GlBackend::exportSnapshot(WorldSnapshot& outSnap, uint32_t seed, float time
     outSnap.slice = slice;
     outSnap.plates = plates_;
 
-    downloadTexBytes(crust_.curr(),    gl::kRGBA, gl::kFLOAT,      16, outSnap.crustBytes);
-    downloadTexBytes(tectonic_.curr(), gl::kRGBA, gl::kFLOAT,      16, outSnap.tectonicBytes);
-    downloadTexBytes(mantle_.curr(),   gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.mantleBytes);
-    downloadTexBytes(atmo_.curr(),     gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.atmoBytes);
-    downloadTexBytes(climate_.curr(),  gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.climateBytes);
-    downloadTexBytes(cloud_.curr(),    gl::kRG,   gl::kHALF_FLOAT, 4,  outSnap.cloudBytes);
-    downloadTexBytes(flora_.curr(),    gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.floraBytes);
-    downloadTexBytes(hazard_.curr(),   gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.hazardBytes);
-    downloadTexBytes(hydro_.curr(),    gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.hydroBytes);
-    downloadTexBytes(province_.curr(), gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.provinceBytes);
-    downloadTexBytes(ocean_.curr(),    gl::kRGBA, gl::kHALF_FLOAT, 8,  outSnap.oceanBytes);
+    downloadTexBytes(tex_.crust, gl::kRGBA, gl::kFLOAT, 16, outSnap.crustBytes);
+    std::vector<uint8_t> tect16;
+    downloadTexBytes(tex_.tectonic, gl::kRGBA, gl::kHALF_FLOAT, 8, tect16);
+    rgba16fToRgba32f(tect16, outSnap.tectonicBytes);
+    downloadTexBytes(tex_.mantle,   gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.mantleBytes);
+    downloadTexBytes(tex_.atmo,     gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.atmoBytes);
+    downloadTexBytes(tex_.climate,  gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.climateBytes);
+    if (fullWeatherEnabled_) {
+        downloadTexBytes(tex_.cloud, gl::kRGBA, gl::kUNSIGNED_BYTE, 4, outSnap.cloudBytes);
+    } else {
+        outSnap.cloudBytes.clear();
+    }
+    downloadTexBytes(tex_.flora,    gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.floraBytes);
+    downloadTexBytes(tex_.hazard,   gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.hazardBytes);
+    downloadTexBytes(tex_.hydro,    gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.hydroBytes);
+    downloadTexBytes(tex_.province, gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.provinceBytes);
+    downloadTexBytes(tex_.ocean,    gl::kRGBA, gl::kHALF_FLOAT, 8, outSnap.oceanBytes);
     return true;
 }
 
 bool GlBackend::importSnapshot(const WorldSnapshot& snap, const ClimateParams& climate) {
     if (!simInitialized_ || snap.gridW != gridW_ || snap.gridH != gridH_) return false;
+    tectonicWorker_.invalidate();
+    ensureCloudResources();
     gl_.Finish();
+    worldSeed_ = snap.seed;
+    splitAccumMa_ = 0.0f;
+    splitCount_ = 0;
     numPlates_ = snap.numPlates;
     plates_ = snap.plates;
     gl_.BindBuffer(gl::kSHADER_STORAGE_BUFFER, plateSsbo_);
     gl_.BufferSubData(gl::kSHADER_STORAGE_BUFFER, 0, gl::GLsizeiptr(kMaxPlates * sizeof(GpuPlate)), plates_.data());
 
-    auto upBoth = [&](GlPingPong& pp, gl::GLenum fmt, gl::GLenum type, uint32_t bpp, const std::vector<uint8_t>& d) {
-        uploadTexBytes(pp.a, fmt, type, bpp, d);
-        uploadTexBytes(pp.b, fmt, type, bpp, d);
-        pp.curIsA = true;
-    };
-    upBoth(crust_,    gl::kRGBA, gl::kFLOAT,      16, snap.crustBytes);
-    upBoth(tectonic_, gl::kRGBA, gl::kFLOAT,      16, snap.tectonicBytes);
-    upBoth(mantle_,   gl::kRGBA, gl::kHALF_FLOAT, 8,  snap.mantleBytes);
-    upBoth(atmo_,     gl::kRGBA, gl::kHALF_FLOAT, 8,  snap.atmoBytes);
-    upBoth(climate_,  gl::kRGBA, gl::kHALF_FLOAT, 8,  snap.climateBytes);
-    upBoth(cloud_,    gl::kRG,   gl::kHALF_FLOAT, 4,  snap.cloudBytes);
-    if (!snap.floraBytes.empty()) {
-        upBoth(flora_, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.floraBytes);
-    } else {
-        std::vector<uint8_t> zeros(size_t(gridW_) * size_t(gridH_) * 8u, 0);
-        upBoth(flora_, gl::kRGBA, gl::kHALF_FLOAT, 8, zeros);
+    uploadTexBytes(tex_.crust, gl::kRGBA, gl::kFLOAT, 16, snap.crustBytes);
+    {
+        std::vector<uint8_t> tect16;
+        rgba32fToRgba16f(snap.tectonicBytes, tect16);
+        uploadTexBytes(tex_.tectonic, gl::kRGBA, gl::kHALF_FLOAT, 8, tect16);
     }
-    if (!snap.hazardBytes.empty()) {
-        upBoth(hazard_, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.hazardBytes);
-    } else {
-        std::vector<uint8_t> zeros(size_t(gridW_) * size_t(gridH_) * 8u, 0);
-        upBoth(hazard_, gl::kRGBA, gl::kHALF_FLOAT, 8, zeros);
+    uploadTexBytes(tex_.mantle,  gl::kRGBA, gl::kHALF_FLOAT, 8, snap.mantleBytes);
+    uploadTexBytes(tex_.atmo,    gl::kRGBA, gl::kHALF_FLOAT, 8, snap.atmoBytes);
+    uploadTexBytes(tex_.climate, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.climateBytes);
+
+    if (fullWeatherEnabled_) {
+        const size_t expectedCloud = size_t(gridW_) * size_t(gridH_) * 4u;
+        if (snap.cloudBytes.size() == expectedCloud) {
+            uploadTexBytes(tex_.cloud, gl::kRGBA, gl::kUNSIGNED_BYTE, 4, snap.cloudBytes);
+        } else {
+            std::vector<uint8_t> emptyCloud(expectedCloud, 0);
+            uploadTexBytes(tex_.cloud, gl::kRGBA, gl::kUNSIGNED_BYTE, 4, emptyCloud);
+        }
     }
+
+    const size_t expectedHalf = size_t(gridW_) * size_t(gridH_) * 8u;
+    std::vector<uint8_t> zeros;
+    if (snap.floraBytes.size() == expectedHalf) {
+        uploadTexBytes(tex_.flora, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.floraBytes);
+    } else {
+        zeros.assign(expectedHalf, 0);
+        uploadTexBytes(tex_.flora, gl::kRGBA, gl::kHALF_FLOAT, 8, zeros);
+    }
+    if (snap.hazardBytes.size() == expectedHalf) {
+        uploadTexBytes(tex_.hazard, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.hazardBytes);
+    } else {
+        if (zeros.size() != expectedHalf) zeros.assign(expectedHalf, 0);
+        uploadTexBytes(tex_.hazard, gl::kRGBA, gl::kHALF_FLOAT, 8, zeros);
+    }
+
     SimUniforms u{};
-    u.gridW = gridW_; u.gridH = gridH_; u.numPlates = numPlates_; u.seed = snap.seed;
+    u.gridW = gridW_;
+    u.gridH = gridH_;
+    u.numPlates = numPlates_;
+    u.seed = snap.seed;
     u.seaLevelOffset = climate.seaLevelOffset;
-    u.sliceStartU = snap.slice.startU; u.sliceStartV = snap.slice.startV;
-    u.sliceEndU = snap.slice.endU; u.sliceEndV = snap.slice.endV;
+    u.sliceStartU = snap.slice.startU;
+    u.sliceStartV = snap.slice.startV;
+    u.sliceEndU = snap.slice.endU;
+    u.sliceEndV = snap.slice.endV;
+    u.isGlobe = fullWeatherEnabled_ ? 2.0f : 0.0f;
     lastSeaLevelOffset_ = climate.seaLevelOffset;
 
-    if (!snap.hydroBytes.empty()) {
-        upBoth(hydro_, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.hydroBytes);
+    if (snap.hydroBytes.size() == expectedHalf) {
+        uploadTexBytes(tex_.hydro, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.hydroBytes);
     } else {
         SimUniforms seedHydroU = u;
         seedHydroU.dtWeather = 0.0f;
         uploadSimUniforms(seedHydroU);
         gl_.UseProgram(progHydro_);
         gl_.ActiveTexture(gl::kTEXTURE0);
-        gl_.BindTexture(gl::kTEXTURE_2D, crust_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.crust);
         gl_.ActiveTexture(gl::kTEXTURE0 + 1);
-        gl_.BindTexture(gl::kTEXTURE_2D, atmo_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.atmo);
         gl_.ActiveTexture(gl::kTEXTURE0 + 2);
-        gl_.BindTexture(gl::kTEXTURE_2D, climate_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.climate);
         gl_.ActiveTexture(gl::kTEXTURE0 + 3);
-        gl_.BindTexture(gl::kTEXTURE_2D, hazard_.curr());
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.hazard);
         gl_.ActiveTexture(gl::kTEXTURE0 + 4);
-        gl_.BindTexture(gl::kTEXTURE_2D, normalBiome_);
-        gl_.BindImageTexture(0, hydro_.a, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(1, hydro_.b, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
+        gl_.BindTexture(gl::kTEXTURE_2D, tex_.normalBiome);
+        gl_.BindImageTexture(0, tex_.hydro,      0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
+        gl_.BindImageTexture(1, tex_.scratch16A, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
         gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
         computeBarrier();
-        gl_.BindImageTexture(0, hydro_.b, 0, gl::kFALSE, 0, gl::kREAD_ONLY,  gl::kRGBA16F);
-        gl_.BindImageTexture(1, hydro_.a, 0, gl::kFALSE, 0, gl::kWRITE_ONLY, gl::kRGBA16F);
-        gl_.DispatchCompute(divUpGl(gridW_, 16), divUpGl(gridH_, 16), 1);
-        computeBarrier();
-        hydro_.curIsA = true;
+        std::swap(tex_.hydro, tex_.scratch16A);
     }
 
     refreshVisualCache(u);
 
-    const bool needSeedProv = snap.provinceBytes.empty();
-    const bool needSeedOcean = snap.oceanBytes.empty();
-    if (!needSeedProv) upBoth(province_, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.provinceBytes);
-    if (!needSeedOcean) upBoth(ocean_, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.oceanBytes);
-    if (needSeedProv || needSeedOcean) {
-        seedProvinceAndOcean(u, needSeedProv, false, needSeedOcean);
+    const bool hasProv = (snap.provinceBytes.size() == expectedHalf);
+    const bool hasOc   = (snap.oceanBytes.size() == expectedHalf);
+    if (hasProv) uploadTexBytes(tex_.province, gl::kRGBA, gl::kHALF_FLOAT, 8, snap.provinceBytes);
+    if (hasOc)   uploadTexBytes(tex_.ocean,    gl::kRGBA, gl::kHALF_FLOAT, 8, snap.oceanBytes);
+    if (!hasProv || !hasOc) {
+        seedProvinceAndOcean(u, !hasProv, !hasOc);
     }
 
+    refreshVisualCache(u);
     updateSliceSample(u);
     requestPlanetVitals();
     return true;
@@ -1449,22 +1516,26 @@ void GlBackend::renderFrame(const WorldRenderUniforms& worldU,
     gl_.ClearColor(0.02f, 0.04f, 0.07f, 1.0f);
     gl_.Clear(gl::kCOLOR_BUFFER_BIT);
 
-    // Layer A & B: Fullscreen world map
+    // Layer A & B: Fullscreen world map (single-live pool: Prev/Curr bind same live texture)
     gl_.Disable(gl::kBLEND);
     gl_.UseProgram(progWorld_);
     gl::GLuint texes[15]{
-        crust_.prev(), crust_.curr(), province_.curr(), tectonic_.curr(),
-        mantle_.curr(), atmo_.prev(), atmo_.curr(), climate_.prev(),
-        climate_.curr(), ocean_.curr(), cloud_.curr(), normalBiome_,
-        flora_.curr(), hazard_.curr(), hydro_.curr()
+        tex_.crust, tex_.crust, tex_.province, tex_.tectonic,
+        tex_.mantle, tex_.atmo, tex_.atmo, tex_.climate,
+        tex_.climate, tex_.ocean, tex_.cloud, tex_.normalBiome,
+        tex_.flora, tex_.hazard, tex_.hydro
     };
     for (uint32_t i = 0; i < 15; ++i) {
         gl_.ActiveTexture(gl::kTEXTURE0 + i);
         gl_.BindTexture(gl::kTEXTURE_2D, texes[i]);
     }
+    WorldRenderUniforms wu = worldU;
+    wu.interpGeoAlpha = 1.0f;
+    wu.interpWeatherAlpha = 1.0f;
+    wu.globeFwd[3] = fullWeatherEnabled_ ? 1.0f : 0.0f;
     gl_.BindBufferBase(gl::kSHADER_STORAGE_BUFFER, 0, plateSsbo_);
     gl_.BindBuffer(gl::kUNIFORM_BUFFER, worldUbo_);
-    gl_.BufferSubData(gl::kUNIFORM_BUFFER, 0, sizeof(worldU), &worldU);
+    gl_.BufferSubData(gl::kUNIFORM_BUFFER, 0, sizeof(wu), &wu);
     gl_.BindBufferBase(gl::kUNIFORM_BUFFER, 0, worldUbo_);
     gl_.BindVertexArray(emptyVao_);
     gl_.DrawArrays(gl::kTRIANGLES, 0, 3);

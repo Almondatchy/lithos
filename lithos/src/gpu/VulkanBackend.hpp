@@ -27,6 +27,7 @@ public:
 
     bool initSim(uint32_t gridW, uint32_t gridH, uint32_t seed) override;
     bool resize(uint32_t gridW, uint32_t gridH, uint32_t seed, const ClimateParams& climate) override;
+    void setFullWeatherEnabled(bool enabled) override;
     void setWorldBlueprint(const WorldBlueprint* blueprint) override;
     void regenerate(uint32_t seed, const ClimateParams& climate) override;
 

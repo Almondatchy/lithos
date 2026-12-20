@@ -915,6 +915,11 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
                "Toggle crust cross-section drawer (Tab).")) {
         st.toggles.sliceOpen = !st.toggles.sliceOpen;
     }
+    rx -= 34.0f;
+    if (button(r, st, rx, 8.0f, 31.0f, 28.0f, "RIFT", st.toggles.riftLabMode, true, 0.84f,
+               "Toggle minimal Continent & Rift Lab mode (no weather clutter).")) {
+        st.toggles.riftLabMode = !st.toggles.riftLabMode;
+    }
     rx -= 39.0f;
     if (button(r, st, rx, 8.0f, 36.0f, 28.0f, "VITALS", st.toggles.vitalsOpen, true, 0.82f,
                "Toggle Planet Vitals & Deep-Time History charts (V).")) {
@@ -1068,13 +1073,13 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
     ty += 11.0f;
 
     float halfW = (railW - 18.0f) * 0.5f;
-    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "CLOUDS", st.toggles.clouds, true, 0.84f,
-               "Toggle volumetric clouds & ash plumes.")) {
+    if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "STORMS", st.toggles.clouds, true, 0.84f,
+               "Toggle strong convective storm cores (ocean mist removed).")) {
         st.toggles.clouds = !st.toggles.clouds;
     }
-    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "WINDS", st.toggles.windArrows, true, 0.84f,
-               "Toggle animated atmospheric wind vector arrows.")) {
-        st.toggles.windArrows = !st.toggles.windArrows;
+    if (button(r, st, railX + 11.0f + halfW, ty, halfW, 18.0f, "RIFT LAB", st.toggles.riftLabMode, true, 0.78f,
+               "Toggle minimal Continent & Rift Lab simulation mode.")) {
+        st.toggles.riftLabMode = !st.toggles.riftLabMode;
     }
     ty += 20.0f;
     if (button(r, st, railX + 7.0f, ty, halfW, 18.0f, "FAULTS", st.toggles.plateBoundaries, true, 0.84f,
@@ -1265,7 +1270,13 @@ void Hud::buildAndHandle(IHudCanvas& r, float viewW, float viewH, HudState& st,
             r.pushText(sr.x + 5.0f, ly + 2.0f, 1.0f, kText, depthLabels[i]);
         }
 
-        float lx = sr.x + sr.w - 308.0f;
+        // Close (X) button directly on the bottom Cross-Section drawer header
+        if (button(r, st, sr.x + sr.w - 24.0f, sr.y - 20.0f, 18.0f, 18.0f, "X", false, false, 0.90f,
+                   "Close cross-section drawer (Tab to reopen).")) {
+            st.toggles.sliceOpen = false;
+        }
+
+        float lx = sr.x + sr.w - 336.0f;
         if (lx > sr.x + 360.0f) {
             struct Leg { const char* name; HudColor c; };
             Leg legs[5] = {

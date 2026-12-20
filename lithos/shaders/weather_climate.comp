@@ -150,11 +150,11 @@ void main() {
     float pU = imageLoad(inAtmosphere, wrapSphere(gid + ivec2(0, 2), W, H)).z;
     vec2 gradP = vec2(pR - pL, pU - pD);
 
+    // Clean planetary belt pressure (storm-noise clutter trimmed for crisp continental focus)
     float shiftedAbsLat = abs(signedLat - subsolarLat * 0.6);
     float beltPressure = 0.5 - 0.17 * cos(shiftedAbsLat * 6.0);
     float thermalP = -(surfTemp - 10.0) * 0.0028 * (isOcean ? 0.45 : 1.0);
-    float waveP = (stormNoise(uv, u.climate1.z) - 0.5) * 0.14;
-    float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP + waveP - haz.z * 0.28, 0.06, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
+    float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP - haz.z * 0.28, 0.06, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
 
     float targetWindU = -cos(shiftedAbsLat * 3.0) * 0.58;
     float targetWindV = -sin((signedLat - subsolarLat * 0.5) * 6.0) * 0.22;
@@ -189,10 +189,9 @@ void main() {
     moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 
-    float targetLow = clamp(precip * 0.95 + max(0.0, moisture - 0.35) * 0.65 - rainShadow * 0.3 + haz.z * 0.85, 0.0, 1.0);
-    float targetHigh = clamp(smoothstep(0.42, 0.78, stormNoise(uv + vec2(0.19, 0.43), u.climate1.z * 0.7)) * (0.25 + 0.75 * clamp(moisture, 0.0, 1.0)) + convLift * 0.35 + haz.z * 0.65, 0.0, 1.0);
-    vec2 newCloud = mix(cloudAdv, vec2(targetLow, targetHigh), clamp(dtW * 0.38, 0.0, 0.5));
-    newCloud *= mix(1.0, 0.72, smoothstep(1.1, 1.5, absLat));
+    // Grey ocean mist removed — cloud channel stores only intense convective storms/cyclones
+    float stormCore = clamp(haz.z * 0.90 + max(0.0, precip - 0.72) * 1.4, 0.0, 1.0);
+    vec2 newCloud = mix(cloudAdv, vec2(stormCore * 0.45, 0.0), clamp(dtW * 0.45, 0.0, 0.6));
 
     imageStore(outAtmosphere, gid, vec4(newWind.x, newWind.y, pressure, moisture));
     imageStore(outClimate, gid, vec4(surfTemp, precip, climC.z, climC.w));

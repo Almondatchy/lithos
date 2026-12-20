@@ -105,9 +105,38 @@ void main() {
     float deltaBoost = (elev > 0.0 && elev < 0.22 && inflow > 0.25) ? 1.12 : 1.0;
     float runoff = (elev > 0.0) ? clamp((baseSeed + inflow * 0.86 * deltaBoost) * meanderWave, 0.0, 1.5) : 0.0;
     float river = mix(prevH.x, runoff, clamp(dtW * 0.22, 0.0, 0.5));
+
+    // Reclaim hydro.w for persistent lakeDepthKm (zero extra VRAM; supports above & below sea level!)
+    float lakeDepth = prevH.w;
+    bool onContinent = (elev > 0.0 || crust.x >= 12.0);
+    if (onContinent) {
+        float minNb = 1e9;
+        const ivec2 lOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; ++k) {
+            ivec2 nc = wrapSphere(gid + lOff[k], W, H);
+            float nSurf = imageLoad(inCrust, nc).w + imageLoad(inHydro, nc).w;
+            minNb = min(minNb, nSurf);
+        }
+        float evap = 0.015 + 0.065 * smoothstep(0.0, 35.0, clim.x);
+        float supply = (pRate * 0.09 + river * 0.14 + meltwater * 0.12);
+        if (minNb > crust.w + 0.015) {
+            float maxCap = clamp((minNb - crust.w) + 0.05, 0.0, 3.2);
+            float nextL = lakeDepth + (supply - evap) * clamp(dtW * 1.8, 0.02, 0.45);
+            if (nextL > maxCap) {
+                river = clamp(river + (nextL - maxCap) * 1.8, 0.0, 1.5);
+                nextL = maxCap;
+            }
+            lakeDepth = clamp(nextL, 0.0, 3.2);
+        } else {
+            lakeDepth = max(0.0, lakeDepth - max(0.01, evap) * clamp(dtW * 1.4, 0.02, 0.35));
+        }
+    } else {
+        lakeDepth = 0.0;
+    }
+
     float deltaWet = (elev > 0.0 && elev < 0.24 && river > 0.24) ? 0.22 : 0.0;
-    float wetTarget = (elev > 0.0) ? clamp(pRate * 0.62 + river * 0.55 + ((elev < 0.28) ? 0.14 : 0.0) + deltaWet, 0.0, 1.0) : 0.0;
+    float wetTarget = onContinent ? clamp(pRate * 0.62 + river * 0.55 + ((elev > 0.0 && elev < 0.28) ? 0.14 : 0.0) + deltaWet + ((lakeDepth > 0.04) ? 0.38 : 0.0), 0.0, 1.0) : 0.0;
     float wetness = mix(prevH.z, wetTarget, clamp(dtW * 0.28, 0.0, 0.5));
 
-    imageStore(outHydro, gid, vec4(river, pRate, wetness, snowPhase));
+    imageStore(outHydro, gid, vec4(river, pRate, wetness, lakeDepth));
 }

@@ -138,16 +138,22 @@ cmake --build --preset android-lite -j$(nproc)`,
 
 const OPTIMIZATIONS = [
   {
-    stage: 'Cross-System · Gradient Reuse',
-    bottleneck: 'Re-reading raw elevation texels 4× per pixel in weather, hydro, and ocean current passes.',
-    fix: 'Recover topographic gradients directly from cached normalBiome.xyz, sharing precomputed normal & LUT fetches across coupled passes.',
-    impact: 'Up to 3× fewer elevation memory fetches per step',
+    stage: 'Geodesic Mesh · Topology & LUTs',
+    bottleneck: 'Equirectangular polar warping, chaotic South Pole convergence, and stripy geology.',
+    fix: 'Goldberg hex-pentagon dual sphere (12 pentagons + hexagons) with baked neighbor, tangent, area & UV-lookup LUTs.',
+    impact: 'Uniform polar cells with zero pole collapse',
   },
   {
-    stage: 'CPU · Rasterize & Weather',
-    bottleneck: 'Per-pass std::thread spawn/join overhead, trig/sin calls per pixel, redundant prev/curr blends.',
-    fix: 'Persistent worker thread pool, power-of-2 wrapX bitmask, precomputed latitude & noise/dither LUTs, blend skip at alpha >= 0.999.',
-    impact: 'Eliminates thread-creation stalls & heavy per-pixel ALU',
+    stage: 'Hydrology · Priority-Flood Lakes',
+    bottleneck: 'Flat-bottomed basin traps and naive local-minimum lake flooding.',
+    fix: 'Open-ocean BFS mask with exact Barnes Priority-Flood spillways and reusable scratch buffers for persistent lakes.',
+    impact: 'Accurate above/below-sea lakes in <0.3 ms',
+  },
+  {
+    stage: 'Atmosphere · Focused Climate Pass',
+    bottleneck: 'Redundant grey ocean mist, storm-noise pressure clutter, and wind-arrow overhead.',
+    fix: 'Trimmed mist & storm clutter to keep temperature, precipitation, ice sheets, rivers, and lakes at higher continental resolution.',
+    impact: 'Clearer oceans and faster stepping',
   },
   {
     stage: 'OpenGL 4.3 · Compute & Telemetry',
@@ -161,15 +167,10 @@ const OPTIMIZATIONS = [
     fix: 'Hardware 1-tap LINEAR filtering on continuous textures (nearest kept for plate IDs) and active-lens branch guards.',
     impact: 'Up to 4× fewer texture taps per screen pixel',
   },
-  {
-    stage: 'Frame Loop · Visual Cache',
-    bottleneck: 'Unconditional refreshVisualCache() dispatch every 15 frames even while paused or idle.',
-    fix: 'Dirty-flag gating: executes only when simulation steps, brushes sculpt, sea level shifts, or world regenerates.',
-    impact: 'Idle GPU/CPU compute drops to zero',
-  },
 ];
 
 const CONTROLS = [
+  { input: 'RIFT / RIFT LAB', action: 'Toggle focused continent-and-sea rifting & collision verification mode' },
   { input: 'G / FLAT–GLOBE', action: 'Toggle switchable 2D Flat map and analytic 3D Globe view' },
   { input: 'I / RAW–BILIN–AA+BC', action: 'Cycle Interpolation & Anti-Aliasing (Off, Smooth Bilinear, Crisp Bicubic + fwidth AA)' },
   { input: 'V / VITALS', action: 'Toggle Planet Vitals telemetry & deep-time Temp/CO2/Ice/Flora/Magma history charts' },
@@ -180,7 +181,7 @@ const CONTROLS = [
   { input: 'Left-Drag / 1-Finger Drag', action: 'Paint Mountain, Sunken Crust, Volc Arc, Rift Zone, LIP, Rainforest, 26 Biomes, or Slice' },
   { input: 'Shift + Left-Drag', action: 'Invert brush sign or erase blueprint fault boundaries' },
   { input: '1 – 9, 0', action: 'Cross-fade 10 lenses: Relief, Plates, Elev, Temp, Rain, Wind, Crust, Magma, Flora, Curr' },
-  { input: 'Space / Tab / C', action: 'Pause/Resume (Space), toggle Crust Slice (Tab), toggle Climate & Auto CO2 drawer (C)' },
+  { input: 'Space / Tab / X / C', action: 'Pause (Space), Crust Slice off by default (Tab / drawer X button), Climate & CO2 (C)' },
   { input: 'F1 / ? Chips', action: 'Open tabbed Field Guide modal & quick hover/tap tooltips' },
   { input: 'F10', action: 'Open / Close Configuration modal (backend, grid, interp, rivers, hazards)' },
   { input: 'R / F5 / F9', action: 'Regenerate seed / Quick Save / Quick Load v1–v4 cross-backend snapshot' },
@@ -188,52 +189,52 @@ const CONTROLS = [
 
 const NEW_SYSTEMS = [
   {
-    title: 'Archean Cratons & Accretion',
-    tag: 'Natural Evolution · Deep Time',
-    accent: 'text-[#F59E0B]',
-    desc: 'Generated worlds begin with compact domain-warped Archean cratons, curved island-arc splinters, and drowned shelves that naturally weld into larger continents via subduction accretion and deep-basin sediment lithification.',
-  },
-  {
-    title: 'Glaciers, Meanders & Deltas',
-    tag: 'Coupled Erosion & Strata',
-    accent: 'text-[#38BDF8]',
-    desc: 'Differential rock/sediment erodibility, glacial U-valley carving and peripheral moraines, meltwater runoff, low-slope meandering rivers, prograding coastal deltas, and exposed sedimentary rock strata.',
-  },
-  {
-    title: 'Seafloor & Sunken Crust',
-    tag: 'SUNKEN CRUST · 20 Tools',
+    title: 'Geodesic Hex-Pentagon Grid',
+    tag: 'Goldberg Dual · 12 Pentagons',
     accent: 'text-[#06B6D4]',
-    desc: 'Shaded mid-ocean ridge axial valleys, orthogonal transform fractures, abyssal hills, drowned guyot seamounts, and sunken continental granite crust shelves sculptable with the SUNKEN CRUST brush.',
+    desc: 'Dual Goldberg sphere mesh (12 pentagons + hexagons, N = 10·F² + 2) with baked neighbor, tangent, area, and lookup LUTs eliminates South Pole chaos, polar warping, and stripy geology.',
   },
   {
-    title: 'Volcanic Arcs, Rifts & LIPs',
-    tag: 'Full Tectonic Coupling',
+    title: 'Continental Genesis & Collisions',
+    tag: 'Buoyancy · Zero-Loss Heal',
     accent: 'text-[#F59E0B]',
-    desc: 'Paint sustained Volcanic Arcs, active Continental Rift Zones that thin crust and birth proto-ocean basins, and flood-basalt Large Igneous Provinces (LIPs) coupled to sulfur cooling and long-term CO2 cycles.',
+    desc: 'Buoyancy-ordered subduction ensures ocean plates dive beneath continents. Zero-loss plate healing, island-arc/plume genesis (gated away from active rifts), and thickness-checked collisions reliably raise mountain belts.',
   },
   {
-    title: 'Real Earth Plate Polygons',
-    tag: '5 Eras · 700 Ma – 0 Ma',
-    accent: 'text-[#06B6D4]',
-    desc: 'Cryogenian, Pangaea, Cretaceous, Last Glacial Max, and Modern Earth presets pack closed geological plate polygons, era force vectors, stepped continental shelves, fracture seams, and volcanic belts.',
-  },
-  {
-    title: 'Clearer Relief & Crust Map',
-    tag: 'RAW · BILIN · AA+BC (I)',
+    title: 'Priority-Flood Lakes & Salt Pans',
+    tag: 'Above & Below Sea Level',
     accent: 'text-[#38BDF8]',
-    desc: 'Crisp coastline bevels with turquoise shoals, lit undersea ridges/fractures/seamounts, crevassed glaciers, sedimentary bedding bands, azure meandering rivers, and silty delta plumes across 2D & 3D Globe.',
+    desc: 'Open-ocean BFS masking and exact Barnes Priority-Flood spillways drive automatic inland lakes above and below sea level with river inflow, evaporation, overflows, and evaporite salt pans — no new brush required.',
   },
   {
-    title: 'Ocean Gyres & CO2 Vitals',
-    tag: 'CURR Lens (0) · VITALS (V)',
+    title: 'Sea Level & Glacial Rebound',
+    tag: 'Glacio-Eustasy · Isostasy',
     accent: 'text-[#22C55E]',
-    desc: 'Coriolis gyres, coastal upwelling, and silicate-weathering CO2–albedo feedbacks plotted alongside 180-point deep-time Temp/CO2/Ice/Flora/Magma sparklines and all 26 Earth biomes.',
+    desc: 'Integrated land-ice volume automatically shifts global sea level while glacial loads depress lithosphere and slowly rebound viscoelastically — carving lowstand shelf canyons and drowning coastal estuaries.',
   },
   {
-    title: 'Disasters & Field Guide',
-    tag: 'Auto & Manual · F1',
+    title: 'Rift Lab & Headless Suite',
+    tag: 'RIFT Toggle · CTest Verify',
+    accent: 'text-[#F59E0B]',
+    desc: 'Minimal in-app RIFT / RIFT LAB mode isolates continental rifting and mountain collision dynamics, paired with a standalone headless high-res geodesic_verify suite (topology, collisions, rifting, lakes, rebound).',
+  },
+  {
+    title: 'Mist-Free Focused Weather',
+    tag: 'Temp · Rain · Ice · Rivers',
+    accent: 'text-[#06B6D4]',
+    desc: 'Removed hazy grey ocean mist, storm-noise pressure clutter, and wind-arrow noise so temperature, precipitation, ice sheets, rivers, and vivid lakes render sharply at higher continental focus.',
+  },
+  {
+    title: 'Glaciers, Meanders & Seafloor',
+    tag: 'Sunken Granite · 5 Earth Eras',
+    accent: 'text-[#38BDF8]',
+    desc: 'Coupled glacial U-valleys, meandering rivers, coastal deltas, sedimentary bedding, shaded ridges/fractures/seamounts, sunken continental crust, and 5 real Earth plate-polygon eras.',
+  },
+  {
+    title: 'Collapsible Crust Slice',
+    tag: 'Off by Default · X & Persisted',
     accent: 'text-slate-200',
-    desc: 'Volcanic eruptions & ash plumes, fault quakes, tsunamis with coastal shoaling, and spinning cyclones — plus clickable alert banners and a tabbed F1 Field Guide.',
+    desc: 'The bottom side-view cross-section drawer starts hidden so the full planet stays unobstructed. Open via Tab, dismiss anytime with the header X button, and state persists in lithos.cfg (slice_open).',
   },
 ];
 
@@ -301,10 +302,11 @@ export function App() {
               Lithos is a native C++20 simulation built directly on SDL3 with zero external UI or GL-loader dependencies.
               It automatically selects <strong className="text-white">Vulkan</strong>, falls back to{' '}
               <strong className="text-white">OpenGL 4.3 Compute</strong>, or runs on a persistent{' '}
-              <strong className="text-white">CPU thread pool</strong> — featuring primitive Archean cratons that accrete
-              naturally over deep time, coupled glacial erosion, meandering rivers and deltas, sedimentary lithification,
-              shaded seafloor ridges/fractures/seamounts, sunken continental crust, real Earth plate polygons across 5 eras,
-              and Snapshot v4 persistence.
+              <strong className="text-white">CPU thread pool</strong> — backed by a geodesic hex-pentagon Goldberg mesh
+              (12 pentagons + hexagons), buoyancy-ordered continental genesis and mountain collisions, automatic Priority-Flood
+              lakes above and below sea level, glacio-eustatic sea level and viscoelastic rebound, mist-free focused weather,
+              an in-app <strong className="text-white">RIFT LAB</strong> with headless verification tests, and a default-off
+              collapsible Cross-Section drawer.
             </p>
 
             <div className="grid grid-cols-2 gap-px border border-[#1E293B] bg-[#1E293B] sm:grid-cols-4">

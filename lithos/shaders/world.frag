@@ -405,17 +405,20 @@ void main() {
             vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
             lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
         }
+        // Inland lakes (above and below sea level!) & evaporite salt pans stored in hydro.w
+        if (hydro.w > 0.04 && (elev > 0.0 || crust.x >= 12.0)) {
+            float lFrac = smoothstep(0.04, 0.45, hydro.w);
+            vec3 lakeCol = mix(vec3(0.11, 0.42, 0.62), vec3(0.06, 0.24, 0.44), lFrac);
+            lRelief = mix(lRelief, lakeCol * (0.82 + 0.24 * ndl), clamp(0.45 + 0.48 * lFrac, 0.0, 0.94));
+        }
         lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.42 * flicker;
 
+        // Ocean mist removed — render only strong convective storm cores when Clouds toggle is enabled
         if (u.toggles0.y > 0.5) {
-            vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
-            vec2 shCld = texture(texCloudCurr, shadowUV).xy;
-            lRelief *= (1.0 - clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0) * 0.30);
-            float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55 + haz.z * 0.35, 0.0, 0.94);
-            if (cDensity > 0.18) {
-                vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
-                if (flora.z > 0.15) cloudWhite = mix(cloudWhite, vec3(0.38, 0.35, 0.33), clamp(flora.z * 0.65, 0.0, 0.7));
-                lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+            float storm = clamp(haz.z * 0.85 + max(0.0, cloud.x - 0.30) * 1.15, 0.0, 0.72);
+            if (storm > 0.16) {
+                vec3 stormWhite = mix(vec3(0.84, 0.88, 0.92), vec3(0.96, 0.97, 0.99), ndl * 0.6 + 0.4);
+                lRelief = mix(lRelief, stormWhite, smoothstep(0.16, 0.72, storm) * 0.62);
             }
         }
         color += lRelief * u.lensW0.x;
@@ -443,7 +446,11 @@ void main() {
     }
     if (needRain) {
         vec3 lRain = heatmapRain(max(clim.y, hydro.y)) * (0.76 + 0.28 * ndl);
-        if (hydro.w > 0.15) lRain = mix(lRain, vec3(0.84, 0.91, 0.99), smoothstep(0.15, 0.85, hydro.w) * 0.52);
+        float snowPhase = smoothstep(2.5, -2.5, clim.x);
+        if (snowPhase > 0.15) lRain = mix(lRain, vec3(0.84, 0.91, 0.99), smoothstep(0.15, 0.85, snowPhase) * 0.45);
+        if (hydro.w > 0.04 && (elev > 0.0 || crust.x >= 12.0)) {
+            lRain = mix(lRain, vec3(0.10, 0.48, 0.82), smoothstep(0.04, 0.40, hydro.w) * 0.88);
+        }
         if (showRivers && elev > 0.0 && hydro.x > 0.14) {
             lRain = mix(lRain, vec3(0.28, 0.88, 1.0), smoothstep(0.14, 0.62, hydro.x) * 0.85);
         }

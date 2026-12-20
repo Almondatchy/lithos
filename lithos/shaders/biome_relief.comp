@@ -33,8 +33,9 @@ ivec2 wrapSphere(ivec2 p, int W, int H) {
 }
 
 float classifyBiome(float elev, float temp, float precip, float ice,
-                    float riverFlow, float wetness, float absLat) {
+                    float riverFlow, float wetness, float absLat, float lakeDepth, float contThick) {
     float moist = clamp(max(precip, wetness * 0.85) + riverFlow * 0.22, 0.0, 1.0);
+    if (lakeDepth > 0.04 && (elev > 0.0 || contThick >= 12.0)) return 21.0; // Inland Lake (above & below sea level!)
     if (elev < -5.8) return 1.0;
     if (elev < 0.0) {
         if (ice > 0.42 || (temp < -2.2 && absLat > 0.62)) return 4.0;
@@ -84,9 +85,10 @@ void main() {
     float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w - seaLevel;
 
     vec3 n = normalize(vec3(-(eR - eL) * 1.15, -(eU - eD) * 1.15, 1.0));
-    float elev = imageLoad(inCrust, gid).w - seaLevel;
+    vec4 crust = imageLoad(inCrust, gid);
+    float elev = crust.w - seaLevel;
     vec4 clim = imageLoad(inClimate, gid);
     vec4 hydro = imageLoad(inHydro, gid);
     float absLat = abs((float(gid.y) + 0.5) / float(H) - 0.5) * 2.0;
-    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat)));
+    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat, hydro.w, crust.x)));
 }

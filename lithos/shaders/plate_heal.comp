@@ -79,9 +79,11 @@ void main() {
         }
         if (bestCnt >= 4 && bestId != myPid) {
             tc.x = float(bestId);
-            cc.x = mix(cc.x, 0.0, 0.25);
-            cc.y = mix(cc.y, 5.0, 0.35);
-            mc.z = mix(mc.z, 0.04, 0.35);
+            // Zero-loss heal: never strip continental crust when fixing isolated plate-ID speckles!
+            if (cc.x < 8.0) {
+                cc.y = mix(cc.y, 5.2, 0.20);
+                mc.z = mix(mc.z, 0.05, 0.20);
+            }
         }
     }
 

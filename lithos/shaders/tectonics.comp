@@ -101,27 +101,29 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     float dtGeo = u.timeInfo.x * u.climate1.y;
     float sLat = (uv.y - 0.5) * PI;
-    float cosLat = max(0.22, cos(sLat));
+    float cosLat = max(0.32, cos(sLat));
     float invCosLat = 1.0 / cosLat;
-    float poleFade = smoothstep(0.0, 0.055, uv.y) * smoothstep(1.0, 0.945, uv.y);
-    float maxStepUV = 0.85 / float(max(64, H));
+    float poleFade = smoothstep(0.0, 0.10, uv.y) * smoothstep(1.0, 0.90, uv.y);
+    float maxStepUV = 0.72 / float(max(64, H));
 
     vec4 tectC = imageLoad(inTectonic, gid);
     uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
     Plate myPlate = plateBuf.plates[pid];
 
     vec2 vel = myPlate.seedVel.zw;
-    float dispU = clamp(vel.x * dtGeo * 0.25 * invCosLat * poleFade, -maxStepUV * 2.0, maxStepUV * 2.0);
-    float dispV = clamp(vel.y * dtGeo * 0.25 * poleFade, -maxStepUV, maxStepUV);
+    float dispU = clamp(vel.x * dtGeo * 0.24 * invCosLat * poleFade, -maxStepUV * 1.4, maxStepUV * 1.4);
+    float dispV = clamp(vel.y * dtGeo * 0.24 * poleFade, -maxStepUV, maxStepUV);
     vec2 srcUV = wrapSphereUV(vec2(uv.x - dispU, uv.y - dispV));
 
-    vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : imageLoad(inCrust, gid);
+    vec4 curCrust = imageLoad(inCrust, gid);
+    vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : curCrust;
     vec4 mant  = (dtGeo > 1e-6) ? fetchBilinearMantle(srcUV, W, H) : imageLoad(inMantle, gid);
 
-    // Divergence-aware plate ID advection (prevents zebra-striped diverging gaps)
+    // Buoyancy-ordered plate ID advection: buoyant continents ALWAYS override subducting ocean plates!
     ivec2 srcCoord = wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H);
     float srcPidF = imageLoad(inTectonic, srcCoord).x;
     uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
+    vec4 srcCrust = imageLoad(inCrust, srcCoord);
     float newPidF = tectC.x;
     uint newPid = pid;
     bool riftGap = false;
@@ -131,8 +133,15 @@ void main() {
         float bl = length(back);
         vec2 bDir = (bl > 1e-6) ? (back / bl) : vec2(0.0);
         float sepVel = dot(pS.seedVel.zw - myPlate.seedVel.zw, bDir);
+        bool selfCont = (curCrust.x >= 10.0);
+        bool srcCont  = (srcCrust.x >= 10.0);
         if (sepVel < -0.002) {
             riftGap = true;
+        } else if (selfCont && !srcCont) {
+            // Keep buoyant continental crust intact; ocean subducts underneath it!
+            crust = curCrust;
+            newPidF = tectC.x;
+            newPid = pid;
         } else {
             newPidF = srcPidF;
             newPid = srcPid;
@@ -166,9 +175,12 @@ void main() {
             maxDiv = max(maxDiv, -conv);
             maxShear = max(maxShear, shear);
 
-            if (conv > 0.05) {
-                if (pA.phys.x > pB.phys.x + 0.02 || (pA.colorType.w < 0.5 && pB.colorType.w > 0.5)) subductingHere = true;
-                if (pA.colorType.w > 0.5 && pB.colorType.w > 0.5) bothContinental = true;
+            if (conv > 0.04) {
+                float nbCont = imageLoad(inCrust, nb).x;
+                bool aIsCont = (crust.x >= 10.0);
+                bool bIsCont = (nbCont >= 10.0);
+                if (aIsCont && bIsCont) bothContinental = true;
+                else if (!aIsCont && (bIsCont || pA.phys.x > pB.phys.x + 0.02)) subductingHere = true;
             }
         }
     }
@@ -184,13 +196,17 @@ void main() {
         mant.y = mix(mant.y, 0.25 + 0.55 * mant.x, clamp(dtGeo * 0.15, 0.0, 1.0));
 
         if (riftGap) {
-            float heal = clamp(dtGeo * 1.4 + 0.10, 0.05, 0.45);
-            crust.x = mix(crust.x, 0.0, heal * 0.65);
-            crust.y = clamp(mix(crust.y, 5.0, heal), 3.0, 9.5);
-            crust.z = mix(crust.z, 0.02, heal * 0.5);
-            float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
-            crust.w = mix(crust.w, ridgeTarget, heal * 0.42);
-            mant.z = mix(mant.z, 0.02, heal);
+            // Preserve continental crust flanks; only birth young oceanic basalt along thin/oceanic gaps!
+            float heal = clamp(dtGeo * 1.1 + 0.08, 0.04, 0.35);
+            if (crust.x < 14.0) {
+                crust.y = clamp(mix(crust.y, 5.1, heal), 3.2, 9.5);
+                mant.z = mix(mant.z, 0.02, heal);
+                float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
+                crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
+            } else {
+                // Passive margin stretching floor keeps continental blocks intact
+                crust.x = max(14.0, crust.x - heal * 1.6);
+            }
             mant.x = clamp(mant.x + 0.08 * dtGeo, 0.0, 1.2);
             magma = clamp(magma + 0.18 * dtGeo, 0.0, 1.15);
             uplift = mix(uplift, 0.12, 0.2);
@@ -202,28 +218,35 @@ void main() {
 
             if (maxConv > 0.04) {
                 if (bothContinental) {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * 2.2, 0.0, 72.0);
-                    uplift = mix(uplift, clamp(maxConv * 0.6, 0.0, 1.0), 0.35);
+                    // True continent-continent collision builds tall Himalayan-scale mountain belts!
+                    crust.x = clamp(crust.x + maxConv * dtGeo * 3.8, 0.0, 76.0);
+                    uplift = mix(uplift, clamp(maxConv * 0.85, 0.0, 1.35), 0.42);
                     magma = clamp(magma + maxConv * dtGeo * 0.25, 0.0, 1.2);
                 } else if (subductingHere) {
+                    // Ocean plate subducts under continent -> trench + island-arc genesis away from margin
                     crust.w -= maxConv * dtGeo * 0.55;
                     mant.z = max(0.0, mant.z - dtGeo * 0.02);
-                    uplift = mix(uplift, -clamp(maxConv * 0.7, 0.0, 1.0), 0.4);
-                    magma = clamp(magma + maxConv * dtGeo * 0.45, 0.0, 1.2);
+                    uplift = mix(uplift, -clamp(maxConv * 0.72, 0.0, 1.1), 0.4);
+                    magma = clamp(magma + maxConv * dtGeo * 0.52, 0.0, 1.25);
+                    if (magma > 0.55 && crust.x < 16.0) {
+                        crust.x = clamp(crust.x + maxConv * dtGeo * 1.15, 0.0, 28.0);
+                    }
                 } else {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * (1.25 + mant.x * 0.65), 0.0, 68.0);
+                    // Andean arc accretion + continental genesis!
+                    crust.x = clamp(crust.x + maxConv * dtGeo * (1.85 + mant.x * 0.75), 0.0, 72.0);
                     magma = clamp(magma + maxConv * dtGeo * 0.72, 0.0, 1.3);
-                    uplift = mix(uplift, clamp(maxConv * 0.50, 0.0, 1.0), 0.35);
+                    uplift = mix(uplift, clamp(maxConv * 0.58, 0.0, 1.15), 0.38);
                 }
             }
 
             if (maxDiv > 0.04) {
-                if (crust.x > 4.0) crust.x = max(0.0, crust.x - maxDiv * dtGeo * 1.4);
-                else {
-                    crust.y = clamp(mix(crust.y, 4.8, clamp(dtGeo * 1.2, 0.0, 1.0)), 2.5, 10.0);
-                    mant.z *= exp(-dtGeo * 2.5);
+                if (crust.x > 16.0) {
+                    crust.x = max(12.0, crust.x - maxDiv * dtGeo * 0.85);
+                } else if (crust.x < 8.0) {
+                    crust.y = clamp(mix(crust.y, 4.9, clamp(dtGeo * 1.1, 0.0, 1.0)), 2.8, 10.0);
+                    mant.z *= exp(-dtGeo * 2.2);
                 }
-                magma = clamp(magma + maxDiv * dtGeo * 0.65, 0.0, 1.25);
+                magma = clamp(magma + maxDiv * dtGeo * 0.60, 0.0, 1.25);
                 mant.x = clamp(mant.x + maxDiv * dtGeo * 0.16, 0.0, 1.25);
                 uplift = mix(uplift, clamp(maxDiv * 0.2, 0.0, 1.0), 0.25);
             }

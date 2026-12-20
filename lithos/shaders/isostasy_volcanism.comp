@@ -53,33 +53,35 @@ void main() {
     );
 
     if (dtGeo > 1e-6) {
-        float relax = clamp(dtGeo * 0.14, 0.0, 0.15);
+        float relax = clamp(dtGeo * 0.055, 0.0, 0.08);
         crust.x = mix(crust.x, cAvg.x, relax);
         crust.y = mix(crust.y, cAvg.y, relax);
 
-        if (mant.x > 0.65) {
-            float plumeDrive = (mant.x - 0.65) * dtGeo * 0.55;
+        if (mant.x > 0.62) {
+            float plumeDrive = (mant.x - 0.62) * dtGeo * 0.62;
             tect.w = clamp(tect.w + plumeDrive, 0.0, 1.4);
-            crust.x = clamp(crust.x + plumeDrive * 1.4, 0.0, 72.0);
+            crust.x = clamp(crust.x + plumeDrive * 1.9, 0.0, 74.0);
         }
 
         if (crust.z > 2.2) {
             float lithify = min(crust.z - 2.0, dtGeo * 0.14);
             crust.z = max(0.0, crust.z - lithify);
-            crust.x = clamp(crust.x + lithify * 0.85, 0.0, 72.0);
+            crust.x = clamp(crust.x + lithify * 0.85, 0.0, 74.0);
         }
 
         float rhoM = 3.32;
         float rhoC = 2.72;
         float contMask = smoothstep(2.0, 12.0, crust.x);
-        float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.45 + crust.z * 0.48;
+        float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.35 + crust.z * 0.46;
         float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
-        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.75 + tect.w * 0.85;
+        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.80;
         if (tect.z < -0.15 && contMask < 0.4) {
             targetElev += tect.z * 3.2;
+        } else if (tect.z > 0.12 && contMask > 0.45) {
+            targetElev += tect.z * 1.25;
         }
 
-        crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.32, 0.0, 0.35));
+        crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.34, 0.0, 0.38));
         tect.w *= exp(-dtGeo * 0.25);
     }
 

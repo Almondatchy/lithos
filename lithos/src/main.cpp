@@ -550,6 +550,9 @@ int main(int /*argc*/, char** /*argv*/) {
     float prevSeaLevel = hudState.climate.seaLevelOffset;
     bool prevShowRivers = hudState.toggles.showRivers;
     bool prevShowCurrents = hudState.toggles.showCurrents;
+    bool prevSliceOpen = settings.sliceOpen;
+    hudState.toggles.sliceOpen = settings.sliceOpen;
+    float autoSeaLevelShift = 0.0f;
     bool prevAutoCO2 = hudState.climate.autoCO2;
     float prevMouseU = 0.5f;
     float prevMouseV = 0.5f;
@@ -1173,8 +1176,21 @@ int main(int /*argc*/, char** /*argv*/) {
         simU.axialTiltRad = hudState.climate.axialTiltDeg * 3.14159265f / 180.0f;
         simU.solarLuminosity = hudState.climate.solarLuminosity;
         simU.greenhouseCO2 = hudState.climate.greenhouseCO2;
-        simU.seaLevelOffset = hudState.climate.seaLevelOffset;
-        simU.erosionRate = hudState.climate.erosionRate;
+        if (hudState.toggles.sliceOpen != prevSliceOpen) {
+            prevSliceOpen = hudState.toggles.sliceOpen;
+            settings.sliceOpen = prevSliceOpen;
+            saveAppSettings(settings);
+        }
+        // Automatic coupled glacio-eustatic sea level from integrated land-ice volume
+        if (!hudState.toggles.riftLabMode && hudState.vitals.valid) {
+            float targetShift = std::clamp(0.14f - hudState.vitals.landIceFraction * 2.2f, -0.85f, 0.35f);
+            autoSeaLevelShift += (targetShift - autoSeaLevelShift) * 0.04f;
+        } else if (hudState.toggles.riftLabMode) {
+            autoSeaLevelShift = 0.0f;
+        }
+        hudState.vitals.seaLevelShiftKm = autoSeaLevelShift;
+        simU.seaLevelOffset = hudState.climate.seaLevelOffset + autoSeaLevelShift;
+        simU.erosionRate = hudState.toggles.riftLabMode ? 0.15f : hudState.climate.erosionRate;
         simU.tectonicScale = hudState.climate.tectonicScale;
         simU.simTimeSec = simTimeSec;
         simU.frameIndex = frameIndex;

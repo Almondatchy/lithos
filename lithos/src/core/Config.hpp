@@ -102,6 +102,7 @@ struct AppSettings {
     InterpMode interpMode = InterpMode::BicubicAA;
     bool showRivers = true;
     bool showCurrents = false;
+    bool sliceOpen = false;
     uint32_t lastEarthEra = uint32_t(EarthEra::Modern);
     int windowWidth = 1440;
     int windowHeight = 860;

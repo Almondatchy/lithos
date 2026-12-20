@@ -159,6 +159,8 @@ bool loadAppSettings(AppSettings& outSettings) {
             s.showRivers = parseBool(val, s.showRivers);
         } else if (key == "show_currents") {
             s.showCurrents = parseBool(val, s.showCurrents);
+        } else if (key == "slice_open") {
+            s.sliceOpen = parseBool(val, s.sliceOpen);
         } else if (key == "last_earth_era") {
             uint32_t v = static_cast<uint32_t>(std::strtoul(val.c_str(), nullptr, 10));
             if (v < kEarthEraCount) s.lastEarthEra = v;
@@ -204,6 +206,7 @@ bool saveAppSettings(const AppSettings& s) {
       << "interp_mode=" << uint32_t(s.interpMode) << "\n"
       << "show_rivers=" << (s.showRivers ? 1 : 0) << "\n"
       << "show_currents=" << (s.showCurrents ? 1 : 0) << "\n"
+      << "slice_open=" << (s.sliceOpen ? 1 : 0) << "\n"
       << "last_earth_era=" << s.lastEarthEra << "\n"
       << "window_width=" << s.windowWidth << "\n"
       << "window_height=" << s.windowHeight << "\n";

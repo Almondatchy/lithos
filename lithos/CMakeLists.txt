@@ -12,6 +12,7 @@ endif()
 option(LITHOS_FETCH_SDL3 "Download and build SDL3 from source if not installed on the system" OFF)
 option(LITHOS_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer in Debug builds" OFF)
 option(LITHOS_ANDROID_LITE "Build lean CPU-only touch edition for Android" OFF)
+option(LITHOS_BUILD_TESTS "Build standalone headless geodesic verification tests" OFF)
 
 if(ANDROID OR LITHOS_ANDROID_LITE)
     set(_DEFAULT_ENABLE_VULKAN OFF)
@@ -147,6 +148,8 @@ set(LITHOS_SOURCES
     src/core/Snapshot.cpp
     src/core/WorldBlueprint.cpp
     src/core/EarthPresets.cpp
+    src/core/GeodesicMesh.cpp
+    src/core/GeodesicSim.cpp
     src/core/BackendFactory.cpp
     src/cpu/CpuBackend.cpp
     src/ui/Hud.cpp
@@ -250,4 +253,19 @@ if(NOT ANDROID)
     if(LITHOS_ENABLE_VULKAN)
         install(DIRECTORY "${SHADER_OUT_DIR}/" DESTINATION bin/shaders)
     endif()
+endif()
+
+if(LITHOS_BUILD_TESTS AND NOT ANDROID)
+    enable_testing()
+    add_executable(geodesic_verify
+        tests/geodesic_verify.cpp
+        src/core/GeodesicMesh.cpp
+        src/core/GeodesicSim.cpp
+    )
+    target_include_directories(geodesic_verify PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(geodesic_verify PRIVATE m)
+    if(NOT MSVC)
+        target_compile_options(geodesic_verify PRIVATE -Wall -Wextra -Wpedantic -O2)
+    endif()
+    add_test(NAME geodesic_verify COMMAND geodesic_verify)
 endif()

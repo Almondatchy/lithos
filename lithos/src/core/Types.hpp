@@ -303,20 +303,21 @@ struct ClimateParams {
 };
 
 struct LayerToggles {
-    bool clouds = true;
+    bool clouds = false;
     bool windArrows = false;
     bool plateBoundaries = true;
     bool gridLines = false;
-    bool sliceOpen = true;
+    bool sliceOpen = false;
     bool climatePanelOpen = false;
     bool globeView = false;
     bool showRivers = true;
     bool showCurrents = false;
     bool vitalsOpen = false;
+    bool riftLabMode = false;
 };
 
 struct SliceState {
-    bool active = true;
+    bool active = false;
     float startU = 0.22f;
     float startV = 0.42f;
     float endU = 0.62f;
@@ -534,6 +535,9 @@ struct CursorTelemetry {
     float oceanCurrSpeed = 0.0f;
     float sstAnomaly = 0.0f;
     float upwelling = 0.0f;
+    float lakeDepthKm = 0.0f;
+    float evaporite = 0.0f;
+    float reboundRate = 0.0f;
 };
 
 struct PlanetVitals {
@@ -548,6 +552,9 @@ struct PlanetVitals {
     float lipBasaltFrac = 0.02f;
     float co2OutgasRate = 0.0f;
     float silicateWeathering = 0.0f;
+    float lakeFraction = 0.0f;
+    float seaLevelShiftKm = 0.0f;
+    float reboundRate = 0.0f;
 };
 
 struct PlanetHistorySample {

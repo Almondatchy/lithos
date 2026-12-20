@@ -77,18 +77,22 @@ void main() {
     if (dtGeo > 1e-6 && erosionRate > 0.001) {
         float stepE = min(0.18, dtGeo * erosionRate * 0.35);
         if (elev > 0.0) {
-            // Soft sediment erodes faster than crystalline granite; active glaciers incise U-valleys
+            // Crystalline granite mountains resist erosion strongly; soft sediment erodes faster
             float sedFrac = clamp(crust.z / max(0.35, crust.z + crust.x * 0.15), 0.0, 1.0);
-            float erodibility = mix(0.85, 1.55, sedFrac);
-            float hydroCut = slope * (0.35 + precip * 0.80 + river * 0.85) * erodibility;
-            float glacialCut = (ice > 0.28) ? (ice * (0.25 + slope * 0.90)) : 0.0;
-            float cut = (hydroCut + glacialCut) * stepE;
+            float erodibility = mix(0.48, 1.62, sedFrac);
+            float hydroCut = slope * (0.28 + precip * 0.65 + river * 0.80) * erodibility;
+            float glacialCut = (ice > 0.28) ? (ice * (0.20 + slope * 0.82)) : 0.0;
+            // Lowstand shelf canyon incision when glacio-eustatic sea level drops below 0
+            float lowCut = (seaLevel < -0.05 && crust.x >= 4.0 && crust.x <= 22.0 && river > 0.20)
+                         ? (river * abs(seaLevel) * 0.55) : 0.0;
+            float cut = (hydroCut + glacialCut + lowCut) * stepE;
 
-            float sedCut = min(crust.z, cut * 0.78);
+            float sedCut = min(crust.z, cut * 0.80);
             crust.z = max(0.0, crust.z - sedCut);
-            crust.x = max(0.0, crust.x - (cut - sedCut) * 1.15);
-            float isoGlacial = (ice > 0.35) ? (ice * 0.045 * stepE) : 0.0;
-            crust.w = max(-10.5, crust.w - cut * 0.52 - isoGlacial);
+            crust.x = max(0.0, crust.x - (cut - sedCut) * 0.58);
+            // Glacial isostatic depression / rebound approximation
+            float isoGlacial = (ice > 0.35) ? (ice * 0.08 * stepE) : (-0.03 * stepE);
+            crust.w = clamp(crust.w - cut * 0.42 - isoGlacial, -10.5, 9.2);
 
             // Valley/alluvial floodplain aggradation
             if (crust.w < avgN - 0.015 || (elev < 0.65 && slope < 0.30 && river > 0.22)) {

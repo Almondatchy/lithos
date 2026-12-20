@@ -745,26 +745,28 @@ void main() {
     vec2 uv = (vec2(gid) + 0.5) / vec2(float(W), float(H));
     float dtGeo = u.timeInfo.x * u.climate1.y;
     float sLat = (uv.y - 0.5) * PI;
-    float cosLat = max(0.22, cos(sLat));
+    float cosLat = max(0.32, cos(sLat));
     float invCosLat = 1.0 / cosLat;
-    float poleFade = smoothstep(0.0, 0.055, uv.y) * smoothstep(1.0, 0.945, uv.y);
-    float maxStepUV = 0.85 / float(max(64, H));
+    float poleFade = smoothstep(0.0, 0.10, uv.y) * smoothstep(1.0, 0.90, uv.y);
+    float maxStepUV = 0.72 / float(max(64, H));
 
     vec4 tectC = imageLoad(inTectonic, gid);
     uint pid = uint(clamp(round(tectC.x), 0.0, float(u.gridInfo.z - 1u)));
     Plate myPlate = plateBuf.plates[pid];
 
     vec2 vel = myPlate.seedVel.zw;
-    float dispU = clamp(vel.x * dtGeo * 0.25 * invCosLat * poleFade, -maxStepUV * 2.0, maxStepUV * 2.0);
-    float dispV = clamp(vel.y * dtGeo * 0.25 * poleFade, -maxStepUV, maxStepUV);
+    float dispU = clamp(vel.x * dtGeo * 0.24 * invCosLat * poleFade, -maxStepUV * 1.4, maxStepUV * 1.4);
+    float dispV = clamp(vel.y * dtGeo * 0.24 * poleFade, -maxStepUV, maxStepUV);
     vec2 srcUV = wrapSphereUV(vec2(uv.x - dispU, uv.y - dispV));
 
-    vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : imageLoad(inCrust, gid);
+    vec4 curCrust = imageLoad(inCrust, gid);
+    vec4 crust = (dtGeo > 1e-6) ? fetchBilinearCrust(srcUV, W, H) : curCrust;
     vec4 mant  = (dtGeo > 1e-6) ? fetchBilinearMantle(srcUV, W, H) : imageLoad(inMantle, gid);
 
     ivec2 srcCoord = wrapSphere(ivec2(floor(srcUV * vec2(float(W), float(H)))), W, H);
     float srcPidF = imageLoad(inTectonic, srcCoord).x;
     uint srcPid = uint(clamp(round(srcPidF), 0.0, float(u.gridInfo.z - 1u)));
+    vec4 srcCrust = imageLoad(inCrust, srcCoord);
     float newPidF = tectC.x;
     uint newPid = pid;
     bool riftGap = false;
@@ -774,8 +776,14 @@ void main() {
         float bl = length(back);
         vec2 bDir = (bl > 1e-6) ? (back / bl) : vec2(0.0);
         float sepVel = dot(pS.seedVel.zw - myPlate.seedVel.zw, bDir);
+        bool selfCont = (curCrust.x >= 10.0);
+        bool srcCont  = (srcCrust.x >= 10.0);
         if (sepVel < -0.002) {
             riftGap = true;
+        } else if (selfCont && !srcCont) {
+            crust = curCrust;
+            newPidF = tectC.x;
+            newPid = pid;
         } else {
             newPidF = srcPidF;
             newPid = srcPid;
@@ -803,9 +811,12 @@ void main() {
             maxConv = max(maxConv, conv);
             maxDiv = max(maxDiv, -conv);
             maxShear = max(maxShear, shear);
-            if (conv > 0.05) {
-                if (pA.phys.x > pB.phys.x + 0.02 || (pA.colorType.w < 0.5 && pB.colorType.w > 0.5)) subductingHere = true;
-                if (pA.colorType.w > 0.5 && pB.colorType.w > 0.5) bothContinental = true;
+            if (conv > 0.04) {
+                float nbCont = imageLoad(inCrust, nb).x;
+                bool aIsCont = (crust.x >= 10.0);
+                bool bIsCont = (nbCont >= 10.0);
+                if (aIsCont && bIsCont) bothContinental = true;
+                else if (!aIsCont && (bIsCont || pA.phys.x > pB.phys.x + 0.02)) subductingHere = true;
             }
         }
     }
@@ -819,13 +830,15 @@ void main() {
         mant.y = mix(mant.y, 0.25 + 0.55 * mant.x, clamp(dtGeo * 0.15, 0.0, 1.0));
 
         if (riftGap) {
-            float heal = clamp(dtGeo * 1.4 + 0.10, 0.05, 0.45);
-            crust.x = mix(crust.x, 0.0, heal * 0.65);
-            crust.y = clamp(mix(crust.y, 5.0, heal), 3.0, 9.5);
-            crust.z = mix(crust.z, 0.02, heal * 0.5);
-            float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
-            crust.w = mix(crust.w, ridgeTarget, heal * 0.42);
-            mant.z = mix(mant.z, 0.02, heal);
+            float heal = clamp(dtGeo * 1.1 + 0.08, 0.04, 0.35);
+            if (crust.x < 14.0) {
+                crust.y = clamp(mix(crust.y, 5.1, heal), 3.2, 9.5);
+                mant.z = mix(mant.z, 0.02, heal);
+                float ridgeTarget = -2.85 + (crust.y - 5.0) * 0.3;
+                crust.w = mix(crust.w, ridgeTarget, heal * 0.38);
+            } else {
+                crust.x = max(14.0, crust.x - heal * 1.6);
+            }
             mant.x = clamp(mant.x + 0.08 * dtGeo, 0.0, 1.2);
             magma = clamp(magma + 0.18 * dtGeo, 0.0, 1.15);
             uplift = mix(uplift, 0.12, 0.2);
@@ -836,27 +849,31 @@ void main() {
             stress = clamp(stress + (targetStress - stress) * clamp(dtGeo * 2.5, 0.0, 1.0) + maxShear * dtGeo * 0.25, 0.0, 1.4);
             if (maxConv > 0.04) {
                 if (bothContinental) {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * 2.2, 0.0, 72.0);
-                    uplift = mix(uplift, clamp(maxConv * 0.6, 0.0, 1.0), 0.35);
+                    crust.x = clamp(crust.x + maxConv * dtGeo * 3.8, 0.0, 76.0);
+                    uplift = mix(uplift, clamp(maxConv * 0.85, 0.0, 1.35), 0.42);
                     magma = clamp(magma + maxConv * dtGeo * 0.25, 0.0, 1.2);
                 } else if (subductingHere) {
                     crust.w -= maxConv * dtGeo * 0.55;
                     mant.z = max(0.0, mant.z - dtGeo * 0.02);
-                    uplift = mix(uplift, -clamp(maxConv * 0.7, 0.0, 1.0), 0.4);
-                    magma = clamp(magma + maxConv * dtGeo * 0.45, 0.0, 1.2);
+                    uplift = mix(uplift, -clamp(maxConv * 0.72, 0.0, 1.1), 0.4);
+                    magma = clamp(magma + maxConv * dtGeo * 0.52, 0.0, 1.25);
+                    if (magma > 0.55 && crust.x < 16.0) {
+                        crust.x = clamp(crust.x + maxConv * dtGeo * 1.15, 0.0, 28.0);
+                    }
                 } else {
-                    crust.x = clamp(crust.x + maxConv * dtGeo * (1.25 + mant.x * 0.65), 0.0, 68.0);
+                    crust.x = clamp(crust.x + maxConv * dtGeo * (1.85 + mant.x * 0.75), 0.0, 72.0);
                     magma = clamp(magma + maxConv * dtGeo * 0.72, 0.0, 1.3);
-                    uplift = mix(uplift, clamp(maxConv * 0.50, 0.0, 1.0), 0.35);
+                    uplift = mix(uplift, clamp(maxConv * 0.58, 0.0, 1.15), 0.38);
                 }
             }
             if (maxDiv > 0.04) {
-                if (crust.x > 4.0) crust.x = max(0.0, crust.x - maxDiv * dtGeo * 1.4);
-                else {
-                    crust.y = clamp(mix(crust.y, 4.8, clamp(dtGeo * 1.2, 0.0, 1.0)), 2.5, 10.0);
-                    mant.z *= exp(-dtGeo * 2.5);
+                if (crust.x > 16.0) {
+                    crust.x = max(12.0, crust.x - maxDiv * dtGeo * 0.85);
+                } else if (crust.x < 8.0) {
+                    crust.y = clamp(mix(crust.y, 4.9, clamp(dtGeo * 1.1, 0.0, 1.0)), 2.8, 10.0);
+                    mant.z *= exp(-dtGeo * 2.2);
                 }
-                magma = clamp(magma + maxDiv * dtGeo * 0.65, 0.0, 1.25);
+                magma = clamp(magma + maxDiv * dtGeo * 0.60, 0.0, 1.25);
                 mant.x = clamp(mant.x + maxDiv * dtGeo * 0.16, 0.0, 1.25);
                 uplift = mix(uplift, clamp(maxDiv * 0.2, 0.0, 1.0), 0.25);
             }
@@ -960,9 +977,10 @@ void main() {
         }
         if (bestCnt >= 4 && bestId != myPid) {
             tc.x = float(bestId);
-            cc.x = mix(cc.x, 0.0, 0.25);
-            cc.y = mix(cc.y, 5.0, 0.35);
-            mc.z = mix(mc.z, 0.04, 0.35);
+            if (cc.x < 8.0) {
+                cc.y = mix(cc.y, 5.2, 0.20);
+                mc.z = mix(mc.z, 0.05, 0.20);
+            }
         }
     }
 
@@ -1025,31 +1043,32 @@ void main() {
     );
 
     if (dtGeo > 1e-6) {
-        float relax = clamp(dtGeo * 0.14, 0.0, 0.15);
+        float relax = clamp(dtGeo * 0.055, 0.0, 0.08);
         crust.x = mix(crust.x, cAvg.x, relax);
         crust.y = mix(crust.y, cAvg.y, relax);
 
-        if (mant.x > 0.65) {
-            float plumeDrive = (mant.x - 0.65) * dtGeo * 0.55;
+        if (mant.x > 0.62) {
+            float plumeDrive = (mant.x - 0.62) * dtGeo * 0.62;
             tect.w = clamp(tect.w + plumeDrive, 0.0, 1.4);
-            crust.x = clamp(crust.x + plumeDrive * 1.4, 0.0, 72.0);
+            crust.x = clamp(crust.x + plumeDrive * 1.9, 0.0, 74.0);
         }
 
         if (crust.z > 2.2) {
             float lithify = min(crust.z - 2.0, dtGeo * 0.14);
             crust.z = max(0.0, crust.z - lithify);
-            crust.x = clamp(crust.x + lithify * 0.85, 0.0, 72.0);
+            crust.x = clamp(crust.x + lithify * 0.85, 0.0, 74.0);
         }
 
         float rhoM = 3.32;
         float rhoC = 2.72;
         float contMask = smoothstep(2.0, 12.0, crust.x);
-        float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.45 + crust.z * 0.48;
+        float cElev = (crust.x * (rhoM - rhoC) / rhoM) - 4.35 + crust.z * 0.46;
         float oElev = -4.2 + (1.0 - mant.z) * 2.0 + (crust.y - 6.5) * 0.35 + crust.z * 0.22;
-        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.75 + tect.w * 0.85;
+        float targetElev = mix(oElev, cElev, contMask) + (mant.x - 0.35) * 0.72 + tect.w * 0.80;
         if (tect.z < -0.15 && contMask < 0.4) targetElev += tect.z * 3.2;
+        else if (tect.z > 0.12 && contMask > 0.45) targetElev += tect.z * 1.25;
 
-        crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.32, 0.0, 0.35));
+        crust.w = mix(crust.w, clamp(targetElev, -10.8, 9.2), clamp(dtGeo * 0.34, 0.0, 0.38));
         tect.w *= exp(-dtGeo * 0.25);
     }
 
@@ -1475,8 +1494,7 @@ void main() {
     float shiftedAbsLat = abs(signedLat - subsolarLat * 0.6);
     float beltPressure = 0.5 - 0.17 * cos(shiftedAbsLat * 6.0);
     float thermalP = -(surfTemp - 10.0) * 0.0028 * (isOcean ? 0.45 : 1.0);
-    float waveP = (stormNoise(uv, u.climate1.z) - 0.5) * 0.14;
-    float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP + waveP - haz.z * 0.28, 0.06, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
+    float pressure = mix(atmoAdv.z, clamp(beltPressure + thermalP - haz.z * 0.28, 0.06, 0.9), clamp(dtW * 0.35, 0.0, 0.5));
 
     float targetWindU = -cos(shiftedAbsLat * 3.0) * 0.58;
     float targetWindV = -sin((signedLat - subsolarLat * 0.5) * 6.0) * 0.22;
@@ -1511,10 +1529,8 @@ void main() {
     moisture = clamp(moisture - precipRate * dtW * 0.28, 0.02, 1.4);
     float precip = mix(climC.y, precipRate, clamp(dtW * 0.45, 0.0, 0.6));
 
-    float targetLow = clamp(precip * 0.95 + max(0.0, moisture - 0.35) * 0.65 - rainShadow * 0.3 + haz.z * 0.85, 0.0, 1.0);
-    float targetHigh = clamp(smoothstep(0.42, 0.78, stormNoise(uv + vec2(0.19, 0.43), u.climate1.z * 0.7)) * (0.25 + 0.75 * clamp(moisture, 0.0, 1.0)) + convLift * 0.35 + haz.z * 0.65, 0.0, 1.0);
-    vec2 newCloud = mix(cloudAdv, vec2(targetLow, targetHigh), clamp(dtW * 0.38, 0.0, 0.5));
-    newCloud *= mix(1.0, 0.72, smoothstep(1.1, 1.5, absLat));
+    float stormCore = clamp(haz.z * 0.90 + max(0.0, precip - 0.72) * 1.4, 0.0, 1.0);
+    vec2 newCloud = mix(cloudAdv, vec2(stormCore * 0.45, 0.0), clamp(dtW * 0.45, 0.0, 0.6));
 
     imageStore(outAtmosphere, gid, vec4(newWind.x, newWind.y, pressure, moisture));
     imageStore(outClimate, gid, vec4(surfTemp, precip, climC.z, climC.w));
@@ -1597,16 +1613,18 @@ void main() {
         float stepE = min(0.18, dtGeo * erosionRate * 0.35);
         if (elev > 0.0) {
             float sedFrac = clamp(crust.z / max(0.35, crust.z + crust.x * 0.15), 0.0, 1.0);
-            float erodibility = mix(0.85, 1.55, sedFrac);
-            float hydroCut = slope * (0.35 + precip * 0.80 + river * 0.85) * erodibility;
-            float glacialCut = (ice > 0.28) ? (ice * (0.25 + slope * 0.90)) : 0.0;
-            float cut = (hydroCut + glacialCut) * stepE;
+            float erodibility = mix(0.48, 1.62, sedFrac);
+            float hydroCut = slope * (0.28 + precip * 0.65 + river * 0.80) * erodibility;
+            float glacialCut = (ice > 0.28) ? (ice * (0.20 + slope * 0.82)) : 0.0;
+            float lowCut = (seaLevel < -0.05 && crust.x >= 4.0 && crust.x <= 22.0 && river > 0.20)
+                         ? (river * abs(seaLevel) * 0.55) : 0.0;
+            float cut = (hydroCut + glacialCut + lowCut) * stepE;
 
-            float sedCut = min(crust.z, cut * 0.78);
+            float sedCut = min(crust.z, cut * 0.80);
             crust.z = max(0.0, crust.z - sedCut);
-            crust.x = max(0.0, crust.x - (cut - sedCut) * 1.15);
-            float isoGlacial = (ice > 0.35) ? (ice * 0.045 * stepE) : 0.0;
-            crust.w = max(-10.5, crust.w - cut * 0.52 - isoGlacial);
+            crust.x = max(0.0, crust.x - (cut - sedCut) * 0.58);
+            float isoGlacial = (ice > 0.35) ? (ice * 0.08 * stepE) : (-0.03 * stepE);
+            crust.w = clamp(crust.w - cut * 0.42 - isoGlacial, -10.5, 9.2);
 
             if (crust.w < avgN - 0.015 || (elev < 0.65 && slope < 0.30 && river > 0.22)) {
                 float basinDiff = max(0.0, avgN - crust.w);
@@ -1936,11 +1954,39 @@ void main() {
     float deltaBoost = (elev > 0.0 && elev < 0.22 && inflow > 0.25) ? 1.12 : 1.0;
     float runoff = (elev > 0.0) ? clamp((baseSeed + inflow * 0.86 * deltaBoost) * meanderWave, 0.0, 1.5) : 0.0;
     float river = mix(prevH.x, runoff, clamp(dtW * 0.22, 0.0, 0.5));
+
+    float lakeDepth = prevH.w;
+    bool onContinent = (elev > 0.0 || crust.x >= 12.0);
+    if (onContinent) {
+        float minNb = 1e9;
+        const ivec2 lOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int k = 0; k < 4; ++k) {
+            ivec2 nc = wrapSphere(gid + lOff[k], W, H);
+            float nSurf = imageLoad(inCrust, nc).w + imageLoad(inHydro, nc).w;
+            minNb = min(minNb, nSurf);
+        }
+        float evap = 0.015 + 0.065 * smoothstep(0.0, 35.0, clim.x);
+        float supply = (pRate * 0.09 + river * 0.14 + meltwater * 0.12);
+        if (minNb > crust.w + 0.015) {
+            float maxCap = clamp((minNb - crust.w) + 0.05, 0.0, 3.2);
+            float nextL = lakeDepth + (supply - evap) * clamp(dtW * 1.8, 0.02, 0.45);
+            if (nextL > maxCap) {
+                river = clamp(river + (nextL - maxCap) * 1.8, 0.0, 1.5);
+                nextL = maxCap;
+            }
+            lakeDepth = clamp(nextL, 0.0, 3.2);
+        } else {
+            lakeDepth = max(0.0, lakeDepth - max(0.01, evap) * clamp(dtW * 1.4, 0.02, 0.35));
+        }
+    } else {
+        lakeDepth = 0.0;
+    }
+
     float deltaWet = (elev > 0.0 && elev < 0.24 && river > 0.24) ? 0.22 : 0.0;
-    float wetTarget = (elev > 0.0) ? clamp(pRate * 0.62 + river * 0.55 + ((elev < 0.28) ? 0.14 : 0.0) + deltaWet, 0.0, 1.0) : 0.0;
+    float wetTarget = onContinent ? clamp(pRate * 0.62 + river * 0.55 + ((elev > 0.0 && elev < 0.28) ? 0.14 : 0.0) + deltaWet + ((lakeDepth > 0.04) ? 0.38 : 0.0), 0.0, 1.0) : 0.0;
     float wetness = mix(prevH.z, wetTarget, clamp(dtW * 0.28, 0.0, 0.5));
 
-    imageStore(outHydro, gid, vec4(river, pRate, wetness, snowPhase));
+    imageStore(outHydro, gid, vec4(river, pRate, wetness, lakeDepth));
 }
 )GLSL";
 
@@ -2244,8 +2290,9 @@ ivec2 wrapSphere(ivec2 p, int W, int H) {
 }
 
 float classifyBiome(float elev, float temp, float precip, float ice,
-                    float riverFlow, float wetness, float absLat) {
+                    float riverFlow, float wetness, float absLat, float lakeDepth, float contThick) {
     float moist = clamp(max(precip, wetness * 0.85) + riverFlow * 0.22, 0.0, 1.0);
+    if (lakeDepth > 0.04 && (elev > 0.0 || contThick >= 12.0)) return 21.0;
     if (elev < -5.8) return 1.0;
     if (elev < 0.0) {
         if (ice > 0.42 || (temp < -2.2 && absLat > 0.62)) return 4.0;
@@ -2295,11 +2342,12 @@ void main() {
     float eU = imageLoad(inCrust, wrapSphere(gid + ivec2(0, 1), W, H)).w - seaLevel;
 
     vec3 n = normalize(vec3(-(eR - eL) * 1.15, -(eU - eD) * 1.15, 1.0));
-    float elev = imageLoad(inCrust, gid).w - seaLevel;
+    vec4 crust = imageLoad(inCrust, gid);
+    float elev = crust.w - seaLevel;
     vec4 clim = imageLoad(inClimate, gid);
     vec4 hydro = texelFetch(texHydro, gid, 0);
     float absLat = abs((float(gid.y) + 0.5) / float(H) - 0.5) * 2.0;
-    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat)));
+    imageStore(outNormalBiome, gid, vec4(n.x, n.y, n.z, classifyBiome(elev, clim.x, clim.y, clim.z, hydro.x, hydro.z, absLat, hydro.w, crust.x)));
 }
 )GLSL";
 
@@ -2790,17 +2838,18 @@ void main() {
             vec3 halfVec = normalize(sunDir + vec3(0.0, 0.0, 1.0));
             lRelief += vec3(0.18, 0.25, 0.30) * pow(max(dot(normal, halfVec), 0.0), 32.0) * (1.0 - clim.z);
         }
+        if (hydro.w > 0.04 && (elev > 0.0 || crust.x >= 12.0)) {
+            float lFrac = smoothstep(0.04, 0.45, hydro.w);
+            vec3 lakeCol = mix(vec3(0.11, 0.42, 0.62), vec3(0.06, 0.24, 0.44), lFrac);
+            lRelief = mix(lRelief, lakeCol * (0.82 + 0.24 * ndl), clamp(0.45 + 0.48 * lFrac, 0.0, 0.94));
+        }
         lRelief += lavaCol * smoothstep(0.32, 1.0, tectS.w) * 0.42 * flicker;
 
         if (u.toggles0.y > 0.5) {
-            vec2 shadowUV = vec2(fract(uv.x - 0.004 + 1.0), clamp(uv.y - 0.004, 0.001, 0.999));
-            vec2 shCld = texture(texCloudCurr, shadowUV).xy;
-            lRelief *= (1.0 - clamp(shCld.x * 0.72 + shCld.y * 0.42, 0.0, 1.0) * 0.30);
-            float cDensity = clamp(cloud.x * 0.76 + cloud.y * 0.55 + haz.z * 0.35, 0.0, 0.94);
-            if (cDensity > 0.18) {
-                vec3 cloudWhite = mix(vec3(0.79, 0.84, 0.90), vec3(0.953, 0.969, 0.984), ndl * 0.65 + 0.35);
-                if (flora.z > 0.15) cloudWhite = mix(cloudWhite, vec3(0.38, 0.35, 0.33), clamp(flora.z * 0.65, 0.0, 0.7));
-                lRelief = mix(lRelief, cloudWhite, smoothstep(0.18, 0.92, cDensity) * 0.74);
+            float storm = clamp(haz.z * 0.85 + max(0.0, cloud.x - 0.30) * 1.15, 0.0, 0.72);
+            if (storm > 0.16) {
+                vec3 stormWhite = mix(vec3(0.84, 0.88, 0.92), vec3(0.96, 0.97, 0.99), ndl * 0.6 + 0.4);
+                lRelief = mix(lRelief, stormWhite, smoothstep(0.16, 0.72, storm) * 0.62);
             }
         }
         color += lRelief * u.lensW0.x;
@@ -2828,7 +2877,11 @@ void main() {
     }
     if (needRain) {
         vec3 lRain = heatmapRain(max(clim.y, hydro.y)) * (0.76 + 0.28 * ndl);
-        if (hydro.w > 0.15) lRain = mix(lRain, vec3(0.84, 0.91, 0.99), smoothstep(0.15, 0.85, hydro.w) * 0.52);
+        float snowPhase = smoothstep(2.5, -2.5, clim.x);
+        if (snowPhase > 0.15) lRain = mix(lRain, vec3(0.84, 0.91, 0.99), smoothstep(0.15, 0.85, snowPhase) * 0.45);
+        if (hydro.w > 0.04 && (elev > 0.0 || crust.x >= 12.0)) {
+            lRain = mix(lRain, vec3(0.10, 0.48, 0.82), smoothstep(0.04, 0.40, hydro.w) * 0.88);
+        }
         if (showRivers && elev > 0.0 && hydro.x > 0.14) {
             lRain = mix(lRain, vec3(0.28, 0.88, 1.0), smoothstep(0.14, 0.62, hydro.x) * 0.85);
         }

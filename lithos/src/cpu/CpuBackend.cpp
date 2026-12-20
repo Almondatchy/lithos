@@ -1633,6 +1633,26 @@ void CpuBackend::stepGeoPass(const SimUniforms& u) {
         ov = clampf(0.5f - lat / kPi, 0.0005f, 0.9995f);
     };
 
+    auto plateSeedVec3Cpu = [](const GpuPlate& pl) -> Vec3f {
+        float lon = (pl.seedU - 0.5f) * 2.0f * kPi;
+        float lat = (0.5f - pl.seedV) * kPi;
+        float cl = std::cos(lat);
+        return v3(cl * std::sin(lon), std::sin(lat), cl * std::cos(lon));
+    };
+    auto findNearestPlateSeedCpu = [&](Vec3f p3, uint32_t numPlates) -> uint32_t {
+        uint32_t bestId = 0;
+        float bestDot = -2.0f;
+        for (uint32_t k = 0; k < numPlates; ++k) {
+            Vec3f s3 = plateSeedVec3Cpu(plates_[k]);
+            float d = dot3(p3, s3) + 0.035f * std::sin(p3.x * 6.0f + p3.y * 4.0f + float(k * 7u));
+            if (d > bestDot) {
+                bestDot = d;
+                bestId = k;
+            }
+        }
+        return bestId;
+    };
+
     // Stage 1 + 1B: CFL-substepped continuous RK2 advection + monotonic Catmull-Rom + 3x3 Plate-ID Heal
     const float subDt = plan.subDtGeo * u.tectonicScale;
     for (uint32_t sub = 0; sub < plan.substeps; ++sub) {
@@ -1693,25 +1713,38 @@ void CpuBackend::stepGeoPass(const SimUniforms& u) {
                             }
                             justSplit = true;
                         }
-                        if (!justSplit && advect && srcPid != pid) {
-                            Vec3f back = sub3(pSrc, p3);
-                            float bl = std::sqrt(dot3(back, back));
-                            Vec3f bDir = (bl > 1e-6f) ? mul3(back, 1.0f / bl) : v3(0.0f, 0.0f, 0.0f);
-                            Vec3f vSrc = cross3(omegas[srcPid], p3);
-                            float sepVel = dot3(sub3(vSrc, vSelf), bDir);
-                            bool selfCont = (curC.x >= 10.0f);
-                            bool srcCont  = (crust.x >= 10.0f);
-                            if (sepVel > 0.0005f) {
-                                newPidF = tC.x;
-                                newPid = pid;
-                            } else if (selfCont && !srcCont) {
-                                crust = curC;
-                                mant = curM;
-                                newPidF = tC.x;
-                                newPid = pid;
-                            } else {
-                                newPidF = srcPidF;
+                        if (!justSplit && advect) {
+                            bool curCont = (curC.x >= 10.0f);
+                            bool srcCont = (crust.x >= 10.0f);
+                            if (srcCont && !curCont) {
+                                // Buoyant continental crust advancing into ocean: continent overrides oceanic lithosphere
                                 newPid = srcPid;
+                                newPidF = srcPidF;
+                            } else if (curCont && srcCont && srcPid != pid) {
+                                // Continent-continent collision suture: assign based on proximity to respective plate seeds
+                                Vec3f sSelf = plateSeedVec3Cpu(plates_[pid]);
+                                Vec3f sSrc  = plateSeedVec3Cpu(plates_[srcPid]);
+                                if (dot3(p3, sSrc) > dot3(p3, sSelf)) {
+                                    newPid = srcPid;
+                                    newPidF = srcPidF;
+                                } else {
+                                    newPid = pid;
+                                    newPidF = tC.x;
+                                }
+                            } else if (curCont && !srcCont) {
+                                // Trailing continental margin vacated into oceanic rift: assign to closest drifting plate seed
+                                uint32_t bestPid = findNearestPlateSeedCpu(p3, numPlates_);
+                                newPid = bestPid;
+                                newPidF = float(bestPid);
+                            } else if (srcCont) {
+                                // Interior of drifting continent: carries plate ID with it!
+                                newPid = srcPid;
+                                newPidF = srcPidF;
+                            } else {
+                                // Oceanic lithosphere: tracks the drifting 3D Euler plate seeds
+                                uint32_t bestPid = findNearestPlateSeedCpu(p3, numPlates_);
+                                newPid = bestPid;
+                                newPidF = float(bestPid);
                             }
                         }
 

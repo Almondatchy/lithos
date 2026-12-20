@@ -847,6 +847,27 @@ vec2 sphereToUV(vec3 p) {
     return vec2(u, v);
 }
 
+vec3 plateSeedVec3(Plate pl) {
+    float lon = (pl.seedVel.x - 0.5) * 2.0 * PI;
+    float lat = (0.5 - pl.seedVel.y) * PI;
+    float cl = cos(lat);
+    return vec3(cl * sin(lon), sin(lat), cl * cos(lon));
+}
+
+uint findNearestPlateSeed(vec3 p3, uint numPlates) {
+    uint bestId = 0u;
+    float bestDot = -2.0;
+    for (uint k = 0u; k < numPlates; ++k) {
+        vec3 s3 = plateSeedVec3(plateBuf.plates[k]);
+        float d = dot(p3, s3) + 0.035 * sin(p3.x * 6.0 + p3.y * 4.0 + float(k * 7u));
+        if (d > bestDot) {
+            bestDot = d;
+            bestId = k;
+        }
+    }
+    return bestId;
+}
+
 vec3 plateOmega(Plate pl) {
     float lon = (pl.seedVel.x - 0.5) * 2.0 * PI;
     float lat = (0.5 - pl.seedVel.y) * PI;
@@ -926,26 +947,38 @@ void main() {
         }
         justSplit = true;
     }
-    if (!justSplit && advect && srcPid != pid) {
-        Plate pS = plateBuf.plates[srcPid];
-        vec3 back = pSrc - p3;
-        float bl = length(back);
-        vec3 bDir = (bl > 1e-6) ? (back / bl) : vec3(0.0);
-        vec3 vSrc = cross(plateOmega(pS), p3);
-        float sepVel = dot(vSrc - vSelf, bDir);
-        bool selfCont = (curCrust.x >= 10.0);
-        bool srcCont  = (crust.x >= 10.0);
-        if (sepVel > 0.0005) {
-            newPidF = tectC.x;
-            newPid = pid;
-        } else if (selfCont && !srcCont) {
-            crust = curCrust;
-            mant = curMant;
-            newPidF = tectC.x;
-            newPid = pid;
-        } else {
-            newPidF = srcPidF;
+    if (!justSplit && advect) {
+        bool curCont = (curCrust.x >= 10.0);
+        bool srcCont = (crust.x >= 10.0);
+        if (srcCont && !curCont) {
+            // Buoyant continental crust advancing into ocean: continent overrides oceanic lithosphere
             newPid = srcPid;
+            newPidF = srcPidF;
+        } else if (curCont && srcCont && srcPid != pid) {
+            // Continent-continent collision suture: assign based on proximity to respective plate seeds
+            vec3 sSelf = plateSeedVec3(plateBuf.plates[pid]);
+            vec3 sSrc  = plateSeedVec3(plateBuf.plates[srcPid]);
+            if (dot(p3, sSrc) > dot(p3, sSelf)) {
+                newPid = srcPid;
+                newPidF = srcPidF;
+            } else {
+                newPid = pid;
+                newPidF = tectC.x;
+            }
+        } else if (curCont && !srcCont) {
+            // Trailing continental margin vacated into oceanic rift: assign to closest drifting plate seed
+            uint bestPid = findNearestPlateSeed(p3, u.gridInfo.z);
+            newPid = bestPid;
+            newPidF = float(bestPid);
+        } else if (srcCont) {
+            // Interior of drifting continent: carries plate ID with it!
+            newPid = srcPid;
+            newPidF = srcPidF;
+        } else {
+            // Oceanic lithosphere: tracks the drifting 3D Euler plate seeds
+            uint bestPid = findNearestPlateSeed(p3, u.gridInfo.z);
+            newPid = bestPid;
+            newPidF = float(bestPid);
         }
     }
     Plate pA = plateBuf.plates[newPid];

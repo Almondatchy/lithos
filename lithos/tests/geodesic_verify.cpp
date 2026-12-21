@@ -2,6 +2,18 @@
 #include "core/GeodesicSim.hpp"
 
 #include <cassert>
+#include <cstdlib>
+
+// The Release build defines NDEBUG, which compiles the standard assert() out and
+// makes every [PASS] line unconditional. Use a check that is always active.
+#undef assert
+#define assert(cond)                                                              \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);\
+            std::exit(1);                                                         \
+        }                                                                         \
+    } while (0)
 #include <cmath>
 #include <cstdio>
 

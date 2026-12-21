@@ -112,6 +112,7 @@ private:
     void updateOpenOceanMask(float seaLevel);
     void trySplitPlate(float dtGeo);
     void stepTectonics(float dtGeo, float tectScale);
+    void advectTectonicsSubstep(float dtGeo, float dt, float spacing);
     void stepIsostasyAndRebound(float dtGeo, float seaLevel, bool riftLabOnly);
     void stepClimateAndHydro(float dtGeo, const ClimateParams& climate, bool riftLabOnly);
     void stepLakesAndEvaporites(float dtGeo, float seaLevel);

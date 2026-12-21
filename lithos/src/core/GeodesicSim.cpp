@@ -630,6 +630,29 @@ void GeodesicSim::stepTectonics(float dtGeo, float tectScale) {
         }
     }
 
+    // CFL substepping: a single semi-Lagrangian step must not move plates more than
+    // a quarter cell, otherwise the back-trace skips neighbours and smears continents.
+    int nSub = 1;
+    if (dt > 1e-6f) {
+        float maxSpeed = 0.0f;
+        for (uint32_t i = 0; i < N; ++i) {
+            Vec3d v = crossG(plates_[curr_[i].plateId].omega, mesh_.pos(i));
+            maxSpeed = std::max(maxSpeed, std::sqrt(dotG(v, v)));
+        }
+        const float travelPerStep = maxSpeed * dt;
+        const float limit = std::max(1e-6f, spacing * 0.25f);
+        nSub = std::clamp(static_cast<int>(std::ceil(travelPerStep / limit)), 1, 8);
+    }
+    const float dtSub = dt / float(nSub);
+    const float dtGeoSub = dtGeo / float(nSub);
+    for (int s = 0; s < nSub; ++s) {
+        advectTectonicsSubstep(dtGeoSub, dtSub, spacing);
+    }
+}
+
+void GeodesicSim::advectTectonicsSubstep(float dtGeo, float dt, float spacing) {
+    const uint32_t N = mesh_.cellCount();
+
     // Stage 1: Semi-Lagrangian spherical advection with BUOYANCY-ORDERED override!
     // Buoyant continental crust ALWAYS overrides dense oceanic crust — NO MORE COLLAPSE!
     for (uint32_t i = 0; i < N; ++i) {

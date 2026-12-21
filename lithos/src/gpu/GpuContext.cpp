@@ -363,7 +363,21 @@ bool GpuContext::uploadBuffer(SDL_GPUBuffer* dst, const void* data, uint32_t byt
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!cmd) {
+        std::fprintf(stderr, "[Lithos] SDL_AcquireGPUCommandBuffer failed (buffer upload %u B): %s\n",
+                     byteSize, SDL_GetError());
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return false;
+    }
+
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+    if (!copy) {
+        std::fprintf(stderr, "[Lithos] SDL_BeginGPUCopyPass failed (buffer upload %u B): %s\n",
+                     byteSize, SDL_GetError());
+        SDL_SubmitGPUCommandBuffer(cmd);
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return false;
+    }
 
     SDL_GPUTransferBufferLocation src{};
     src.transfer_buffer = tb;
@@ -382,6 +396,7 @@ bool GpuContext::uploadBuffer(SDL_GPUBuffer* dst, const void* data, uint32_t byt
 }
 
 bool GpuContext::uploadTexture2D(SDL_GPUTexture* dst, uint32_t w, uint32_t h, uint32_t bytesPerPixel, const void* data) const {
+    if (!dst || !data || w == 0 || h == 0 || bytesPerPixel == 0) return false;
     uint32_t byteSize = w * h * bytesPerPixel;
     SDL_GPUTransferBuffer* tb = createTransferBuffer(byteSize, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD);
     if (!tb) return false;
@@ -395,7 +410,21 @@ bool GpuContext::uploadTexture2D(SDL_GPUTexture* dst, uint32_t w, uint32_t h, ui
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!cmd) {
+        std::fprintf(stderr, "[Lithos] SDL_AcquireGPUCommandBuffer failed (texture upload %ux%u): %s\n",
+                     w, h, SDL_GetError());
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return false;
+    }
+
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+    if (!copy) {
+        std::fprintf(stderr, "[Lithos] SDL_BeginGPUCopyPass failed (texture upload %ux%u): %s\n",
+                     w, h, SDL_GetError());
+        SDL_SubmitGPUCommandBuffer(cmd);
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return false;
+    }
 
     SDL_GPUTextureTransferInfo src{};
     src.transfer_buffer = tb;

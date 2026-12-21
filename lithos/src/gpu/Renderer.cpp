@@ -264,6 +264,7 @@ void Renderer::uploadHudVertices(SDL_GPUCommandBuffer* cmd) {
     SDL_UnmapGPUTransferBuffer(dev, hudTB_);
 
     SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+    if (!copy) { SDL_SubmitGPUCommandBuffer(cmd); return; }
     SDL_GPUTransferBufferLocation src{ hudTB_, 0 };
     SDL_GPUBufferRegion dst{ hudVbo_, 0, byteSize };
     SDL_UploadToGPUBuffer(copy, &src, &dst, true);
@@ -298,6 +299,7 @@ void Renderer::renderFrame(
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
     SDL_GPURenderPass* rpass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nullptr);
+    if (!rpass) { SDL_SubmitGPUCommandBuffer(cmd); return; }
 
     // ------------------------------------------------------------------
     // Layer A & B: Fullscreen wraparound world map + relief + clouds + decals
@@ -387,6 +389,7 @@ void Renderer::renderHudOnly() {
     colorTarget.store_op = SDL_GPU_STOREOP_STORE;
 
     SDL_GPURenderPass* rpass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nullptr);
+    if (!rpass) { SDL_SubmitGPUCommandBuffer(cmd); return; }
 
     if (!hudVerts_.empty()) {
         HudUniforms hudU{ float(swapW), float(swapH), 0.0f, 0.0f };
